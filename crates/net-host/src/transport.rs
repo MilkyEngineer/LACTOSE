@@ -5,13 +5,35 @@
 //!
 //! Host-only: owned and driven by the dedicated network thread.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lactose_core::{Error, ErrorKind, Result};
+
+use crate::handshake::HandshakeMismatch;
 
 /// The largest payload one datagram carries. Under the usual path MTU with headroom for
 /// the transport's own headers, so a datagram is never fragmented.
 pub const MAX_DATAGRAM_BYTES: usize = 1200;
+
+/// How long a transport waits with nothing arriving from a peer before it reports the
+/// connection `TimedOut`: longer than the five seconds after which a cut-off client asks
+/// for a resync (architecture section 22), so a client that recovers by a resync keeps its
+/// seat.
+pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Who a player is to a server, for as long as the server holds that player's seat: 128
+/// random bits a client keeps in its profile and presents when it connects. It travels in
+/// the transport's own handshake and in no message above the transport; knowing it is
+/// being the player.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PlayerKey(pub [u8; 16]);
+
+impl core::fmt::Debug for PlayerKey {
+    /// Never the key itself: a log line is not where a secret goes.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("PlayerKey(..)")
+    }
+}
 
 /// A connection, as the transport names it: unique for the life of the transport, never
 /// reused after `Disconnected`.
@@ -64,6 +86,21 @@ pub enum DisconnectReason {
     TimedOut,
     /// The socket or the link failed.
     Failed,
+    /// The peer refused the connection before it was established: the one event of a
+    /// dial that fails, with no `Connected` before it.
+    Refused(Refusal),
+}
+
+/// Why a server refused a connection.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Refusal {
+    /// The handshakes differ: the first hash that did, with the server's value as the
+    /// peer's.
+    Mismatch(HandshakeMismatch),
+    /// The server holds as many connections as it accepts.
+    Full,
+    /// The server holds as many connections from this address as it accepts.
+    AddressFull,
 }
 
 /// What [`Transport::poll`] yields.
@@ -82,7 +119,9 @@ pub enum TransportEvent {
     Received(Datagram),
 }
 
-/// What a transport measures about one connection, locally.
+/// What a transport measures about one connection, locally. The counts are of the
+/// caller's datagrams: one for each `send` that returned `Ok` and one for each `Received`;
+/// what a transport sends for itself (a handshake, a close) is not counted.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct LinkStats {
     /// The smoothed round-trip estimate, or `None` for a transport that does not measure
@@ -102,8 +141,14 @@ pub struct LinkStats {
 
 /// Unreliable, unordered datagrams with a connection identity. How a transport
 /// establishes connections (listening, dialling an address) is its constructor's; the
-/// trait sees connections only as events. The network thread owns the transport and is
-/// the only caller; nothing here blocks.
+/// trait sees connections only as events. One thread owns a transport and is its only
+/// caller, the network thread or whoever drives the end it serves; nothing here blocks.
+///
+/// A transport reads no clock. Its time is the `now` of its latest [`poll`](Self::poll):
+/// its timeout, its resends of a handshake and what a link that delays holds back are
+/// counted from the instants its caller gave, and from their differences alone. So what a
+/// transport does is a function of its calls and of the datagrams that reach it, and a
+/// recorded test drives one by instants a fixed step apart.
 pub trait Transport: Send + 'static {
     /// Sends `payload` to `to` as one datagram, or drops it: the call never blocks and
     /// never waits for delivery. Fails with `InvalidData` if `payload` is longer than
@@ -111,15 +156,26 @@ pub trait Transport: Send + 'static {
     /// connection, and `Network` if the socket failed.
     fn send(&mut self, to: ConnectionId, payload: &[u8]) -> Result<()>;
 
-    /// Appends every event that is ready, in the order the transport observed them, and
-    /// returns at once. For one connection, `Connected` comes first, `Received` only
-    /// between it and `Disconnected`, and `Disconnected` last.
-    fn poll(&mut self, events: &mut Vec<TransportEvent>);
+    /// Appends every event that is ready at `now`, in the order the transport observed
+    /// them, and returns at once. `now` is never earlier than the `now` of the call
+    /// before. For one connection, `Connected` comes first, `Received` only between it and
+    /// `Disconnected`, and `Disconnected` last. A dial the peer refuses yields
+    /// `Disconnected` with `Refused` alone.
+    fn poll(&mut self, now: Instant, events: &mut Vec<TransportEvent>);
+
+    /// The key the peer of `connection` presented in the transport's handshake: on a
+    /// server's transport, the player's, from `Connected` until `Disconnected`. `None`
+    /// on a client's transport, whose peer is the server, and for a connection that is
+    /// not established.
+    fn player_key(&self, connection: ConnectionId) -> Option<PlayerKey>;
 
     /// The local statistics of `connection`, or `None` if it is not established.
     fn stats(&self, connection: ConnectionId) -> Option<LinkStats>;
 
-    /// Closes `connection`. A later `poll` yields `Disconnected` with `Local` for it;
-    /// unknown connections are ignored.
+    /// Closes `connection`, which from this call on is not established: `send` to it
+    /// fails with `NotFound`, and `stats` and `player_key` answer `None`. The next `poll`
+    /// yields `Disconnected` with `Local` for it, once and last. Unknown connections and
+    /// ones already closed are ignored. The peer's end yields `Disconnected` with `Remote`
+    /// if the transport's word of the close reaches it, and with `TimedOut` if not.
     fn disconnect(&mut self, connection: ConnectionId);
 }

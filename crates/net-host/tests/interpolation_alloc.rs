@@ -9,7 +9,9 @@ use lactose_core::{AllocTag, TaggedAlloc, Tick};
 use lactose_math::{Quat, Scalar, Vec3};
 use lactose_net_api::InterpolationSlot;
 use lactose_net_host::InterpolationBuffer;
-use lactose_net_host::interpolation::{PresentationTime, ReceivedState, RemoteSample};
+use lactose_net_host::interpolation::{
+    PresentationTime, ReceivedPhase, ReceivedState, RemoteSample,
+};
 
 #[global_allocator]
 static ALLOCATOR: TaggedAlloc = TaggedAlloc::system();
@@ -35,6 +37,7 @@ fn sampling_allocates_nothing() {
                 teleported: Tick(if n % 5 == 0 { 7 } else { 0 }),
                 position: Vec3::new(x, x, x),
                 rotation: Quat::from_rotation_z(x),
+                phase: ReceivedPhase::NONE,
             };
             writer.push(slot, state).unwrap();
         }

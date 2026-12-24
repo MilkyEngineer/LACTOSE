@@ -142,8 +142,8 @@ fn types_setups_and_systems_run_in_the_stated_order_in_every_kind() {
     let server = build_server(&executor, &THREE, WorldConfig::headless(), Start::Fresh, content())
         .expect("the server builds");
     let built_server = take();
-    let accepted = JoinAccepted { player: PlayerId(1), tick: Tick(0) };
     let entity = StableKey::Net(NetId::runtime(NonZeroU64::MIN).expect("runtime"));
+    let accepted = JoinAccepted { player: PlayerId(1), tick: Tick(0), entity };
     let client =
         build_client(&executor, &THREE, WorldConfig::headless(), accepted, entity, 2, content())
             .expect("the client builds");

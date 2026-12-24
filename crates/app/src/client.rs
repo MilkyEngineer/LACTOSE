@@ -757,8 +757,8 @@ mod tests {
     #[test]
     fn an_asset_failure_resyncs_the_content() {
         let executor = Executor::builder().frame_workers(2).background_workers(1).build().unwrap();
-        let accepted = JoinAccepted { player: PlayerId(1), tick: Tick(0) };
         let entity = StableKey::Net(NetId::runtime(core::num::NonZeroU64::MIN).unwrap());
+        let accepted = JoinAccepted { player: PlayerId(1), tick: Tick(0), entity };
         let config = WorldConfig::headless();
         let client =
             build_client(&executor, &EMPTY, config, accepted, entity, 2, CookedWorld::empty())

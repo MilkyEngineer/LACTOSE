@@ -67,7 +67,7 @@ use lactose_net_host::packet::{
     AckField, ConnectionHandles, EntityHandle, PacketRecord, PacketSequence,
 };
 use lactose_net_host::transport::{
-    ConnectionId, Datagram, LinkStats, MAX_DATAGRAM_BYTES, Transport, TransportEvent,
+    ConnectionId, Datagram, LinkStats, MAX_DATAGRAM_BYTES, PlayerKey, Transport, TransportEvent,
 };
 use lactose_net_host::{ClockEstimate, InterpolationBuffer};
 use lactose_physics_api::{
@@ -735,7 +735,7 @@ impl Transport for Throwaway {
         Ok(())
     }
 
-    fn poll(&mut self, events: &mut Vec<TransportEvent>) {
+    fn poll(&mut self, _now: Instant, events: &mut Vec<TransportEvent>) {
         if !self.connected {
             self.connected = true;
             events.push(TransportEvent::Connected(CONNECTION));
@@ -751,6 +751,10 @@ impl Transport for Throwaway {
 
     fn stats(&self, connection: ConnectionId) -> Option<LinkStats> {
         (connection == CONNECTION).then_some(self.stats)
+    }
+
+    fn player_key(&self, _: ConnectionId) -> Option<PlayerKey> {
+        None
     }
 
     fn disconnect(&mut self, _: ConnectionId) {}
@@ -797,9 +801,13 @@ type Fragments = (u8, BTreeMap<u8, Vec<u8>>);
 
 /// What one poll delivered, reassembled: each message whose fragments all arrived, in the
 /// order its first fragment did. Fragments of one message share a delivery frame.
-fn receive(transport: &mut dyn Transport, events: &mut Vec<TransportEvent>) -> Vec<(u8, Vec<u8>)> {
+fn receive(
+    transport: &mut dyn Transport,
+    now: Instant,
+    events: &mut Vec<TransportEvent>,
+) -> Vec<(u8, Vec<u8>)> {
     events.clear();
-    transport.poll(events);
+    transport.poll(now, events);
     let mut partial: BTreeMap<(u8, u16), Fragments> = BTreeMap::new();
     let mut order = Vec::new();
     for event in events.drain(..) {
@@ -2175,7 +2183,7 @@ fn run(
 
         // The server's half: what arrived, the frame, the update.
         let current = server.take().expect("held between frames");
-        for (kind, body) in receive(&mut server_end, &mut events) {
+        for (kind, body) in receive(&mut server_end, base, &mut events) {
             match kind {
                 INPUT => {
                     let packet = InputPacket::decode(&body)?;
@@ -2300,14 +2308,14 @@ fn run(
             {
                 end.estimator.sent.clear();
             }
-            for (kind, body) in receive(&mut client_side, &mut events) {
+            for (kind, body) in receive(&mut client_side, base, &mut events) {
                 match kind {
                     FULL => {
                         let full = Full::decode(&body)?;
                         if end.is_none() {
                             let entity =
                                 full.join.ok_or_else(|| invalid("a resync before the join"))?;
-                            let accepted = JoinAccepted { player: PLAYER, tick: full.tick };
+                            let accepted = JoinAccepted { player: PLAYER, tick: full.tick, entity };
                             let shared = store.cooked.clone();
                             let config = world_config(layout);
                             let mut client = build_client(

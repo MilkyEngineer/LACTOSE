@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lactose_bundle::ComponentData;
 use lactose_core::{
@@ -23,18 +23,19 @@ use lactose_net_api::{
     InterpolationSlot, RemoteSlot, StagedFrame, StagedSpawn, StagingFrame, Tombstone,
     TombstoneCause,
 };
+use lactose_net_host::conformance::{self, Link};
 use lactose_net_host::handshake::{BoundaryBuildId, CookedDataHash, Handshake, ProtocolHash};
 use lactose_net_host::interest::{ClientInterest, SendBudget};
 use lactose_net_host::interpolation::{
-    InterpolationBuffer, InterpolationReader, InterpolationWriter, PresentationTime, ReceivedState,
-    RemoteSample, SampleStatus,
+    InterpolationBuffer, InterpolationReader, InterpolationWriter, PresentationTime, ReceivedPhase,
+    ReceivedState, RemoteSample, SampleStatus,
 };
 use lactose_net_host::message::JoinAccepted;
 use lactose_net_host::packet::{
     ConnectionHandles, EntityHandle, PacketRecord, PacketSequence, TickHeader,
 };
 use lactose_net_host::transport::{
-    ConnectionId, Datagram, DisconnectReason, LinkStats, MAX_DATAGRAM_BYTES, Transport,
+    ConnectionId, Datagram, DisconnectReason, LinkStats, MAX_DATAGRAM_BYTES, PlayerKey, Transport,
     TransportEvent,
 };
 use lactose_net_host::{QuantisedPosition, QuantisedRotation};
@@ -117,7 +118,7 @@ fn pack_one(
     let mut record =
         PacketRecord { sequence, tick: frame.tick, entities: Vec::new(), tombstones: Vec::new() };
     let header = TickHeader { sequence, tick: frame.tick, ack: None };
-    let regions: Vec<RegionId> = client.regions.iter().copied().collect();
+    let regions: Vec<RegionId> = client.regions.iter().map(|(region, _)| region).collect();
     for region in regions {
         let origin = region_origin(region);
         for row in frame.region(region) {
@@ -347,8 +348,13 @@ impl ClientReceiver {
             lactose_reflect::bytemuck::bytes_of(&image),
         );
         if let Some(&slot) = self.slots.get(&key) {
-            let state =
-                ReceivedState { tick, teleported, position, rotation: rotation.dequantise() };
+            let state = ReceivedState {
+                tick,
+                teleported,
+                position,
+                rotation: rotation.dequantise(),
+                phase: ReceivedPhase::NONE,
+            };
             self.writer.push(slot, state)?;
         }
         Ok(())
@@ -443,35 +449,41 @@ fn client_worlds(accepted: JoinAccepted) -> Result<(Simulation, Simulation)> {
 
 // ---- 5. A loopback transport: the whole implementation, one page ----
 
-/// Two ends joined by channels; each names the other by one connection ID.
+/// Two ends joined by channels; each names the other by one connection ID. A datagram
+/// crosses as `Some`, and an end's close as `None`.
 struct Loopback {
     peer: ConnectionId,
     me_at_peer: ConnectionId,
-    tx: Sender<Datagram>,
-    rx: Receiver<Datagram>,
+    /// The key the peer presented: the client's, at the server's end.
+    key: Option<PlayerKey>,
+    tx: Sender<Option<Datagram>>,
+    rx: Receiver<Option<Datagram>>,
     announced: bool,
     open: bool,
-    closing: bool,
+    /// The reason of a close whose `Disconnected` the next poll yields.
+    closing: Option<DisconnectReason>,
     stats: LinkStats,
 }
 
 impl Loopback {
-    fn pair() -> (Self, Self) {
+    /// A server's end and a client's, whose dial presented `key`.
+    fn pair(key: PlayerKey) -> (Self, Self) {
         let (a_tx, a_rx) = channel();
         let (b_tx, b_rx) = channel();
-        let end = |peer, me_at_peer, tx, rx| Self {
+        let end = |peer, me_at_peer, key, tx, rx| Self {
             peer,
             me_at_peer,
+            key,
             tx,
             rx,
             announced: false,
             open: true,
-            closing: false,
+            closing: None,
             stats: LinkStats { rtt: Some(Duration::ZERO), ..LinkStats::default() },
         };
         (
-            end(ConnectionId(1), ConnectionId(2), a_tx, b_rx),
-            end(ConnectionId(2), ConnectionId(1), b_tx, a_rx),
+            end(ConnectionId(1), ConnectionId(2), Some(key), a_tx, b_rx),
+            end(ConnectionId(2), ConnectionId(1), None, b_tx, a_rx),
         )
     }
 }
@@ -482,31 +494,35 @@ impl Transport for Loopback {
             return Err(Error::new(ErrorKind::NotFound, "no such connection"));
         }
         let datagram = Datagram::new(self.me_at_peer, payload.to_vec())?;
-        self.tx.send(datagram).map_err(|_| Error::new(ErrorKind::Network, "the peer is gone"))?;
+        // A peer that is gone drops the datagram, as a network would.
+        let _ = self.tx.send(Some(datagram));
         self.stats.datagrams_sent += 1;
         self.stats.bytes_sent += payload.len() as u64;
         Ok(())
     }
 
-    fn poll(&mut self, events: &mut Vec<TransportEvent>) {
+    fn poll(&mut self, _now: Instant, events: &mut Vec<TransportEvent>) {
         if !self.announced {
             self.announced = true;
             events.push(TransportEvent::Connected(self.peer));
         }
-        while let Ok(datagram) = self.rx.try_recv() {
-            if !self.open {
-                break;
+        while self.open
+            && let Ok(arrived) = self.rx.try_recv()
+        {
+            match arrived {
+                Some(datagram) => {
+                    self.stats.datagrams_received += 1;
+                    self.stats.bytes_received += datagram.payload().len() as u64;
+                    events.push(TransportEvent::Received(datagram));
+                }
+                None => {
+                    self.open = false;
+                    self.closing = Some(DisconnectReason::Remote);
+                }
             }
-            self.stats.datagrams_received += 1;
-            self.stats.bytes_received += datagram.payload().len() as u64;
-            events.push(TransportEvent::Received(datagram));
         }
-        if self.closing {
-            self.closing = false;
-            events.push(TransportEvent::Disconnected {
-                connection: self.peer,
-                reason: DisconnectReason::Local,
-            });
+        if let Some(reason) = self.closing.take() {
+            events.push(TransportEvent::Disconnected { connection: self.peer, reason });
         }
     }
 
@@ -514,19 +530,28 @@ impl Transport for Loopback {
         (connection == self.peer && self.open).then_some(self.stats)
     }
 
+    fn player_key(&self, connection: ConnectionId) -> Option<PlayerKey> {
+        if connection == self.peer && self.open { self.key } else { None }
+    }
+
     fn disconnect(&mut self, connection: ConnectionId) {
         if connection == self.peer && self.open {
             self.open = false;
-            self.closing = true;
+            self.closing = Some(DisconnectReason::Local);
+            let _ = self.tx.send(None);
         }
     }
 }
 
 /// The network thread's loop shape: a transport behind the trait, events in, datagrams
 /// out, bounded by the datagram size.
-fn network_thread_step(transport: &mut dyn Transport, events: &mut Vec<TransportEvent>) {
+fn network_thread_step(
+    transport: &mut dyn Transport,
+    now: Instant,
+    events: &mut Vec<TransportEvent>,
+) {
     events.clear();
-    transport.poll(events);
+    transport.poll(now, events);
     for event in events.drain(..) {
         match event {
             TransportEvent::Connected(connection) => {
@@ -553,59 +578,111 @@ fn constants_pinned() {
     let _ = lactose_net_host::handshake::PROTOCOL_VERSION;
 }
 
-// ---- 7. The loopback, run against the trait's contract ----
+// ---- 7. The loopback, run under the conformance suite ----
+
+/// The sketch as the suite's link: its time does not pass, and it loses nothing.
+struct LoopbackLink(Instant);
+
+impl Link for LoopbackLink {
+    type Server = Loopback;
+    type Client = Loopback;
+
+    fn pair(&mut self, key: PlayerKey) -> (Loopback, Loopback) {
+        Loopback::pair(key)
+    }
+
+    fn now(&mut self) -> Instant {
+        self.0
+    }
+
+    fn lossless(&self) -> bool {
+        true
+    }
+}
 
 #[test]
-fn the_loopback_keeps_the_transport_contract() {
-    let (mut a, mut b) = Loopback::pair();
-    let mut events = Vec::new();
-    a.poll(&mut events);
-    assert!(matches!(events.as_slice(), [TransportEvent::Connected(ConnectionId(1))]));
-    assert_eq!(a.stats(ConnectionId(1)).and_then(|stats| stats.rtt), Some(Duration::ZERO));
-    assert!(a.stats(ConnectionId(7)).is_none());
+fn the_loopback_establishes_a_connection() {
+    conformance::establishes(&mut LoopbackLink(Instant::now()));
+}
 
-    // The size limit: a payload over it fails with `InvalidData` and nothing is sent.
-    let too_big = vec![0; MAX_DATAGRAM_BYTES + 1];
-    let error = a.send(ConnectionId(1), &too_big).expect_err("over the limit");
-    assert_eq!(error.kind(), ErrorKind::InvalidData);
-    a.send(ConnectionId(1), &[1, 2, 3]).expect("an established connection");
-    a.send(ConnectionId(1), &[0; MAX_DATAGRAM_BYTES]).expect("at the limit");
-    let error = a.send(ConnectionId(9), &[1]).expect_err("an unknown connection");
-    assert_eq!(error.kind(), ErrorKind::NotFound);
+#[test]
+fn the_loopback_carries_datagrams_whole() {
+    conformance::carries_datagrams_whole(&mut LoopbackLink(Instant::now()));
+}
 
-    // Per connection: `Connected` first, then what was received, in order.
-    events.clear();
-    b.poll(&mut events);
-    let received: Vec<(ConnectionId, usize)> = events
-        .iter()
-        .filter_map(|event| match event {
-            TransportEvent::Received(datagram) => {
-                Some((datagram.connection, datagram.payload().len()))
-            }
-            _ => None,
-        })
-        .collect();
-    assert!(matches!(events.first(), Some(TransportEvent::Connected(ConnectionId(2)))));
-    assert_eq!(received, [(ConnectionId(2), 3), (ConnectionId(2), MAX_DATAGRAM_BYTES)]);
-    assert_eq!(a.stats(ConnectionId(1)).map(|stats| stats.datagrams_sent), Some(2));
+#[test]
+fn the_loopback_refuses_what_it_cannot_send() {
+    conformance::refuses_what_it_cannot_send(&mut LoopbackLink(Instant::now()));
+}
 
-    // `disconnect` makes a later poll yield `Disconnected` with `Local`, last; a send after
-    // it fails with `NotFound`; on an unknown connection it does nothing.
-    a.disconnect(ConnectionId(5));
-    a.disconnect(ConnectionId(1));
-    let error = a.send(ConnectionId(1), &[1]).expect_err("disconnected");
-    assert_eq!(error.kind(), ErrorKind::NotFound);
-    events.clear();
-    a.poll(&mut events);
-    assert!(matches!(
-        events.last(),
-        Some(TransportEvent::Disconnected {
-            connection: ConnectionId(1),
-            reason: DisconnectReason::Local
-        })
-    ));
-    assert!(a.stats(ConnectionId(1)).is_none());
-    events.clear();
-    a.poll(&mut events);
-    assert!(events.is_empty(), "nothing after `Disconnected`");
+#[test]
+fn the_loopback_ends_a_connection() {
+    conformance::ends_a_connection(&mut LoopbackLink(Instant::now()));
+}
+
+/// The suite's check of a refused dial, which a loopback pair cannot make: type-checked
+/// for the transports that can.
+fn a_refused_dial_is_checked(
+    link: &mut LoopbackLink,
+    server: &mut Loopback,
+    client: &mut Loopback,
+) {
+    let refusal = lactose_net_host::transport::Refusal::Full;
+    conformance::refuses_a_dial(link, server, client, refusal);
+}
+
+/// A link that loses every datagram still passes: the suite expects no arrival of it.
+struct Lossy<T>(T);
+
+impl<T: Transport> Transport for Lossy<T> {
+    fn send(&mut self, to: ConnectionId, payload: &[u8]) -> Result<()> {
+        if payload.len() > MAX_DATAGRAM_BYTES {
+            return Err(Error::new(ErrorKind::InvalidData, "a datagram over the limit"));
+        }
+        match self.0.stats(to) {
+            Some(_) => Ok(()),
+            None => Err(Error::new(ErrorKind::NotFound, "no such connection")),
+        }
+    }
+
+    fn poll(&mut self, now: Instant, events: &mut Vec<TransportEvent>) {
+        self.0.poll(now, events);
+    }
+
+    fn player_key(&self, connection: ConnectionId) -> Option<PlayerKey> {
+        self.0.player_key(connection)
+    }
+
+    fn stats(&self, connection: ConnectionId) -> Option<LinkStats> {
+        self.0.stats(connection)
+    }
+
+    fn disconnect(&mut self, connection: ConnectionId) {
+        self.0.disconnect(connection);
+    }
+}
+
+struct LossyLink(Instant);
+
+impl Link for LossyLink {
+    type Server = Lossy<Loopback>;
+    type Client = Lossy<Loopback>;
+
+    fn pair(&mut self, key: PlayerKey) -> (Lossy<Loopback>, Lossy<Loopback>) {
+        let (server, client) = Loopback::pair(key);
+        (Lossy(server), Lossy(client))
+    }
+
+    fn now(&mut self) -> Instant {
+        self.0
+    }
+
+    fn lossless(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_link_that_loses_everything_passes_the_suite() {
+    conformance::run(&mut LossyLink(Instant::now()));
 }

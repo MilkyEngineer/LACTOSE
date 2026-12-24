@@ -168,10 +168,10 @@ fn replicate(executor: &Executor, layout: LayoutConfig, record: &mut Record<'_>)
         replication.tick(executor);
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&replication.server().hash()?.to_le_bytes());
-        let client = replication.client.as_ref().map(Simulation::hash).transpose()?;
+        let client = replication.app.client.as_ref().map(Simulation::hash).transpose()?;
         bytes.extend_from_slice(&client.unwrap_or(0).to_le_bytes());
         wire_values(replication.server().world(), &mut bytes);
-        let (server, client) = (replication.server(), replication.client.as_ref());
+        let (server, client) = (replication.server(), replication.app.client.as_ref());
         record(server, client, server.tick(), xxh64(&bytes, 0))?;
     }
     calm(&mut replication, executor, next);

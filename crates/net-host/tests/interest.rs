@@ -4,19 +4,28 @@
 //! expired or evicted packet re-queues its entities; an acknowledged tombstone releases
 //! the handle, or re-enters an entity that became relevant again; a whole resend is not
 //! undone by an older packet's acknowledgement; a resync clears and refills the handles.
+//! Then the regions of a client (README, "What opens a region" and "What leaves a region
+//! before it opens"): a region opens and is ready at the acknowledgement of its current
+//! stamp alone; a full frame opens every region and readies none; an entity joins the
+//! sets of the documents that placed it; a set ends at its region's opening or at the
+//! delivery of its leave; and what an entity of a set that ended is sent.
 
 #![forbid(unsafe_code)]
 
 use std::num::NonZeroU64;
 
-use lactose_core::{NetId, PlayerId, StableKey, Tick};
+use lactose_core::{ErrorKind, NetId, PlayerId, StableKey, Tick};
 use lactose_ecs::RegionId;
 use lactose_net_api::{Tombstone, TombstoneCause};
-use lactose_net_host::interest::{ClientInterest, Priority, SendBudget};
+use lactose_net_host::interest::{
+    ClientInterest, Priority, ReadyOutcome, RegionInterest, RegionLeft, RegionState, SendBudget,
+};
+use lactose_net_host::message::{ClientReady, MessageSequence};
 use lactose_net_host::packet::{
     AckField, EntityHandle, PacketRecord, PacketRing, PacketSequence, TickHeader,
 };
 use lactose_net_host::transport::ConnectionId;
+use lactose_net_host::wire::MAX_ENTITIES_PER_CLIENT;
 
 fn key(n: u64) -> StableKey {
     StableKey::Net(
@@ -332,4 +341,225 @@ fn a_resync_clears_and_refills_the_handles() {
     // An acknowledgement of a packet from before the resync finds nothing.
     client.acknowledge(only(1));
     assert_eq!(client.entities[&key(1)].acked, Some(Tick(10)));
+}
+
+// ---- The regions of a client, and what leaves one before it opens ----
+
+const R1: RegionId = RegionId(1);
+const R2: RegionId = RegionId(2);
+const R3: RegionId = RegionId(3);
+
+fn ready(region: RegionId, stamp: u32) -> ClientReady {
+    ClientReady { region, tick: Tick(stamp) }
+}
+
+/// The keys a region's opening returns.
+fn opened(outcome: ReadyOutcome) -> Vec<StableKey> {
+    match outcome {
+        ReadyOutcome::Opened(keys) => keys,
+        other => panic!("not an opening: {other:?}"),
+    }
+}
+
+#[test]
+fn a_region_sent_opens_and_is_ready_at_the_acknowledgement_of_its_stamp_alone() {
+    let mut regions = RegionInterest::new();
+    assert!(regions.is_empty());
+    assert!(regions.send(R1, Tick(10)));
+    assert!(!regions.send(R1, Tick(11)), "relevant already: nothing changes");
+    let sent = RegionState { stamp: Tick(10), open: false, ready: false };
+    assert_eq!(regions.get(R1), Some(sent));
+    assert!(regions.contains(R1) && !regions.is_open(R1) && !regions.is_ready(R1));
+
+    let before = regions.clone();
+    for stray in [ready(R1, 9), ready(R1, 11), ready(R2, 10)] {
+        assert_eq!(regions.acknowledge(stray), ReadyOutcome::Ignored, "{stray:?}");
+    }
+    assert_eq!(regions, before, "a stray acknowledgement opens nothing and adds no state");
+
+    assert_eq!(regions.acknowledge(ready(R1, 10)), ReadyOutcome::Opened(Vec::new()));
+    assert!(regions.is_open(R1) && regions.is_ready(R1) && regions.sets().is_empty());
+    assert_eq!(regions.acknowledge(ready(R1, 10)), ReadyOutcome::Ignored, "a repeat");
+}
+
+#[test]
+fn a_region_that_leaves_and_returns_is_ready_at_none_until_acknowledged_again() {
+    let mut regions = RegionInterest::new();
+    regions.send(R1, Tick(10));
+    regions.acknowledge(ready(R1, 10));
+    assert_eq!(regions.leave(R1, MessageSequence(1)), RegionLeft::Open);
+    assert_eq!(regions.leave(R1, MessageSequence(2)), RegionLeft::NotRelevant);
+    assert!(!regions.contains(R1) && !regions.is_ready(R1) && regions.sets().is_empty());
+
+    assert!(regions.send(R1, Tick(20)));
+    assert_eq!(regions.acknowledge(ready(R1, 10)), ReadyOutcome::Ignored, "the old stamp");
+    assert!(!regions.is_open(R1) && !regions.is_ready(R1));
+    assert_eq!(regions.acknowledge(ready(R1, 20)), ReadyOutcome::Opened(Vec::new()));
+    assert!(regions.is_ready(R1));
+}
+
+#[test]
+fn a_full_frame_opens_every_region_readies_none_and_ends_every_set() {
+    let mut regions = RegionInterest::new();
+    regions.send(R1, Tick(10));
+    regions.acknowledge(ready(R1, 10));
+    regions.send(R2, Tick(12));
+    assert!(regions.departed(key(1), R2, Tick(3)));
+    regions.include(R1);
+    regions.include(R3);
+    assert_eq!(regions.get(R1).map(|state| state.ready), Some(true), "kept until the frame");
+    regions.full(Tick(30));
+    let states: Vec<(RegionId, RegionState)> = regions.iter().collect();
+    let frame = RegionState { stamp: Tick(30), open: true, ready: false };
+    assert_eq!(states, [(R1, frame), (R2, frame), (R3, frame)]);
+    assert_eq!((regions.len(), regions.is_empty()), (3, false));
+    assert!(regions.sets().is_empty() && !regions.withholds(key(1)));
+
+    assert_eq!(regions.acknowledge(ready(R2, 12)), ReadyOutcome::Ignored, "the old document");
+    assert_eq!(regions.acknowledge(ready(R2, 30)), ReadyOutcome::Readied);
+    assert!(regions.is_ready(R2) && !regions.is_ready(R1));
+}
+
+#[test]
+fn an_entity_joins_the_sets_of_the_documents_that_placed_it_and_stays() {
+    let mut regions = RegionInterest::new();
+    regions.send(R1, Tick(10));
+    // In the region since tick 4, so the document cut at 10 placed it.
+    assert!(regions.departed(key(1), R1, Tick(4)));
+    // Arrived in the tick of the cut, whose gather the document is cut after.
+    assert!(regions.departed(key(2), R1, Tick(10)));
+    // Arrived after the cut: the document does not hold it.
+    assert!(!regions.departed(key(3), R1, Tick(11)));
+    // Left another region.
+    assert!(!regions.departed(key(4), R2, Tick(4)));
+    assert!(regions.withholds(key(1)) && regions.withholds(key(2)));
+    assert!(!regions.withholds(key(3)) && !regions.withholds(key(4)));
+
+    // It comes back and leaves again: it is still one that was there at the cut, though
+    // its present stay began after it.
+    assert!(!regions.departed(key(1), R1, Tick(12)));
+    assert!(regions.withholds(key(1)));
+    assert_eq!(opened(regions.acknowledge(ready(R1, 10))), [key(1), key(2)]);
+    assert!(!regions.withholds(key(1)), "the set ended at the opening");
+    assert!(!regions.departed(key(5), R1, Tick(4)), "an open region keeps no set");
+
+    // The comparison wraps with the tick.
+    regions.send(R3, Tick(2));
+    assert!(regions.departed(key(6), R3, Tick(u32::MAX - 5)));
+    assert!(!regions.departed(key(7), R3, Tick(3)));
+}
+
+#[test]
+fn a_set_of_a_region_that_left_unopened_stands_until_its_leave_is_delivered() {
+    let mut regions = RegionInterest::new();
+    regions.send(R1, Tick(10));
+    regions.departed(key(1), R1, Tick(4));
+    assert_eq!(regions.leave(R1, MessageSequence(7)), RegionLeft::Unopened);
+    assert!(!regions.contains(R1) && regions.withholds(key(1)));
+    assert_eq!(regions.sets()[0].leave, Some(MessageSequence(7)));
+    assert!(regions.departed(key(2), R1, Tick(4)), "the client may yet load the document");
+
+    // The region is sent again and opens: only the set of the document acknowledged
+    // ends, and an entity both documents placed waits for the older one.
+    regions.send(R1, Tick(20));
+    assert!(regions.departed(key(3), R1, Tick(15)), "placed by the second document alone");
+    assert!(regions.departed(key(4), R1, Tick(4)), "placed by both");
+    assert_eq!(regions.acknowledge(ready(R1, 10)), ReadyOutcome::Ignored);
+    assert_eq!(opened(regions.acknowledge(ready(R1, 20))), [key(3), key(4)]);
+    assert!(regions.withholds(key(4)) && !regions.withholds(key(3)));
+
+    assert_eq!(regions.delivered(MessageSequence(6)), None, "another message");
+    let ended = regions.delivered(MessageSequence(7));
+    assert_eq!(ended, Some((R1, vec![key(1), key(2), key(4)])));
+    assert!(regions.sets().is_empty());
+    assert_eq!(regions.delivered(MessageSequence(7)), None, "reported once");
+}
+
+#[test]
+fn an_entity_of_a_set_that_ended_is_sent_what_became_of_it() {
+    let mut client = client();
+    client.regions.send(R1, Tick(5));
+    client.regions.acknowledge(ready(R1, 5));
+    client.regions.send(R2, Tick(10));
+    client.regions.send(R3, Tick(11));
+    for n in 1..=4 {
+        assert!(client.regions.departed(key(n), R2, Tick(1)));
+    }
+    // The fourth went on into R3, whose document holds it too, and left that as well.
+    assert!(client.regions.departed(key(4), R3, Tick(11)));
+    let keys = opened(client.regions.acknowledge(ready(R2, 10)));
+    assert_eq!(keys, [key(1), key(2), key(3), key(4)]);
+
+    // Destroyed; in an open region; in a region the client does not have; in another set.
+    client.settle(key(1), None, R2, Tick(12)).unwrap();
+    client.settle(key(2), Some(R1), R2, Tick(12)).unwrap();
+    client.settle(key(3), Some(RegionId(9)), R2, Tick(12)).unwrap();
+    client.settle(key(4), None, R2, Tick(12)).unwrap();
+
+    let one = client.entities[&key(1)];
+    let gone = Tombstone { region: R2, tick: Tick(12), cause: TombstoneCause::Destroyed };
+    assert_eq!(one.tombstone, Some(gone));
+    assert!(one.tombstone_by_key(), "the client holds it from the document, under no handle");
+    let two = client.entities[&key(2)];
+    assert!(two.tombstone.is_none() && two.sends_whole(), "whole, beside its move");
+    let three = client.entities[&key(3)];
+    let moved = Tombstone { region: RegionId(9), tick: Tick(12), cause: TombstoneCause::Left };
+    assert_eq!(three.tombstone, Some(moved));
+    assert!(three.tombstone_by_key());
+    assert!(!client.entities.contains_key(&key(4)), "it waits for the set of R3");
+    assert_eq!(client.handles.len(), 3, "a tombstone travels the packet ring under a handle");
+
+    client.sent(tombstones(&client, 0, 12, &[1, 3]));
+    client.acknowledge(only(0));
+    assert!(!client.entities.contains_key(&key(1)) && !client.entities.contains_key(&key(3)));
+    assert_eq!(client.handles.len(), 1, "both handles released");
+}
+
+#[test]
+fn an_entity_settled_while_a_tombstone_is_owed_under_its_handle_reenters_after_it() {
+    let mut client = client();
+    client.regions.send(R1, Tick(5));
+    client.regions.acknowledge(ready(R1, 5));
+    let old = client.enter(key(1)).unwrap();
+    client.sent(carrying(&client, 0, 6, &[1]));
+    client.acknowledge(only(0));
+    // It leaves for R2, which is not relevant; R2 is then sent with it in the document,
+    // and it leaves R2 for R1 before R2 opens. The tombstone owed follows it, unsent.
+    client.leave(key(1), Tombstone { region: R2, tick: Tick(7), cause: TombstoneCause::Left });
+    client.regions.send(R2, Tick(8));
+    assert!(client.regions.departed(key(1), R2, Tick(7)));
+    client.leave(key(1), Tombstone { region: R1, tick: Tick(9), cause: TombstoneCause::Left });
+    assert_eq!(opened(client.regions.acknowledge(ready(R2, 8))), [key(1)]);
+    client.settle(key(1), Some(R1), R2, Tick(10)).unwrap();
+
+    let entity = client.entities[&key(1)];
+    assert_eq!(entity.handle, old, "the old handle, until its tombstone is acknowledged");
+    assert!(entity.reentering && entity.tombstone.is_some());
+    assert!(!entity.tombstone_by_key(), "the client knows this handle");
+    client.sent(tombstones(&client, 1, 10, &[1]));
+    client.acknowledge(only(1));
+    let entity = client.entities[&key(1)];
+    assert_ne!(entity.handle, old);
+    assert!(entity.tombstone.is_none() && entity.sends_whole());
+    assert_eq!(client.handles.key_of(old), None, "released before the new one was assigned");
+}
+
+#[test]
+fn a_client_is_named_no_more_entities_than_a_connection_may_hold() {
+    let most = u64::try_from(MAX_ENTITIES_PER_CLIENT).expect("small");
+    let mut client = client();
+    for n in 1..=most {
+        client.enter(key(n)).unwrap();
+    }
+    let over = key(most + 1);
+    assert_eq!(client.enter(over).unwrap_err().kind(), ErrorKind::ResourceExhausted);
+    assert!(!client.entities.contains_key(&over));
+    assert_eq!(client.handles.len(), MAX_ENTITIES_PER_CLIENT, "nothing changed");
+    assert!(client.enter(key(1)).is_ok(), "one already named keeps its handle");
+
+    // A handle released makes room.
+    client.leave(key(1), destroyed(1));
+    client.sent(tombstones(&client, 0, 1, &[1]));
+    client.acknowledge(only(0));
+    client.enter(over).unwrap();
 }
