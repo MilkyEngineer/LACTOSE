@@ -573,20 +573,32 @@ lane `net-api-m4`. Each sentence is the contract that lane meets; none of it run
   than the load and applies. So a region the server holds frozen is frozen in the
   prediction world too, and a claimed entity there is not corrected at every frame
   (`docs/verification.md`, the row on `Frozen`).
-- `StagingFrame::claims: BTreeMap<StableKey, Option<PlayerId>>`, who has claimed what, by
-  origin key, as the gather found `ClaimedBy`: the fact and no rule about it. A full
+- `StagingFrame::claims: BTreeMap<StableKey, Option<PlayerId>>`, who has claimed what,
+  by origin key, as the gather found `ClaimedBy`: the fact and no rule about it. A full
   frame states every entity that has the component, and an entity it does not state is
   claimed by nobody. An incremental frame states, of the entities live at the gather,
-  each one whose `ClaimedBy` was added, removed or written since the previous gather, and
-  each one the structural log spawned since the cursor that has it, with the claim the
-  entity has at the gather, `None` for one that has none; an entity it does not state is
-  unclaimed if the log spawned it and unchanged otherwise. A statement may repeat the
-  claim an entity had. `merge` keeps the newer frame's statement of an entity, drops the
-  statement of one the newer frame despawned, takes a full newer frame's statements
-  alone, and leaves a full frame with no `None`. A claim is read by key, never by chunk
-  or row. `ClaimedBy` is derived and is in no row, so this is the only place a sender
-  learns of a claim: `lactose-net`'s packer sends an entity whole and exact to the player
-  the frames say has claimed it, from the frame that says so (architecture section 9.4).
+  each one whose claim at the gather is not the claim it had at the gather before, and
+  each one the structural log spawned since the cursor that has the component, with the
+  claim the entity has at the gather, `None` for one that has none; an entity it does
+  not state is unclaimed if the log spawned it and unchanged otherwise. A statement may
+  repeat the claim an entity had. The gather reads `ClaimedBy` itself: of every entity
+  that has the component, at every gather. It states them all, or those that differ by
+  key from what it read at the gather before, which it then keeps beside its mark and
+  its cursor; and `None` for one that had a claim then and has none now. It learns of no
+  write of a claim from the structural log or from a stamp, because neither records a
+  claim written over another: a write of a component the entity already has logs
+  nothing, and `ClaimedBy` is derived and has no stamp. A gather built on them would
+  miss that write, and the packer would send the old claimant exact rows for good and
+  the new one quantised ones. Reading the world holds for a claim written by any system
+  by any path, asks nothing of `lactose-ecs` and nothing of the component's declaration,
+  and costs a read of the entities that are claimed, which are few. That a game's rules
+  never write one claim over another is that game's policy, and this does not rest on
+  it. `merge` keeps the newer frame's statement of an entity, drops the statement of one
+  the newer frame despawned, takes a full newer frame's statements alone, and leaves a
+  full frame with no `None`. A claim is read by key, never by chunk or row. `ClaimedBy`
+  is derived and is in no row, so this is the only place a sender learns of a claim:
+  `lactose-net`'s packer sends an entity whole and exact to the player the frames say
+  has claimed it, from the frame that says so (architecture section 9.4).
 - `StagingFrame::binds: BTreeMap<PredictionKey, NetId>`, the `NetId` the server bound to
   each entity whose origin key is `Predicted`. A full frame states every such entity
   live at the gather; an incremental frame those the structural log spawned since the

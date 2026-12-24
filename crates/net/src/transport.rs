@@ -45,18 +45,21 @@ pub struct UdpServerConfig {
     /// This build's handshake. A connect that presents another is refused with
     /// `Refusal::Mismatch`.
     pub handshake: Handshake,
-    /// The most connections held at once, the join cap of architecture section 9.7. One
-    /// more is refused with `Refusal::Full`, unless it presents the key of a live
-    /// connection that no other connection shares: the player whose link dropped takes
-    /// the seat back on a full server, where the dead connection counts until its
-    /// timeout. So a server holds at most twice this many, the second of a key for no
-    /// longer than a seat's trade takes.
+    /// The most keys that hold a connection at once, the join cap of architecture
+    /// section 9.7. The caps count keys: two live connections of one key count as one,
+    /// and a third is refused with `Refusal::Full`. A connect whose key no live
+    /// connection has is refused with `Refusal::Full` when the live connections have
+    /// this many keys. So the player whose link dropped takes the seat back on a full
+    /// server, where the dead connection stands until its timeout, and a server holds at
+    /// most twice this many connections, the second of a key for no longer than a seat's
+    /// trade takes.
     pub connections: usize,
-    /// The most connections held from one address
+    /// The most keys that hold a connection from one address
     /// (`lactose_net_host::wire::DEFAULT_CONNECTIONS_PER_ADDRESS` unless the host says
-    /// otherwise). One more is refused with `Refusal::AddressFull`, with the same
-    /// exception for a held key. An address is an IPv4 address whole or the first 64
-    /// bits of an IPv6 address; the port is no part of it.
+    /// otherwise), counted the same way: a connect whose key no live connection from its
+    /// address has is refused with `Refusal::AddressFull` when those connections have
+    /// this many keys, after the server's cap has let it pass. An address is an IPv4
+    /// address whole or the first 64 bits of an IPv6 address; the port is no part of it.
     pub per_address: usize,
 }
 
@@ -223,9 +226,11 @@ impl Wait for UdpClient {
 pub enum UdpRefusal {
     /// The handshakes differ: the server's, all of it.
     Mismatch(Handshake),
-    /// The server holds as many connections as it accepts.
+    /// The server's connections have as many keys as it accepts, or two of them have
+    /// this key already.
     Full,
-    /// The server holds as many connections from this address as it accepts.
+    /// The server's connections from this address have as many keys as it accepts from
+    /// one address.
     AddressFull,
 }
 
@@ -308,9 +313,10 @@ impl<'a> UdpPacket<'a> {
 pub struct LoopbackConfig {
     /// The handshake a dial must present, or it is refused with `Refusal::Mismatch`.
     pub handshake: Handshake,
-    /// The most connections held at once; one more is refused with `Refusal::Full`,
-    /// unless it presents the key of a live connection that no other connection shares,
-    /// as [`UdpServerConfig::connections`] has it.
+    /// The most keys that hold a connection at once, counted as
+    /// [`UdpServerConfig::connections`] counts them: two live connections of one key
+    /// count as one, a third is refused with `Refusal::Full`, and so is a dial whose key
+    /// no live connection has when the live connections have this many keys.
     pub connections: usize,
 }
 
@@ -452,14 +458,16 @@ pub struct ImpairedConfig {
 /// **A close waits behind what was sent before it, both ways.** A `Disconnected` the
 /// inner transport yields is held until every datagram this end still holds for that
 /// connection, which the inner transport yielded before it, has been yielded or dropped
-/// by its draw, and is yielded then, last. A `disconnect` the caller makes is held until
-/// every datagram the caller sent on that connection before it has been handed to the
-/// inner transport or dropped by its draw, and reaches the inner transport then. To the
-/// caller the connection is closed from the call, as the trait has it: a `send` to it
-/// fails with `NotFound`, this end yields its `Disconnected` with `Local` at its next
-/// `poll`, once and last, and the one the inner transport yields later is not passed
-/// on. So the reason an end sends as its last datagrams crosses the link under the
-/// link's loss and its delay, and no close discards it.
+/// by its draw, and is yielded then, last. A `disconnect` the caller makes hands the
+/// inner transport, at the call, every datagram the caller sent on that connection that
+/// is still held, in the order they were due and without the rest of their delay, but
+/// for those their draw drops, and then the close. An end is closed in the pass that
+/// sends its reason and polls its transport no more, so nothing may wait for a later
+/// `poll`. To the caller the connection is closed from the call, as the trait has it: a
+/// `send` to it fails with `NotFound`, this end yields its `Disconnected` with `Local`
+/// at its next `poll`, once and last, and the one the inner transport yields later is
+/// not passed on. So the reason an end sends as its last datagrams crosses the link
+/// under the link's loss, without what was left of its delay, and no close discards it.
 ///
 /// The draws are taken in the order of the calls, one stream a direction, so what the
 /// link does is a function of the seed and of the calls made and the instants given. Of

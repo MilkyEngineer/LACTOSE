@@ -54,8 +54,12 @@ pub struct ChannelCounters {
 /// [`next`](Self::next) last wrote it: never sooner, so the delay is never zero, and a
 /// fragment is not sent again before the receipt that would have covered it could arrive.
 /// The round trip is measured from the instants [`next`](Self::next) and
-/// [`receipt`](Self::receipt) are given, by the fragments written once alone; no caller
-/// supplies one, since a server has no other measure of a connection that is joining.
+/// [`receipt`](Self::receipt) are given, from each fragment's first write, and is never
+/// more than `MAX_ROUND_TRIP_MILLIS`; no caller supplies one, since a server has no other
+/// measure of a connection that is joining. A fragment written again is measured from its
+/// first write, which reads long and never short: so a link whose round trip passes the
+/// resend delay is learnt, and a fragment the link lost is measured at least a resend
+/// delay too long, which the cap bounds.
 pub struct ChannelSender {
     direction: Direction,
 }
@@ -85,17 +89,21 @@ impl ChannelSender {
     /// none is due. The oldest message's fragments come first, a resend before a
     /// fragment never sent. A fragment it writes is not due again at the same `now`, so a
     /// caller that drains it at one instant ends. The caller calls it as often as its
-    /// send budget allows and no more. `now` is never earlier than the `now` of an
-    /// earlier call of this or of [`receipt`](Self::receipt).
+    /// send budget allows and no more. An instant before the latest this sender was
+    /// given, here or in [`receipt`](Self::receipt), counts as that one: a receipt's is
+    /// read on the network half's thread, and may be a little after the `now` of the
+    /// `pack` that follows it.
     pub fn next(&mut self, now: Instant, out: &mut Vec<u8>) -> Option<MessageSequence> {
         todo!()
     }
 
     /// Applies a receipt that arrived at `now`: every fragment it covers is no longer
-    /// due, each fragment written once and covered here for the first time measures the
-    /// round trip (the newest measure taken an eighth into the estimate), and each
-    /// message its `next` has passed is dropped and appended to `delivered`, in sequence
-    /// order, once in the sender's life.
+    /// due, each fragment covered here for the first time measures the round trip from
+    /// its first write (the newest measure taken an eighth into the estimate, which is
+    /// never more than `MAX_ROUND_TRIP_MILLIS`), and each message its `next` has passed
+    /// is dropped and appended to `delivered`, in sequence order, once in the sender's
+    /// life. An instant before the latest this sender was given counts as that one, as
+    /// in [`next`](Self::next).
     ///
     /// A receipt whose `next` is before the first message not yet reported is counted
     /// [`stale`](ChannelCounters::stale) and changes nothing, so receipts may arrive
@@ -134,7 +142,8 @@ impl ChannelSender {
     }
 
     /// The sender's estimate of its round trip, which includes the peer's wait for its
-    /// receipt interval: `INITIAL_ROUND_TRIP_MILLIS` before the first measure.
+    /// receipt interval: `INITIAL_ROUND_TRIP_MILLIS` before the first measure, and never
+    /// more than `MAX_ROUND_TRIP_MILLIS`.
     #[must_use]
     pub fn round_trip(&self) -> Duration {
         todo!()

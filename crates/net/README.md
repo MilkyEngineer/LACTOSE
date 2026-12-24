@@ -33,7 +33,7 @@ to list.
 | `server` | `server`, `ServerNetwork<T>`, `ServerSession`, `PackerTask`, `ServerEvent`, `ServerNetworkCounters`, `ServerBacklog` | The server end: a network half, a session half and the packer with its mailbox |
 | `client` | `client`, `ClientConfig`, `ClientNetwork<T>`, `ClientSession`, `ClientEvent`, `ClientNetworkCounters`, `MAX_FRAMES_UNREAD` | The client end: a network half and a session half, with the interpolation buffer's reader |
 | `thread` | `NetworkThread<H>`, `NetworkHalf` (sealed), `MAX_WAIT` | The dedicated thread that pumps one network half |
-| `pack` | `Packer`, `PackerConfig`, `JoinBudget`, `PackerInput`, `PackerOutput`, `CutRequest`, `CutId`, `PackerCounters`, `CUT_RETRY_TICKS`, `RESYNC_SPACING_TICKS` | The server's sender as a plain value |
+| `pack` | `Packer`, `PackerConfig`, `JoinBudget`, `PackerInput`, `PackerOutput`, `CutRequest`, `CutId`, `PackerCounters`, `CUT_RETRY_TICKS`, `RESYNC_SPACING_TICKS`, `MAX_FULL_FRAME_RECUTS` | The server's sender as a plain value |
 | `receive` | `Receiver`, `Received`, `ReceiverCounters` | The client's receiver as a plain value |
 | `channel` | `ChannelSender`, `ChannelReceiver`, `Direction`, `ChannelCounters` | The reliable ordered channel, one direction at a time |
 | `input` | `InputSender`, `InputQueue`, `TakenInput` | The client's sender of samples and the server's queue for one connection |
@@ -153,7 +153,8 @@ them. So `net-pack` builds on `net-api-m4`, as `net-client` does.
   for a frame loop that does not poll (a window being dragged, a debugger); they are
   acknowledged before they are read, so the server does not slow down, and they have a
   bound: at one more than `MAX_FRAMES_UNREAD` the network half drops every frame that
-  waits, counts them and asks for a resync, and the next frame read is a full frame.
+  waits, counts them and, once the session polls again, asks for a resync, and the next
+  frame read is a full frame.
 - Nothing else is shared. The transport and every connection's channel receiver are the
   network half's alone; the mirror, every interest and every channel sender the packer's;
   every input queue the session half's.
@@ -224,35 +225,38 @@ them. So `net-pack` builds on `net-api-m4`, as `net-client` does.
   of time. The loopback's link answers `Ordered`; UDP on the machine's loopback address
   answers `Unordered`, so the transport that ships is held to every arrival; `Impaired`
   with no loss answers `Unordered`, since its jitter reorders, and with loss `Lossy`.
-- Every transport bounds what one `poll` yields, and hands a connection's close over
-  behind every datagram sent on it before the close, from either end.
+- Every transport hands a connection's close over behind every datagram sent on it
+  before the close, from either end, as far as the network keeps their order. A
+  transport that reads a socket bounds what one `poll` reads; the loopback and
+  `Impaired` yield what is due.
 - **UDP.** The datagrams, the handshake, the cookie, the token and every cap are
-  `lactose_net_host::wire`'s ("The engine's own transport"). A server keeps nothing for an
-  address before a connect returns its cookie and until then sends that address nothing
-  larger than the datagram it answers. A connect is checked in the order that text gives,
-  and the first check that fails decides: the cookie; the credential's length; whether it
-  repeats a connect already answered; the handshake; the caps. A repeat of a live
-  connection's connect is answered with the same accept whatever the caps say by then,
-  and a repeat of one that ended in the last two `COOKIE_SECONDS` is dropped, so a
-  connect the link duplicated makes no connection nobody holds. Another handshake is
-  refused `Mismatch`, a connect over `connections` `Full`, over `per_address`
-  `AddressFull`. A connect that presents the key of a live connection which no other
-  connection shares is refused by neither cap: the player whose link dropped takes the
-  seat back on a full server, where the dead connection counts until its timeout
-  (decision 5.8). An address is an IPv4 address whole or the first 64 bits of an IPv6
-  one, and the port is no part of it. A connect whose token cannot be drawn because
-  `Entropy::fill` failed is dropped unanswered. `player_key` answers the credential of
-  the connect. A dial resends its current step every 250 ms of the instants given and
-  gives up, `TimedOut`, after `CONNECTION_TIMEOUT`; it drops and counts a cookie, an
-  accept or a refuse that is not its dial's. `UdpPacket::parse` is the only parser of
-  what a socket yields: a refuse for a mismatch parses to the server's whole handshake
-  (`UdpRefusal`), and the client makes the trait's `Refusal` of it with
-  `Handshake::check`. One `poll` reads at most `MAX_DATAGRAMS_PER_POLL` datagrams and
-  yields their events in the socket's order; `poll` and `send` never block, and `wait` is
-  the one call that may.
+  `lactose_net_host::wire`'s ("The engine's own transport"). A server keeps nothing for
+  an address before a connect returns its cookie and until then sends that address
+  nothing larger than the datagram it answers. A connect is checked in the order that
+  text gives, and the first check that fails decides: the cookie; the credential's
+  length; whether it repeats a connect already answered; the handshake; the caps. A
+  repeat of a live connection's connect is answered with the same accept whatever the
+  caps say by then, and a repeat of one that ended in the last two `COOKIE_SECONDS` is
+  dropped, so a connect the link duplicated makes no connection nobody holds. Another
+  handshake is refused `Mismatch`, a connect over `connections` `Full`, over
+  `per_address` `AddressFull`. The caps count keys: two live connections of one key
+  count as one, and a third is refused `Full`. So the player whose link dropped takes
+  the seat back on a full server, where the dead connection stands until its timeout
+  (decision 5.8); an address that dials twice with each of its keys takes nobody's place
+  by it; and a server holds at most twice its cap of connections. An address is an IPv4
+  address whole or the first 64 bits of an IPv6 one, and the port is no part of it. A
+  connect whose token cannot be drawn because `Entropy::fill` failed is dropped
+  unanswered. `player_key` answers the credential of the connect. A dial resends its
+  current step every 250 ms of the instants given and gives up, `TimedOut`, after
+  `CONNECTION_TIMEOUT`; it drops and counts a cookie, an accept or a refuse that is not
+  its dial's. `UdpPacket::parse` is the only parser of what a socket yields: a refuse
+  for a mismatch parses to the server's whole handshake (`UdpRefusal`), and the client
+  makes the trait's `Refusal` of it with `Handshake::check`. One `poll` reads at most
+  `MAX_DATAGRAMS_PER_POLL` datagrams and yields their events in the socket's order;
+  `poll` and `send` never block, and `wait` is the one call that may.
 - **Loopback.** No socket and no handshake's datagrams. A dial is accepted or refused at
   the server's next `poll`: refused `Mismatch` for another handshake and `Full` over
-  `connections`, with UDP's exception for a held key. Every datagram arrives once, whole,
+  `connections`, which counts keys as UDP's does. Every datagram arrives once, whole,
   in the order sent, at the first `poll` of the receiving end after its `send`, and a
   close behind them. One server `poll` has one order: the dials since the last, in the
   order made, each given the next connection ID; then the connections in ascending ID,
@@ -261,11 +265,14 @@ them. So `net-pack` builds on `net-api-m4`, as `net-client` does.
   still waiting when the server's end is dropped ends `Failed`. Each end is `Send`, and
   the two directions of a connection are queues behind one mutex each.
 - **Impaired.** Wraps either end of either transport. What it does to a datagram is drawn
-  from its seed in the order of the calls made on it; see its type's text. A close waits
-  behind the datagrams it holds for the connection, both ways: a `Disconnected` from the
+  from its seed in the order of the calls made on it; see its type's text. A close
+  follows the datagrams it holds for the connection, both ways: a `Disconnected` from the
   transport below is yielded after the datagrams that transport yielded before it, and a
-  `disconnect` reaches the transport below after the sends made before it. So the reason
-  an end sends as its last datagrams crosses the link under the link's loss and delay.
+  `disconnect` hands the transport below the sends still held, at the call, and then the
+  close. An end is closed in the pass that sends its reason and polls its transport no
+  more, so a close that waited for a later `poll` would never leave, and the reason with
+  it. So the reason an end sends as its last datagrams crosses the link under the link's
+  loss, without what was left of its delay.
   Its `stats` answer no round trip. It is the only place a recorded test's loss and delay
   come from (decision 5.1).
 - **What a later backend is owed** (decision 5.7). A join's credential is opaque bytes a
@@ -311,8 +318,14 @@ them. So `net-pack` builds on `net-api-m4`, as `net-client` does.
   crate's terms: a message is *handed on* when `ChannelReceiver::take` returns it, and
   *reported delivered* when `ChannelSender::receipt` appends its sequence.
 - A sender's resend clock is its own. `ChannelSender` measures its round trip from the
-  instants `next` and `receipt` are given, by the fragments it wrote once, starting at
-  `INITIAL_ROUND_TRIP_MILLIS`. It writes a fragment again only when a round trip and a
+  instants `next` and `receipt` are given, from each fragment's first write, starting at
+  `INITIAL_ROUND_TRIP_MILLIS` and never more than `MAX_ROUND_TRIP_MILLIS`. A fragment
+  written again is measured from its first write, which reads long and never short: a
+  link whose round trip passes the resend delay is learnt within a second, where a
+  measure of the fragments written once alone would never learn it and would send
+  everything twice; and a fragment the link lost is measured at least a resend delay too
+  long, so under loss the estimate stands above the link's round trip, by no more than
+  the cap allows. It writes a fragment again only when a round trip and a
   half and one `RECEIPT_INTERVAL_MILLIS` have passed with no receipt covering it: never at
   the instant it wrote it, so a caller that drains `next` at one instant ends, and never
   before the receipt that would have covered it could arrive. Nobody gives a sender a
@@ -363,23 +376,33 @@ them. So `net-pack` builds on `net-api-m4`, as `net-client` does.
 
 - Every state datagram that parses is observed by the estimator, staged or not: its tick,
   its margin, and the round trip its header measures, which is the time since the input
-  datagram it acknowledges was sent less `held`.
+  datagram it acknowledges was sent less `held`. So a client whose resync request waits
+  out its spacing, or waits for a place, keeps its clock: it is sent state datagrams
+  until its frame's cut and from it. Two waits are silent. A client admitted hears none
+  until its first frame's cut, so its estimator's first observation is of the cut's
+  tick or later, and it has the frame's flight to settle in before the frame is staged.
+  After a full gathered frame every connection hears none until its own frame's cut,
+  which comes in the order of places: the estimate coasts for that long, and the idle
+  receipt keeps the connection.
 - `held` is counted to the `now` the packer was given. `PackerTask::run(now)` reads no
   clock: its caller reads `now` immediately before the call, on the thread that makes it.
   A round trip then reads long by one `pack` and by the datagram's wait for the network
   half's next pump. A caller that passes an older instant, a frame's `now` to a job that
   ran later, adds the difference to every client's round trip and half of it to its lead.
+  An input datagram that arrived after that `now` has a `held` of zero. The same holds
+  for a channel's sender, which is given a receipt's arrival and the `now` of `pack`: an
+  instant before the latest it was given counts as that one.
 - `ClientSession::clock(now)` evaluates the estimator's state as of the network half's
   last pass at the caller's `now`, so the estimate does not age in a mailbox.
 
 ### The server end
 
 - **A connection.** `ServerEvent::Connected` carries the key its handshake presented.
-  Nothing is sent to a connection, and its samples are dropped, until
-  `ServerSession::admit`. `app` owns the table from key to seat: it admits a connection
-  whose key holds a seat at once, and one whose join it applied once the player has its
-  entity. A transport that answers no key for a connection it reported is closed by the
-  network half and never reported.
+  Nothing but the idle receipt is sent to a connection, and its samples are dropped,
+  until `ServerSession::admit`. `app` owns the table from key to seat: it admits a
+  connection whose key holds a seat at once, and one whose join it applied once the
+  player has its entity. A transport that answers no key for a connection it reported is
+  closed by the network half and never reported.
 - **A seat taken.** `admit` of a player another connection is admitted as ends that
   connection with `EndReason::SeatTaken`, by the session half's own hand: its queue goes
   at the call, the end goes to the network half from the call, and nothing more is
@@ -421,7 +444,12 @@ request, a gather that starts over and a table replaced after a cut
   (`StagingFrame::claims`, `StagingFrame::binds`) and come from nowhere else: the packer
   gives a claim to `ClientInterest::set_claimed` for each client that names the entity,
   at the frame that states it, and after each `enter` of an entity the mirror has
-  claimed by that client's player. It carries the fact. Who may claim what, and what two
+  claimed by that client's player. A frame that states another player than the mirror
+  has is a claim written over another: at that frame the packer takes the claim from the
+  client of the player that had it and gives it to the client of the one that has it.
+  The frames state such a write because the gather reads `ClaimedBy` itself and not the
+  structural log, which records none (`lactose-net-api`'s README, "Milestone 4's
+  additions"). It carries the fact. Who may claim what, and what two
   players' claims of one body mean, is D203's and not decided here. A full gathered frame
   replaces the mirror, and every admitted client then wants a full frame.
 - **Who decides relevance.** The packer. At each gathered frame a client *wants* the
@@ -433,7 +461,8 @@ request, a gather that starts over and a table replaced after a cut
   A region in the interest that is no longer wanted leaves: its `Irrelevant` is queued,
   stamped with the frame's tick, `RegionInterest::leave` is given the message's sequence,
   and `Unready` is reported if it was ready. None of this happens for a connection from
-  the moment it wants a full frame until that frame is queued: its relevance stands.
+  the request of its full frame's cut, or from a full gathered frame, until that frame is
+  queued: its relevance stands.
 - **A cut.** `Cut { request, tick, .. }` is honoured only if `tick` is the tick of the
   gathered frame given last; otherwise it is void, counted, and asked again under a new
   id. A server end's session half stamps that tick itself, so a cut is void only for a
@@ -462,14 +491,18 @@ request, a gather that starts over and a table replaced after a cut
   region's change stamped after the frame's tick; what is stamped at or before it is in
   the frame. Nothing is queued to a connection before its first full frame's cut.
 - **A full frame.** A client wants one when it is admitted, when its `ResyncRequest`
-  arrives and at a full gathered frame. From then until the frame's cut it is sent no
-  state datagram: its handles are about to start over. The packer asks for the cut
-  (`full` set, every wanted region) once the connection holds a place, and for an
-  admission not before the mirror holds the player's entity in a region of the atlas. At
-  the cut it replaces the client's interest in one call,
+  arrives and at a full gathered frame. From a full gathered frame until the frame's cut
+  it is sent no state datagram, since the mirror its handles name was replaced; while a
+  request waits it is sent them as before, under the epoch it has, and a client admitted
+  and not yet cut its first frame has no handles and is sent none. The packer asks for
+  the cut (`full` set, every wanted region) once the connection holds a place, and for
+  an admission not before the mirror holds the player's entity in a region of the atlas.
+  At the cut it replaces the client's interest in one call,
   `ClientInterest::resync(tick, regions, entities)`: `regions` are the request's but for
   those answered unavailable, and `entities` every entity the mirror has residing in
-  them, each with the receiving player's claim, in ascending key order. It reports
+  them, each with the receiving player's claim: the player's own entity first, then
+  those it has claimed, then the rest, each in ascending key order, so that what the cap
+  on entities named leaves unnamed is never the entity `JoinAccepted` names. It reports
   `Unready` for each region that was ready and takes the frame's spawns and statements
   from the mirror as it stands, at `tick`, for the entities the interest then names. The
   frame carries the interest's new epoch, and so does every state datagram packed from
@@ -496,8 +529,9 @@ request, a gather that starts over and a table replaced after a cut
   and `Packer::waiting` read both). A place is held from the request of the frame's cut
   to the report of the frame's delivery, and the connection is sent fragments at
   `JoinBudget::packets_per_second` from the frame's first fragment until then. It is given
-  back at that report, at the connection's end, and when the request is void for the
-  player's own region; it is held for no client's load. Outside a place, a connection's
+  back at that report, at the connection's end, when the request is void for the
+  player's own region, and past the limit below; it is held for no client's load. Outside
+  a place, a connection's
   fragments leave at its send rate, beside its state datagrams; `SendBudget::bytes_per_packet`
   is the state datagram's and bounds no fragment.
 - **A place held without progress.** A place makes progress when its cut is answered,
@@ -507,27 +541,54 @@ request, a gather that starts over and a table replaced after a cut
   `JoinEnded` if its frame was never queued (a cut nobody answered, a document never
   handed over or refused: the server could not make the frame), and with `Protocol` if it
   was (the channel's own stall). So four connections that report nothing hold the four
-  places for twenty seconds and no longer.
+  places for twenty seconds and no longer. Progress alone keeps no place for ever. A
+  place held from its frame's first fragment for `UNREPORTED_STALL_SECONDS` and three
+  times the time its fragments take at `JoinBudget::packets_per_second` is given back
+  and counted (`places_outlasted`); the connection stays, and the rest of its frame
+  leaves at its send rate, as any connection's fragments do outside a place: the packer
+  serves them from that connection's `SendBudget`, beside its state datagrams, and the
+  channel's own limits still hold for it. The connection takes no place again for that
+  frame. When it next wants a full frame it asks as any connection does, at the back of
+  the order of asking. So a client that reports one new fragment every nineteen seconds
+  holds a place for twenty-one seconds with a join's frame of 27 fragments and for 71
+  with the largest a message carries, not for hours, and a slow honest client loses the
+  faster rate and nothing else.
 - **How often a client may ask.** A `ResyncRequest` asks for a place no sooner than
-  `RESYNC_SPACING_TICKS` gathered frames after the cut of the connection's last full
-  frame. One that arrives sooner asks when they have passed and is not dropped; the
-  connection wants a frame, and is sent no state datagram, from the request's arrival.
-  The frames of an admission and of a full gather are not delayed.
+  `RESYNC_SPACING_TICKS` gathered frames after the cut of the last full frame the
+  connection asked for. The frames of an admission and of a full gather are not delayed
+  and do not count, so the first request after a join asks at once. One that arrives
+  sooner asks when they have passed and is not dropped. Until its frame's cut the
+  connection is sent its state datagrams as before: a client that awaits a frame drops
+  them, and its clock observes them; one whose wait a gather's frame has ended stages
+  them. A frame is one the connection asked for when a `ResyncRequest` was what made the
+  connection want it; a request that waits when a full gather comes is answered by the
+  gather's frame, which does not count. With `MAX_FRAMES_UNREAD`'s request, which a
+  client sends only once its session polls again, a client nobody reads costs no frame
+  and one that returns is cut one at once.
 - **A document refused after its cut** (`Refused`). For a full frame the request is void
   and is made again without the region, which is unavailable to the client for
   `CUT_RETRY_TICKS`; the connection keeps its place, unless the region is the player's
   own. For a region entering, the region leaves as above: an `Irrelevant` the client never
   saw a `Relevant` for unloads nothing.
+- **A full frame cut again.** A full frame's request is made again, with a region left
+  out, when a document of it is refused and when the frame does not fit a message. A
+  region left out stays out until the frame is queued, however long the rounds take, and
+  for `CUT_RETRY_TICKS` from the cut that left it out if that is later; then it enters as
+  any region does, in a message of its own. One frame's request is made again at most
+  `MAX_FULL_FRAME_RECUTS` times, and the last of them asks for the player's own region
+  alone, whatever was refused or left out before. So a frame is cut at most four times
+  for one place. If the player's own region alone is refused, the place is given back as
+  above; if it does not fit, the connection ends.
 - **What does not fit.** Whatever the caps allow has a fate that leaves the client
   consistent with the server, and only one of them ends a connection.
 
   | What | Its fate | Counted |
   |---|---|---|
-  | A full frame that does not fit a message (`compress` refuses it) | The request is void and is made again without the region farthest from the player's own as the atlas measures, the greatest `RegionId` among equals; that region is unavailable to the client for `CUT_RETRY_TICKS` and then enters as any region does. The connection keeps its place | `too_large` |
-  | A full frame of the player's own region alone that does not fit | The connection ends with `JoinEnded` | `too_large` |
+  | A full frame that does not fit a message (`compress` refuses it) | The request is void and is made again without the region farthest from the player's own as the atlas measures, the greatest `RegionId` among equals; that region is unavailable to the client for `CUT_RETRY_TICKS` and then enters as any region does. A region left out stays out until the frame is queued, however long the rounds take. The request made again for the `MAX_FULL_FRAME_RECUTS`th time is for the player's own region alone. The connection keeps its place | `too_large` |
+  | A full frame of the player's own region alone that does not fit | The connection ends with `JoinEnded`: it is the least a join needs, and a frame cut `MAX_FULL_FRAME_RECUTS` times again has come down to it | `too_large` |
   | A region's `Relevant` or `Assets` that does not fit a message | The region leaves that client's relevance as any region does, and is unavailable to it for `CUT_RETRY_TICKS`. A region that never fits is never loaded by that client, whose player the server holds at its border | `too_large` |
   | An entity past `MAX_ENTITIES_PER_CLIENT` | Held unnamed (`ClientInterest::unnamed`) and entered, in ascending key order, as handles come free. Its destruction or its leaving is owed by key meanwhile, so the client's copy from the region's document is stale and never a ghost | `over_cap` |
-  | An entity whose largest send does not fit one state datagram (`wire`, "What must fit") | Held unnamed the same way and not entered while it does not fit. One that comes to exceed the limit while named, by a component added, is sent a `Left` tombstone that names the region it resides in, which releases its handle and its slot and leaves the client's copy standing, and is then held unnamed | `oversize` |
+  | An entity whose largest send does not fit one state datagram (`wire`, "What must fit") | Held unnamed the same way and not entered while it does not fit. One that comes to exceed the limit while named, by a component added, is sent a `Left` tombstone that names the region it resides in, which releases its handle and its slot and leaves the client's copy standing, and is then held unnamed. The packer puts its key into `unnamed` itself, after the `leave` | `oversize` |
 
 - **What goes to everyone.** A time scale and a stamped failure are one message to each
   admitted client whose first full frame has been cut, behind that frame. A client
@@ -538,9 +599,10 @@ request, a gather that starts over and a table replaced after a cut
   for `CUT_RETRY_TICKS`.
 - **A send interval.** Each admitted connection is sent at most one state datagram every
   `1 / SendBudget::packets_per_second` of the instants given, one only when a frame was
-  gathered since its last, and none while it wants a full frame that is not yet cut: a
-  state datagram's tick is the tick of the frame given last, and a client stages none
-  whose tick is not after the newest it staged. What did not fit, and what was lost, goes
+  gathered since its last, and none from a full gathered frame until the connection's
+  full frame is cut, nor before the cut of its first: a state datagram's tick is the
+  tick of the frame given last, and a client stages none whose tick is not after the
+  newest it staged. What did not fit, and what was lost, goes
   in a later tick's datagram by its priority. A server that does not tick sends no state
   datagram, and the idle receipt keeps its connections (`IDLE_RECEIPT_MILLIS`).
 - **What ends a connection.** The player's own region alone not fitting a message, and a
@@ -565,8 +627,14 @@ request, a gather that starts over and a table replaced after a cut
   the client holds, whether the client asked or not.
 - **Frames nobody reads.** At one more than `MAX_FRAMES_UNREAD` frames waiting for
   `ClientSession::poll`, the network half drops every frame that waits, keeps the other
-  events, counts the frames (`overrun`) and asks for a resync with `BehindCatchUp`. The
-  next frame the session reads is a full frame.
+  events, counts the frames (`overrun`), stages nothing more, and asks for a resync with
+  `BehindCatchUp` at its first pass after the session's next `poll`: while nobody reads,
+  it asks for nothing. From the drop the receiver awaits a full frame as after a request,
+  and the request goes only if one is still awaited at that pass: a frame the server sent
+  unasked meanwhile is staged and ends the wait. The next frame the session reads is a
+  full frame. A window held for ten minutes is cut one frame, when it is let go; asked at
+  the drop, it was cut one every `RESYNC_SPACING_TICKS` for as long as it was held, each
+  dropped unread in its turn.
 - **Leaving.** `ClientSession::leave`, and dropping the session half, send
   `EndReason::Left` and close the end.
 - **Closed.** `ClientSession::closed` is true once the network half is closed or was
@@ -620,11 +688,12 @@ buffer", which `crates/net-host/tests` runs a model of. What this crate adds:
 | A receipt older than one already applied | a channel sender | Ignored and counted |
 | A document or a refusal for a region the interest no longer holds as it was cut | the packer | Dropped and counted |
 | A `ResyncRequest` while a full frame is awaited | the client's network half | Dropped and counted; the frame on its way answers it |
-| A `ResyncRequest` within `RESYNC_SPACING_TICKS` of the connection's last full frame's cut | the packer | Waits for them, then asks for a place |
+| A `ResyncRequest` within `RESYNC_SPACING_TICKS` of the cut of the last frame the connection asked for | the packer | Waits for them, then asks for a place; the connection is sent its state datagrams meanwhile |
 | A full frame nobody asked for | the client | Staged as any full frame |
 | A region's `Relevant` or `Assets` that does not fit a message | the packer | The region is unavailable to that client for `CUT_RETRY_TICKS`; counted; the connection stays |
-| A full frame that does not fit a message | the packer | Cut again with its farthest region left out; the connection stays |
-| More than `MAX_FRAMES_UNREAD` frames wait for the session | the client's network half | The frames are dropped and counted, and a resync is asked for |
+| A full frame that does not fit a message | the packer | Cut again with its farthest region left out, at most `MAX_FULL_FRAME_RECUTS` times, the last of the player's own region alone; the connection stays |
+| More than `MAX_FRAMES_UNREAD` frames wait for the session | the client's network half | The frames are dropped and counted, nothing more is staged, and a resync is asked for at the first pass after the session's next `poll` |
+| A place in the join budget held for `UNREPORTED_STALL_SECONDS` and three times its frame's sending time | the packer | The place is given back and counted; the connection stays, and the rest of its frame leaves at its send rate |
 | A fragment the channel refuses; a receiver sent no fragment it lacked for `PARTIAL_MESSAGE_SECONDS`; a sender no receipt advances for `UNREPORTED_STALL_SECONDS`; a message that does not expand or parse; a receipt whose `next` is past the sequence after the last message begun, or with an entry for a message not begun or of another fragment count; a sender past `MAX_UNREPORTED_BYTES` | either end | The end sends `EndReason::Protocol` `CLOSE_REPEATS` times, calls `disconnect` and reports `Ended::Local(Protocol)` |
 | A spawn with no slot | the client | The same |
 | A full frame of the player's own region alone that does not fit a message; a place in the join budget whose frame was not queued within `UNREPORTED_STALL_SECONDS` | the packer | The same, with `EndReason::JoinEnded` |
@@ -675,14 +744,29 @@ The facade owes only what compiles: the static assertions at the foot of `src/li
 (every type that changes threads is `Send`, the dialer and the schema are `Sync`, and
 `NetworkHalf` admits the two network halves alone), and the nine sketches of
 `tests/consumers.rs`. The rules of the packer and the receiver are proved now, over
-models, in `crates/net-host/tests`, with the rules of this file's fix round among them
-(`tests/full_frames.rs`, `tests/channel.rs`); each lane above owes the proofs the plan's
-table names for it, over what it builds, and these beside them:
+models, in `crates/net-host/tests`, with the rules of this file's two fix rounds among
+them (`tests/full_frames.rs`, `tests/channel.rs`); each lane above owes the proofs the
+plan's table names for it, over what it builds, and these beside them:
 
 - `net-transport`: a pump held open while `leave` and `stop` run, with the reason heard
   at the peer; a flooded socket that neither holds a pump open nor delays `stop`; each
-  platform's `wait` measured where CI runs it; the three wrong loopbacks of
-  `crates/net-host/tests/consumers.rs` failing the suite as they do there.
+  platform's `wait` measured where CI runs it; the five wrong loopbacks of
+  `crates/net-host/tests/consumers.rs` failing the suite as they do there; an end that
+  leaves over an `Impaired` link with a delay, heard at its peer; an address that dials
+  twice with each of four keys holding four of a server's cap and not eight.
+- `net-wire`: the channel's sender over a link slower than its first delay, over one that
+  slows down and over one that recovers, each sent at most a tenth more than once, as
+  `crates/net-host/tests/channel.rs` models; a receipt's instant before the `now` that
+  follows it.
+- `net-client`: frames dropped unread asking once the session reads again and not
+  before, with a gather's frame in between; no frame for a window held ten minutes and
+  one when it is let go.
 - `net-pack`: a `Ready` appended behind a `Disconnected`, and a seat traded while the new
   connection drops, as interleavings of the three parts; the three parts on three threads
-  over the loopback.
+  over the loopback; the first request after a join cut at once and a second inside the
+  spacing deferred; a connection sent its state datagrams while its request waits; a place
+  given back at the limit on its length with the connection kept and its frame finished;
+  a full frame cut again at most `MAX_FULL_FRAME_RECUTS` times and the last time of the
+  player's own region alone; a key held unnamed given to `leave` when its region leaves;
+  the player's own entity named first in a frame past the cap; a claim written over
+  another taken from one client and given to the other at the frame that states it.

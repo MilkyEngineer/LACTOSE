@@ -31,10 +31,22 @@ use crate::wire::WireSchema;
 /// not poll for longer (a window being dragged, a debugger) is past what catching up
 /// recovers, and its frames are acknowledged already, so the server would not slow down.
 /// At one frame more the network half drops every frame that waits, counts them
-/// ([`ClientNetworkCounters::overrun`]) and asks for a resync as
-/// [`ClientSession::resync`] would, with `ResyncReason::BehindCatchUp`: the next frame
-/// the session reads is a full frame, which replaces what the dropped ones would have
-/// built. The other events that wait are kept.
+/// ([`ClientNetworkCounters::overrun`]), stages nothing more, and asks for a resync at
+/// its first pass after the session's next [`poll`](ClientSession::poll): while nobody
+/// reads, it asks for nothing. The other events that wait are kept.
+///
+/// From the drop its receiver awaits a full frame, as after a request: it stages no
+/// state datagram, and the clock still observes each. The request is the one
+/// [`ClientSession::resync`] would send, with `ResyncReason::BehindCatchUp`, and it goes
+/// only if a full frame is still awaited at that pass: one the server sent unasked
+/// meanwhile, a gather's, is staged when it arrives and ends the wait, and the frames
+/// after it count towards the limit again. So the next frame the session reads is a full
+/// frame, which replaces what the dropped ones would have built; a window held for ten
+/// minutes costs the server no frame while it is held and one when it is let go; and a
+/// session that polls too seldom to keep up is cut a frame no more often than
+/// [`RESYNC_SPACING_TICKS`](crate::pack::RESYNC_SPACING_TICKS) allows. Asked at the drop
+/// instead, each frame cut would arrive unread, a hundred and twenty more would follow
+/// it, and the half would ask again for as long as nobody read.
 pub const MAX_FRAMES_UNREAD: usize = 120;
 
 /// What a client end is built with.
@@ -143,7 +155,9 @@ pub struct ClientSession {
 }
 
 impl ClientSession {
-    /// Appends the events since the last call, in order.
+    /// Appends the events since the last call, in order, and tells the network half
+    /// that somebody reads: a resync it owes for frames dropped unread
+    /// ([`MAX_FRAMES_UNREAD`]) goes at its first pass after this call.
     pub fn poll(&mut self, events: &mut Vec<ClientEvent>) {
         todo!()
     }
@@ -169,11 +183,12 @@ impl ClientSession {
     }
 
     /// Asks for a full frame. The network half sends the request at its next pass
-    /// unless its receiver awaits a full frame already (after an earlier request, or
-    /// before the join's): the request is then dropped and counted
-    /// ([`ClientNetworkCounters::resyncs_dropped`]), since the frame on its way answers
-    /// it, and a second frame would be cut for nothing. So a caller asks as often as it
-    /// has a reason and keeps no state of its own.
+    /// unless its receiver awaits a full frame already (after an earlier request, before
+    /// the join's, or after frames were dropped unread): the request is then dropped and
+    /// counted ([`ClientNetworkCounters::resyncs_dropped`]), since the frame on its way
+    /// answers it, or the request the half owes for the dropped frames does, and a
+    /// second frame would be cut for nothing. So a caller asks as often as it has a
+    /// reason and keeps no state of its own.
     ///
     /// Frames the network half staged before it took the request may still be reported,
     /// a full frame among them, and are ordinary frames: every full frame replaces what

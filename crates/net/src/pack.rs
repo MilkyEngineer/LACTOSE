@@ -31,15 +31,36 @@ use crate::wire::{Receipt, WireSchema};
 /// document was refused, and one whose message did not fit. One second.
 pub const CUT_RETRY_TICKS: u32 = 60;
 
-/// The least number of gathered frames between the cut of a connection's full frame and
-/// the cut of the next one its client asks for: five seconds, which is both the time
+/// The least number of gathered frames between the cuts of two full frames that a
+/// connection's client asks for: five seconds, which is both the time
 /// after which a client that was cut off asks and the limit of a client's hold of a
 /// frame for its loads (`docs/plans/milestone-4.md`, section 1 and decision 5.2), so a
 /// request made at either limit does not wait on a server that keeps its pace. A
-/// `ResyncRequest` that arrives sooner, as for a load that fails at once, waits out the
-/// rest and is never dropped. It does not delay the full frame of an admission or of a
-/// gather that started over.
+/// `ResyncRequest` that arrives sooner after a frame the client asked for, as for a
+/// second load that fails at once, waits out the rest and is never dropped. The full
+/// frame of an admission or of a gather that started over is not delayed by it and does
+/// not count for it: the first request after a join asks at once, as for a region whose
+/// load fails a second into the session.
+///
+/// A frame is one the client asked for when a `ResyncRequest` was what made the
+/// connection want it. A request that waits when a full gather comes is answered by the
+/// gather's frame, which does not count.
 pub const RESYNC_SPACING_TICKS: u32 = 300;
+
+/// How many times the packer asks again for the cut of one full frame that could not be
+/// queued as it was cut, because a document of it was refused or because it does not fit
+/// a message. Each time but the last the request leaves out one region: the one refused,
+/// or the one farthest from the player's own. The last time it asks for the player's own
+/// region alone, which is the least a join needs; if that does not fit, the connection
+/// ends with `JoinEnded`. So a frame is cut at most four times for one place, however
+/// many regions a client wants and whatever they hold. A region left out stays out until
+/// the frame is queued and enters afterwards as any region does, in a message of its own.
+///
+/// Three, since a frame over the limit by a region or two keeps the rest, and one over
+/// it by more is content the server cannot send whole however it is cut: each cut is a
+/// document of every region still asked for, made between the server's ticks, while the
+/// connection holds one of the join budget's places.
+pub const MAX_FULL_FRAME_RECUTS: u32 = 3;
 
 /// The budget full frames are sent under (decision 5.2).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -97,8 +118,8 @@ pub struct CutRequest {
 /// What a packer is told, in the order it is told it.
 #[derive(Clone, Debug)]
 pub enum PackerInput {
-    /// The transport established a connection. Nothing is sent to it before
-    /// [`Admit`](Self::Admit).
+    /// The transport established a connection. Nothing but the idle receipt is sent to
+    /// it before [`Admit`](Self::Admit).
     Connected {
         /// The connection.
         connection: ConnectionId,
@@ -162,10 +183,12 @@ pub enum PackerInput {
         document: Arc<RegionRelevance>,
     },
     /// A document of an answered request cannot be made after all. For a full frame the
-    /// request is void and is made again without the region; for a region that was
-    /// entering, the region leaves the client's relevance as any region does. Either way
-    /// the region is unavailable to the client for [`CUT_RETRY_TICKS`]. Ignored, and
-    /// counted, where a document of the request would be dropped.
+    /// request is void and is made again without the region, as
+    /// [`MAX_FULL_FRAME_RECUTS`] bounds it; for a region that was entering, the region
+    /// leaves the client's relevance as any region does. Either way the region is
+    /// unavailable to the client for [`CUT_RETRY_TICKS`], and one left out of a full
+    /// frame until that frame is queued if that is later. Ignored, and counted, where a
+    /// document of the request would be dropped.
     Refused {
         /// The request.
         request: CutId,
@@ -245,8 +268,10 @@ pub enum PackerInput {
         ready: ClientReady,
     },
     /// A `ResyncRequest` arrived: the connection wants a full frame, whose cut is not
-    /// asked for before [`RESYNC_SPACING_TICKS`] have passed since its last. A request
-    /// from a connection that wants one already changes nothing.
+    /// asked for before [`RESYNC_SPACING_TICKS`] gathered frames have passed since the
+    /// cut of the last frame its client asked for. Until that cut the connection is
+    /// sent its state datagrams as before. A request from a connection that wants a
+    /// frame already changes nothing.
     Resync {
         /// The connection.
         connection: ConnectionId,
@@ -328,11 +353,16 @@ pub struct PackerCounters {
     pub oversize: u64,
     /// Messages that did not fit `MAX_MESSAGE_BYTES` or `MAX_EXPANDED_MESSAGE_BYTES`: a
     /// region's `Relevant` or `Assets`, which made the region unavailable to one client,
-    /// or a full frame, which was cut again with a region fewer.
+    /// or a full frame, which was cut again with fewer regions or, the player's own
+    /// alone, ended its connection.
     pub too_large: u64,
     /// Connections ended because they held a place in the join budget with no progress
     /// for `UNREPORTED_STALL_SECONDS`.
     pub stalled: u64,
+    /// Places in the join budget given back because a frame was in flight for longer
+    /// than a place is held; the connection stayed, and the rest of its frame left at
+    /// its send rate.
+    pub places_outlasted: u64,
     /// Inputs ignored: for a connection that is not established, or a `Relevant` given
     /// as a region's change.
     pub ignored: u64,

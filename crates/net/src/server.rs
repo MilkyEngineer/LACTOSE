@@ -40,7 +40,8 @@ pub fn server<T: Transport>(
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ServerEvent {
     /// The transport established a connection whose handshake presented `key`. Nothing
-    /// is sent to it, and its inputs are dropped, until it is admitted.
+    /// but the idle receipt is sent to it, and its inputs are dropped, until it is
+    /// admitted.
     Connected {
         /// The connection.
         connection: ConnectionId,

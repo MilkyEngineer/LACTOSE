@@ -425,7 +425,8 @@ pub fn encode_input(datagram: &InputDatagram, out: &mut Vec<u8>) -> Result<()> {
 
 /// Appends the fragment's bytes to `out`, beginning with its kind. Fails with
 /// `InvalidData`, leaving `out` as it was, for an index not below the count, a count of
-/// zero or over `MAX_FRAGMENTS_PER_MESSAGE`, and a piece that is empty or longer than
+/// zero or over `MAX_FRAGMENTS_PER_MESSAGE`, a piece that is empty or longer than
+/// `FRAGMENT_PAYLOAD_BYTES`, and a piece that is not the last and is not exactly
 /// `FRAGMENT_PAYLOAD_BYTES`.
 pub fn encode_fragment(fragment: &Fragment<'_>, out: &mut Vec<u8>) -> Result<()> {
     todo!()
