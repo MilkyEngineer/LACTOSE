@@ -641,7 +641,8 @@ fn a_peer_that_acknowledges_what_was_never_sent_is_refused() {
     let refused = [
         ("past the last begun", of(4, &[])),
         ("past one not written whole", of(3, &[])),
-        ("half the range past", of(32_767, &[])),
+        ("nearly half the range past", of(32_767, &[])),
+        ("half the range, which is neither before nor after", of(32_768, &[])),
         ("one never begun", of(0, &[entry(3, 1, &[1])])),
         ("one never queued", of(0, &[entry(9, 1, &[1])])),
         ("one behind its next", of(2, &[entry(1, 9, &[1, 0])])),

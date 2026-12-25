@@ -14,6 +14,9 @@
 //! `LACTOSE_HOSTILE_DATAGRAMS` sets another number than [`DATAGRAMS`]: the nightly
 //! workflow's is larger, and its first inputs are the ones every run has.
 //!
+//! The allocator's counters are the whole process's, so each test here runs alone in one:
+//! nextest gives it that, and `cargo test` only with `--test-threads=1`.
+//!
 //! What the harness cannot see: the memory zstd's own C code takes to expand a frame, which
 //! is its fixed context and no more, since a frame is expanded into room of this crate's.
 
@@ -641,7 +644,7 @@ fn no_receipt_breaks_the_sender() {
         }
         // What the text says of it, from what was written: nothing past what was sent.
         let at = receipt.next.0.wrapping_sub(oldest);
-        let stale = at > u16::MAX / 2;
+        let stale = MessageSequence(oldest).after(receipt.next);
         let whole = |at: usize| written.get(at).is_some_and(|(count, sent)| sent.len() == *count);
         let honest =
             stale || ((0..at.into()).all(whole) && states_only(&receipt, oldest, &written));
