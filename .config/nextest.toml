@@ -29,6 +29,17 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 filter = 'test(=io_pool::the_walks_reads_by_pool_and_class)'
 slow-timeout = { period = "60s", terminate-after = 10 }
 
+# The longest test a push runs starts first. nextest starts tests by package, target and name,
+# so in a job of this package alone it would start among the last and end long after them. It
+# took 153 s of the 661 s the package's tests take together in `check (windows-latest, physics)`
+# of ci run 51776003116, and that log, replayed over the job's four cores, has the package's tests
+# take 252 s by name and 179 s with this test first. The order is all it changes, and a test
+# renamed away from the filter loses its place and nothing else. It is unneeded once the test is
+# no longer than its neighbours.
+[[profile.default.overrides]]
+filter = 'package(lactose-app-client) & test(=walk::the_walk_s_comparison_holds_its_vertices_and_its_floors)'
+priority = 100
+
 # What a wait of a millisecond lasts on the machine that runs it (`crates/net/README.md`, "What
 # a wait costs"): the test prints the figures, which the log of each platform's job is to show.
 [[profile.default.overrides]]

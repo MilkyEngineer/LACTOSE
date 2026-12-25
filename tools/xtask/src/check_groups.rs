@@ -9,10 +9,13 @@
 //! that names none, which as cargo arguments would select the whole workspace.
 //!
 //! [`check_workflow`] holds the workflow's `check` job to the table: a matrix that left a group
-//! out, or a step that skipped one, would leave a group untested while every job passed, and
-//! the jobs' own lint and test steps cannot see that, since a group they skip runs none of them.
+//! out on one platform, or a step that skipped one, would leave a group untested there while
+//! every job passed, and the jobs' own lint and test steps cannot see that, since a group they
+//! skip runs none of them. The matrix lists each platform's jobs, and a job may run several
+//! groups, so a platform gives a group a job of its own only where its time asks for one.
 
 use std::collections::BTreeMap;
+use std::iter;
 
 use crate::policy::Policy;
 use crate::repo::Files;
@@ -77,13 +80,14 @@ pub fn check(policy: &Policy, ws: &Workspace) -> Vec<Finding> {
     findings
 }
 
-/// The cargo arguments that select the packages of the group `name`, `-p <package>` each in
-/// the table's order, for a check job to pass to clippy, nextest and the doc tests.
+/// The cargo arguments that select the packages of the groups `names`, `-p <package>` each, the
+/// groups in the order given and the packages of each in the table's, for a check job to pass to
+/// clippy, nextest and the doc tests.
 ///
 /// # Errors
-/// If no group is called `name`, or [`check`] finds anything: a job must not test a division
-/// of the workspace that leaves a package out.
-pub fn arguments(policy: &Policy, ws: &Workspace, name: &str) -> Result<String, String> {
+/// If `names` is empty, repeats a name or holds one that no group has, or [`check`] finds
+/// anything: a job must not test a division of the workspace that leaves a package out.
+pub fn arguments(policy: &Policy, ws: &Workspace, names: &[&str]) -> Result<String, String> {
     let findings = check(policy, ws);
     if !findings.is_empty() {
         let lines: Vec<String> = findings.iter().map(ToString::to_string).collect();
@@ -92,32 +96,78 @@ pub fn arguments(policy: &Policy, ws: &Workspace, name: &str) -> Result<String, 
             lines.join("\n")
         ));
     }
-    let group = policy.check_groups.iter().find(|group| group.name == name).ok_or_else(|| {
-        let names: Vec<String> =
-            policy.check_groups.iter().map(|group| format!("`{}`", group.name)).collect();
-        format!("no check group is called `{name}`; [check_groups] has {}", names.join(" and "))
-    })?;
-    Ok(group.packages.iter().map(|package| format!("-p {package}")).collect::<Vec<_>>().join(" "))
+    if names.is_empty() {
+        return Err(
+            "no group is named, which as cargo arguments selects the whole workspace".to_owned()
+        );
+    }
+    let mut packages = Vec::new();
+    for (at, name) in names.iter().enumerate() {
+        if names[..at].contains(name) {
+            return Err(format!("the check group `{name}` is named twice"));
+        }
+        let group =
+            policy.check_groups.iter().find(|group| group.name == *name).ok_or_else(|| {
+                let known: Vec<String> =
+                    policy.check_groups.iter().map(|group| format!("`{}`", group.name)).collect();
+                format!(
+                    "no check group is called `{name}`; [check_groups] has {}",
+                    known.join(", ")
+                )
+            })?;
+        packages.extend(group.packages.iter().map(|package| format!("-p {package}")));
+    }
+    Ok(packages.join(" "))
 }
 
 /// The repository-relative path of the workflow whose `check` job runs the groups.
 pub const WORKFLOW: &str = ".github/workflows/ci.yml";
 
-/// The `check` job's keys before its steps, `GROUPS` standing for the groups' names: each group
-/// on each platform, with no `include`, `exclude`, condition or other key.
+/// The `check` job's keys before the jobs its matrix lists, with no condition or other key.
 const HEAD: &str = "  check:\n    name: check (${{ matrix.os }}, ${{ matrix.group }})\n    \
      runs-on: ${{ matrix.os }}\n    timeout-minutes: 15\n    strategy:\n      fail-fast: false\n      \
-     matrix:\n        os: [ubuntu-latest, windows-latest, macos-latest]\n        group: [GROUPS]\n    \
-     steps:\n";
+     matrix:\n        include:\n";
+
+/// The line between the matrix's jobs and the steps.
+const STEPS: &str = "    steps:\n";
+
+/// The platforms, on each of which the matrix's jobs run every group.
+const PLATFORMS: [&str; 3] = ["ubuntu-latest", "windows-latest", "macos-latest"];
+
+/// One job of the matrix: `- { os: <platform>, group: <group> }`, with `, with: <groups>` before
+/// the brace where the job runs others too, one space between two. `group` names the job and
+/// its cache.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Job<'a> {
+    os: &'a str,
+    groups: Vec<&'a str>,
+}
+
+impl<'a> Job<'a> {
+    /// The job a line of the matrix lists; `None` if the line has any other form.
+    fn parse(line: &'a str) -> Option<Self> {
+        let keys = line.strip_prefix("          - { os: ")?.strip_suffix(" }")?;
+        let (os, groups) = keys.split_once(", group: ")?;
+        let groups: Vec<&str> = match groups.split_once(", with: ") {
+            Some((group, with)) => iter::once(group).chain(with.split(' ')).collect(),
+            None => vec![groups],
+        };
+        // One word each: anything more is a key or an expression this form does not hold.
+        let word = |name: &str| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        (word(os) && groups.iter().all(|group| word(group))).then_some(Self { os, groups })
+    }
+}
 
 /// What a step hands its command for the group's packages.
 const PACKAGES: &str = "${{ steps.group.outputs.packages }}";
 
-/// Checks that the workflow's `check` job runs every group of the table, in the table's order,
-/// and that its Packages, Clippy, Test and Doctests steps hand each group its packages with no
-/// condition that names a group. The job's head and each of those steps is compared as the
-/// whole text of its block, whole-line comments dropped first, so a key added anywhere in one
-/// is a finding.
+/// Checks that the workflow's `check` job runs every group of the table once on each platform,
+/// and that its Packages, Clippy, Test and Doctests steps hand each job its groups' packages
+/// with no condition that names a group. The job's keys and each of those steps are compared as
+/// whole text, whole-line comments dropped first, and a job its matrix lists has one form, so a
+/// key added anywhere in one is a finding.
 #[must_use]
 pub fn check_workflow(policy: &Policy, files: &Files) -> Vec<Finding> {
     let Some(text) = files.text(WORKFLOW) else {
@@ -147,6 +197,58 @@ fn block(text: &str, head: &str) -> Option<String> {
     Some(format!("{}\n", block.trim_end()))
 }
 
+/// What keeps the jobs of `matrix`, the lines under the check job's `include`, from running each
+/// group of `names` in one job of each platform, as messages.
+fn undivided(names: &[&str], matrix: &str) -> Vec<String> {
+    let mut misses = Vec::new();
+    let mut jobs = Vec::new();
+    for line in matrix.lines().filter(|line| !line.trim().is_empty()) {
+        match Job::parse(line) {
+            Some(job) => jobs.push(job),
+            None => misses.push(format!(
+                "the `check` job's matrix lists `{}`, which is not of the form \
+                 `- {{ os: <platform>, group: <group> }}`, with `, with: <groups>` before the \
+                 brace for others in the same job",
+                line.trim()
+            )),
+        }
+    }
+    for job in &jobs {
+        if !PLATFORMS.contains(&job.os) {
+            misses.push(format!(
+                "the `check` job's matrix lists a job on `{}`, which is not one of the \
+                 platforms {}",
+                job.os,
+                PLATFORMS.map(|os| format!("`{os}`")).join(", ")
+            ));
+        }
+        for group in job.groups.iter().filter(|group| !names.contains(group)) {
+            misses.push(format!(
+                "the `check` job's matrix gives a job on `{}` the group `{group}`, which \
+                 [check_groups] does not have",
+                job.os
+            ));
+        }
+    }
+    for os in PLATFORMS {
+        for name in names {
+            let here = jobs.iter().filter(|job| job.os == os);
+            match here.flat_map(|job| &job.groups).filter(|group| *group == name).count() {
+                1 => {}
+                0 => misses.push(format!(
+                    "the `check` job's matrix has no job on `{os}` that runs the group `{name}` \
+                     of [check_groups], so its packages are not built, linted or tested there"
+                )),
+                times => misses.push(format!(
+                    "the `check` job's matrix runs the group `{name}` of [check_groups] {times} \
+                     times on `{os}`; one job of a platform runs it"
+                )),
+            }
+        }
+    }
+    misses
+}
+
 /// What the `check` job of `workflow` lacks for the groups `names` to be tested, as messages.
 fn misses(names: &[&str], workflow: &str) -> Vec<String> {
     // A whole-line comment would end a block early, and a key after it would go unread. The
@@ -161,25 +263,26 @@ fn misses(names: &[&str], workflow: &str) -> Vec<String> {
             "has no one `check` job, so no job runs the groups of [check_groups]".to_owned(),
         ];
     };
-    let head = HEAD.replace("GROUPS", &names.join(", "));
-    // After the head, only the steps' lines, each indented deeper than the job's keys.
-    let steps = job.strip_prefix(&head).filter(|steps| {
+    // After the matrix's jobs, only the steps' lines, each indented deeper than the job's keys.
+    let parts = job.strip_prefix(HEAD).and_then(|rest| rest.split_once(STEPS));
+    let parts = parts.filter(|(_, steps)| {
         steps.lines().all(|line| line.trim().is_empty() || line.starts_with("      "))
     });
-    let Some(steps) = steps else {
-        return vec![format!(
-            "the `check` job's keys are not exactly those that run each group of [check_groups] \
-             on each platform, `group: [{}]` with no `include`, `exclude`, condition or other \
-             key (tools/xtask/src/check_groups.rs holds the text)",
-            names.join(", ")
-        )];
+    let Some((matrix, steps)) = parts else {
+        return vec![
+            "the `check` job's keys are not exactly those that run each job its matrix lists \
+             under `include`, with no `exclude`, condition or other key \
+             (tools/xtask/src/check_groups.rs holds the text)"
+                .to_owned(),
+        ];
     };
+    let mut misses = undivided(names, matrix);
     let expected = [
         (
             "Packages",
             "      - name: Packages\n        id: group\n        shell: bash\n        env:\n          \
-             GROUP: ${{ matrix.group }}\n        run: |\n          \
-             packages=$(cargo xtask group \"$GROUP\")\n          \
+             GROUP: ${{ matrix.group }}\n          WITH: ${{ matrix.with }}\n        run: |\n          \
+             packages=$(cargo xtask group \"$GROUP\" $WITH)\n          \
              echo \"packages=$packages\" >> \"$GITHUB_OUTPUT\"\n"
                 .to_owned(),
         ),
@@ -202,12 +305,11 @@ fn misses(names: &[&str], workflow: &str) -> Vec<String> {
             format!("      - name: Doctests\n        run: cargo test --doc {PACKAGES} --locked\n"),
         ),
     ];
-    let mut misses = Vec::new();
     for (name, text) in expected {
         if block(steps, &format!("      - name: {name}")).as_deref() != Some(text.as_str()) {
             misses.push(format!(
-                "the `check` job's step `{name}` is not exactly the one that hands each group \
-                 its packages, with no condition or other key (tools/xtask/src/check_groups.rs \
+                "the `check` job's step `{name}` is not exactly the one that hands each job \
+                 its groups' packages, with no condition or other key (tools/xtask/src/check_groups.rs \
                  holds the text)"
             ));
         }
@@ -226,7 +328,7 @@ mod tests {
         workspace(names.iter().map(|name| package(name, &[])).collect())
     }
 
-    /// A policy with only the groups set.
+    /// A policy with only two groups set.
     fn groups(first: &[&str], second: &[&str]) -> Policy {
         let group = |name, packages: &[&str]| CheckGroup {
             name,
@@ -247,8 +349,13 @@ mod tests {
         let ws = members(&["lactose-core", "lactose-math", "lactose-sim"]);
         let policy = groups(&["lactose-math", "lactose-core"], &["lactose-sim"]);
         assert_eq!(run(&policy, &ws), [] as [&str; 0]);
-        assert_eq!(arguments(&policy, &ws, "base").unwrap(), "-p lactose-math -p lactose-core");
-        assert_eq!(arguments(&policy, &ws, "physics").unwrap(), "-p lactose-sim");
+        assert_eq!(arguments(&policy, &ws, &["base"]).unwrap(), "-p lactose-math -p lactose-core");
+        assert_eq!(arguments(&policy, &ws, &["physics"]).unwrap(), "-p lactose-sim");
+        // A job that runs two groups.
+        assert_eq!(
+            arguments(&policy, &ws, &["base", "physics"]).unwrap(),
+            "-p lactose-math -p lactose-core -p lactose-sim"
+        );
     }
 
     #[test]
@@ -263,7 +370,7 @@ mod tests {
               tools/xtask/ci-policy.toml, so no CI check job builds, lints or tests it; add it \
               to one"]
         );
-        let refused = arguments(&policy, &ws, "base").unwrap_err();
+        let refused = arguments(&policy, &ws, &["base"]).unwrap_err();
         assert!(refused.contains("`lactose-new` is in no group"), "{refused}");
     }
 
@@ -296,26 +403,34 @@ mod tests {
                  as cargo arguments selects the whole workspace",
             ]
         );
-        assert!(arguments(&policy, &ws, "physics").is_err());
+        assert!(arguments(&policy, &ws, &["physics"]).is_err());
     }
 
     #[test]
-    fn an_unknown_group_is_refused() {
+    fn an_unknown_group_a_repeated_one_and_none_are_refused() {
         let ws = members(&["lactose-core", "lactose-sim"]);
         let policy = groups(&["lactose-core"], &["lactose-sim"]);
         assert_eq!(
-            arguments(&policy, &ws, "rest").unwrap_err(),
-            "no check group is called `rest`; [check_groups] has `base` and `physics`"
+            arguments(&policy, &ws, &["base", "rest"]).unwrap_err(),
+            "no check group is called `rest`; [check_groups] has `base`, `physics`"
+        );
+        assert_eq!(
+            arguments(&policy, &ws, &["base", "base"]).unwrap_err(),
+            "the check group `base` is named twice"
+        );
+        assert_eq!(
+            arguments(&policy, &ws, &[]).unwrap_err(),
+            "no group is named, which as cargo arguments selects the whole workspace"
         );
     }
 
     #[test]
     fn the_checked_in_groups_name_every_package_once() {
         // The real division is checked against the real workspace by `cargo xtask boundary`;
-        // here, only that the table is two groups of distinct names.
+        // here, only that no name is in the table twice.
         let policy = Policy::parse(include_str!("../ci-policy.toml")).unwrap();
         let names: Vec<&str> = policy.check_groups.iter().map(|group| group.name).collect();
-        assert_eq!(names, ["base", "physics"]);
+        assert_eq!(names, ["base", "physics", "app", "client"]);
         let mut all: Vec<&String> =
             policy.check_groups.iter().flat_map(|group| &group.packages).collect();
         let listed = all.len();
@@ -359,9 +474,35 @@ mod tests {
                     run: cargo nextest run -p lactose-math -p lactose-input -p lactose-input-host \
                     -p lactose-net --release --locked\n";
         let physics_on_hold = "    continue-on-error: ${{ matrix.group == 'physics' }}\n";
+        let client = "          - { os: windows-latest, group: client }\n";
         let cases = [
-            ("the matrix drops a group", edited("group: [base, physics]", "group: [base]")),
-            ("the matrix keeps only physics", edited("group: [base, physics]", "group: [physics]")),
+            ("the matrix leaves a group out on one platform", edited(client, "")),
+            (
+                "a job of one platform does not run one of its other groups",
+                edited(
+                    "{ os: macos-latest, group: physics, with: app client }",
+                    "{ os: macos-latest, group: physics, with: client }",
+                ),
+            ),
+            ("a platform runs a group in two jobs", edited(client, &format!("{client}{client}"))),
+            (
+                "a platform runs a group alone and with another",
+                edited(
+                    "{ os: windows-latest, group: physics }",
+                    "{ os: windows-latest, group: physics, with: client }",
+                ),
+            ),
+            (
+                "a job whose platform is another's",
+                edited(client, "          - { os: windows-2022, group: client }\n"),
+            ),
+            (
+                "a job whose group is an expression",
+                edited(
+                    client,
+                    "          - { os: windows-latest, group: '${{ inputs.group }}' }\n",
+                ),
+            ),
             (
                 "a condition before a step's run",
                 edited(
@@ -397,10 +538,16 @@ mod tests {
             (
                 "a matrix exclusion",
                 edited(
-                    "        group: [base, physics]\n",
-                    "        group: [base, physics]\n        exclude:\n          \
-                     - { os: windows-latest, group: physics }\n",
+                    client,
+                    &format!(
+                        "{client}        exclude:\n          \
+                         - {{ os: windows-latest, group: physics }}\n"
+                    ),
                 ),
+            ),
+            (
+                "a matrix axis beside the jobs",
+                edited(client, &format!("{client}        os: [ubuntu-latest]\n")),
             ),
             ("a job key after its steps", edited(last, &format!("{last}{physics_on_hold}"))),
             (
@@ -411,17 +558,27 @@ mod tests {
                 "one group's packages for every job",
                 edited("GROUP: ${{ matrix.group }}", "GROUP: base"),
             ),
+            (
+                "the other groups' packages that no job is handed",
+                edited("$(cargo xtask group \"$GROUP\" $WITH)", "$(cargo xtask group \"$GROUP\")"),
+            ),
         ];
+        let names = ["base", "physics", "app", "client"];
+        assert_eq!(misses(&names, workflow), [] as [&str; 0]);
         for (case, text) in &cases {
-            assert!(!misses(&["base", "physics"], text).is_empty(), "{case}");
+            assert!(!misses(&names, text).is_empty(), "{case}");
         }
-        // A third group in the policy, with no job in the matrix.
         assert_eq!(
-            misses(&["base", "physics", "rest"], workflow),
-            ["the `check` job's keys are not exactly those that run each group of \
-              [check_groups] on each platform, `group: [base, physics, rest]` with no \
-              `include`, `exclude`, condition or other key (tools/xtask/src/check_groups.rs \
-              holds the text)"]
+            misses(&names, &cases[0].1),
+            ["the `check` job's matrix has no job on `windows-latest` that runs the group \
+              `client` of [check_groups], so its packages are not built, linted or tested there"]
         );
+        // A group in the policy that no job of the matrix runs, and one the policy lost.
+        let missed = misses(&["base", "physics", "app", "client", "rest"], workflow);
+        assert_eq!(missed.len(), PLATFORMS.len(), "{missed:?}");
+        assert!(missed.iter().all(|miss| miss.contains("`rest`")), "{missed:?}");
+        let gone = misses(&["base", "physics", "app"], workflow);
+        assert_eq!(gone.len(), PLATFORMS.len(), "{gone:?}");
+        assert!(gone.iter().all(|miss| miss.contains("the group `client`")), "{gone:?}");
     }
 }

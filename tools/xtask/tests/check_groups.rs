@@ -35,7 +35,7 @@ fn run(command: &mut Command, ws: &Path) -> Output {
         .unwrap_or_else(|e| panic!("{command:?}: {e}"))
 }
 
-/// A temporary workspace named `name` of three members, `lactose-one`, `-two` and `-three`, with
+/// A temporary workspace named `name` of five members, `lactose-one` to `lactose-five`, with
 /// the repository's tier file, its policy with `groups` as the `[check_groups]` table, and
 /// `workflow` as its ci.yml.
 fn scratch(name: &str, groups: &str, workflow: &str) -> PathBuf {
@@ -44,7 +44,7 @@ fn scratch(name: &str, groups: &str, workflow: &str) -> PathBuf {
     if ws.exists() {
         fs::remove_dir_all(&ws).unwrap_or_else(|e| panic!("{}: {e}", ws.display()));
     }
-    let members = ["one", "two", "three"];
+    let members = ["one", "two", "three", "four", "five"];
     let list: Vec<String> = members.iter().map(|name| format!("\"crates/{name}\"")).collect();
     write(
         &ws.join("Cargo.toml"),
@@ -88,15 +88,16 @@ fn boundary(ws: &Path) -> Vec<String> {
 
 #[test]
 fn a_member_in_no_check_group_fails_boundary_and_prints_no_group() {
-    // `lactose-three` is in neither group.
-    let groups = "base = [\"lactose-one\"]\nphysics = [\"lactose-two\"]\n";
+    // `lactose-four` is in no group.
+    let groups = "base = [\"lactose-one\"]\nphysics = [\"lactose-two\"]\napp = \
+                  [\"lactose-three\"]\nclient = [\"lactose-five\"]\n";
     let ws = scratch("check-groups-member", groups, &workflow());
     let found = boundary(&ws);
-    let finding = "crates/three/Cargo.toml: `lactose-three` is in no group of [check_groups] in \
+    let finding = "crates/four/Cargo.toml: `lactose-four` is in no group of [check_groups] in \
                    tools/xtask/ci-policy.toml, so no CI check job builds, lints or tests it; add \
                    it to one";
     assert!(found.iter().any(|line| line == finding), "{found:?}");
-    // The repository's workflow runs both groups, so it is not what failed.
+    // The repository's workflow runs every group, so it is not what failed.
     assert!(!found.iter().any(|line| line.starts_with(".github/workflows/ci.yml:")), "{found:?}");
 
     let xtask = env!("CARGO_BIN_EXE_lactose-xtask");
@@ -107,16 +108,23 @@ fn a_member_in_no_check_group_fails_boundary_and_prints_no_group() {
 }
 
 #[test]
-fn a_workflow_that_drops_a_group_fails_boundary() {
-    let groups = "base = [\"lactose-one\", \"lactose-three\"]\nphysics = [\"lactose-two\"]\n";
+fn a_workflow_that_drops_a_group_on_one_platform_fails_boundary() {
+    let groups = "base = [\"lactose-one\", \"lactose-five\"]\nphysics = \
+                  [\"lactose-two\"]\napp = [\"lactose-three\"]\nclient = [\"lactose-four\"]\n";
     let workflow = workflow();
-    assert_eq!(workflow.matches("        group: [base, physics]\n").count(), 1);
-    let dropped = workflow.replace("        group: [base, physics]\n", "        group: [base]\n");
-    let found = boundary(&scratch("check-groups-workflow", groups, &dropped));
-    let finding = ".github/workflows/ci.yml: the `check` job's keys are not exactly those that \
-                   run each group of [check_groups] on each platform, `group: [base, physics]` \
-                   with no `include`, `exclude`, condition or other key \
-                   (tools/xtask/src/check_groups.rs holds the text)";
+    let job = "          - { os: windows-latest, group: client }\n";
+    assert_eq!(workflow.matches(job).count(), 1);
+    let ws = scratch("check-groups-workflow", groups, &workflow.replace(job, ""));
+    let found = boundary(&ws);
+    let finding = ".github/workflows/ci.yml: the `check` job's matrix has no job on \
+                   `windows-latest` that runs the group `client` of [check_groups], so its \
+                   packages are not built, linted or tested there";
     assert!(found.iter().any(|line| line == finding), "{found:?}");
     assert!(!found.iter().any(|line| line.contains("in no group")), "{found:?}");
+
+    // What a job of two groups is handed.
+    let xtask = env!("CARGO_BIN_EXE_lactose-xtask");
+    let group = run(Command::new(xtask).args(["group", "physics", "client"]), &ws);
+    assert!(group.status.success(), "{}", text(&group));
+    assert_eq!(String::from_utf8_lossy(&group.stdout).trim_end(), "-p lactose-two -p lactose-four");
 }

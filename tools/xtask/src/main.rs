@@ -54,9 +54,9 @@ cargo xtask <command>
                              entries of each split package run its tests once each, that
                              each package builds its integration tests as one binary and
                              is in one check group, and that ci.yml's check job runs
-                             every group
-  group <name>               print the cargo arguments (`-p <package>` each) that select the
-                             packages of a CI check job's group, once the groups divide the
+                             every group on each platform
+  group <name>…              print the cargo arguments (`-p <package>` each) that select the
+                             packages of a CI check job's groups, once the groups divide the
                              workspace
   features [--package <p>]…  require agreeing boundary feature trees, per CI platform, across
                              the shipped binaries and the harness packages (or across the
@@ -267,7 +267,7 @@ fn main() -> ExitCode {
         },
         ["gpu", ref rest @ ..] => ("gpu", run_gpu(rest)),
         ["scene", scene, dir] => ("scene", write_scene(scene, dir).map(|()| Vec::new())),
-        ["group", name] => match group_arguments(name) {
+        ["group", ref names @ ..] => match group_arguments(names) {
             Ok(arguments) => {
                 println!("{arguments}");
                 return ExitCode::SUCCESS;
@@ -1671,10 +1671,10 @@ fn cook_engine_shaders(context: &Context, pin: &slang::Pin, out: &Path) -> Resul
     slang::cook(&context.cargo, &context.root, &slangc, Path::new(SHADERS), out)
 }
 
-/// The cargo arguments that select a check group's packages, for CI's check jobs.
-fn group_arguments(name: &str) -> Result<String, String> {
+/// The cargo arguments that select the packages of the check groups `names`, for CI's check jobs.
+fn group_arguments(names: &[&str]) -> Result<String, String> {
     let context = Context::load()?;
-    check_groups::arguments(&context.policy, &context.workspace, name)
+    check_groups::arguments(&context.policy, &context.workspace, names)
 }
 
 fn check_vendor(args: &[&str]) -> Checked {

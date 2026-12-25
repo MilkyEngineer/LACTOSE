@@ -13,6 +13,8 @@
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+use lactose_xtask::policy::Policy;
+
 /// Exit status of a run that found violations, as opposed to one that could not run (2).
 const FINDINGS: i32 = 1;
 
@@ -69,9 +71,10 @@ fn the_feature_check_passes_with_no_roots_and_reads_real_trees() {
 fn the_check_groups_print_every_package_once_as_cargo_arguments() {
     // What CI's check jobs pass to clippy, nextest and the doc tests: a group that left a
     // package out would fail here, and in `boundary`, before any job ran without it.
+    let policy = Policy::parse(&repository_file("tools/xtask/ci-policy.toml")).unwrap();
     let mut selected = Vec::new();
-    for group in ["base", "physics"] {
-        let output = xtask(&["group", group]);
+    for group in &policy.check_groups {
+        let output = xtask(&["group", group.name]);
         assert!(output.status.success(), "{}", text(&output));
         let stdout = String::from_utf8_lossy(&output.stdout);
         let words: Vec<&str> = stdout.trim_end().split(' ').collect();
@@ -85,7 +88,7 @@ fn the_check_groups_print_every_package_once_as_cargo_arguments() {
     selected.sort();
     selected.dedup();
     assert_eq!(selected.len(), listed, "{selected:?}");
-    for package in ["lactose-core", "lactose-xtask", "lactose-app-headless"] {
+    for package in ["lactose-core", "lactose-xtask", "lactose-app-headless", "lactose-app-client"] {
         assert!(selected.iter().any(|name| name == package), "{selected:?}");
     }
 }
@@ -110,7 +113,7 @@ fn a_bad_command_line_is_a_usage_error() {
         &["vendor", "--online"],
         &["group"],
         &["group", "rest"],
-        &["group", "base", "physics"],
+        &["group", "base", "base"],
     ] {
         assert_eq!(xtask(args).status.code(), Some(2), "{args:?}");
     }
