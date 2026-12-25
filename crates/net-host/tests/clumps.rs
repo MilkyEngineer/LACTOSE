@@ -3,8 +3,9 @@
 //! several ticks, so the rule for such a step, the hold of a full frame, a store that answers
 //! late, claims and predicted spawns all meet, and in the prediction world the corrections
 //! that replay those steps. In half the runs the prediction world runs ahead of the server, so
-//! what a frame states is of a tick it ran before. Whatever the order, a client that has read
-//! every frame holds what the server has.
+//! what a frame states is of a tick it ran before. In a quarter the server hands the player an
+//! entity in each region it opens and takes it back at once. Whatever the order, a client that
+//! has read every frame holds what the server has.
 
 use crate::common;
 
@@ -14,7 +15,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use common::*;
 use lactose_core::{PlayerId, PredictionKey, StableKey, Tick};
-use lactose_ecs::{ClaimedBy, Executor, LayoutConfig, World, WorldKind};
+use lactose_ecs::{ClaimedBy, Executor, LayoutConfig, RegionId, World, WorldKind};
 use lactose_net_api::RemoteSlot;
 use lactose_predict::DEFAULT_DEPTH;
 
@@ -74,12 +75,60 @@ impl Shots {
     }
 }
 
+/// What the server does with an entity in a region the packer has just opened, a tick apart:
+/// puts it there claimed for the player, releases it, and ends, moves or writes it. A client
+/// ahead of the server loaded the region at a later tick than the first of them, and one that
+/// waited reads the three in one step.
+struct Handovers {
+    rng: Rng,
+    opened: BTreeSet<RegionId>,
+    live: Vec<(StableKey, RegionId, u32)>,
+}
+
+impl Handovers {
+    fn step(&mut self, replication: &mut Replication, next: u64) {
+        let rng = &mut self.rng;
+        let opened = REGIONS.into_iter().filter(|&region| replication.model.opened(region));
+        let opened: BTreeSet<RegionId> = opened.collect();
+        for &region in opened.difference(&self.opened) {
+            self.live.push((key(1 + rng.below(next - 1)), region, 0));
+        }
+        self.opened = opened;
+        self.live.retain_mut(|(key, region, done)| {
+            let (key, to) = (*key, any(rng, &REGIONS));
+            let world = replication.world_mut();
+            if !world.contains(key) {
+                return false;
+            }
+            *done += 1;
+            match (*done, rng.below(4)) {
+                (1, _) => {
+                    if world.region_of(key) != Some(*region) {
+                        world.move_to_region(key, *region).expect("moves");
+                    }
+                    replication.change(Change::Claimed(key, true));
+                }
+                (2, _) => replication.change(Change::Claimed(key, false)),
+                (_, 0) => world.despawn(key).expect("live"),
+                (_, 1) if world.region_of(key) != Some(to) => {
+                    world.move_to_region(key, to).expect("moves");
+                }
+                (_, 2) => drop(world.remove::<Health>(key).expect("live")),
+                _ => world.insert(key, Health(-1)).expect("live"),
+            }
+            *done < 3
+        });
+    }
+}
+
 /// The script of a run: every kind of change the model has, several a tick.
 struct Script {
     rng: Rng,
     next: u64,
     cooked: CookedChurn,
     shots: Shots,
+    /// In a quarter of the runs, whose link loses nothing.
+    handovers: Option<Handovers>,
     /// Whether the server also cuts full frames unasked.
     resyncs: bool,
 }
@@ -94,6 +143,9 @@ impl Script {
             change_interest(replication, rng, self.next, &[]);
         }
         self.shots.step(replication, rng);
+        if let Some(handovers) = &mut self.handovers {
+            handovers.step(replication, self.next);
+        }
         if rng.chance(3) {
             let key = any(rng, &self.cooked.keys);
             let claimed = !replication.model.claimed.contains(&key);
@@ -164,6 +216,11 @@ fn run(seed: u64, kind: WorldKind, executor: &Executor, met: &mut Met) {
         next: 13,
         cooked,
         shots: Shots { live: Vec::new(), next: 1 },
+        handovers: (seed % 4 == 1).then(|| Handovers {
+            rng: Rng::new(seed ^ 0xdef),
+            opened: BTreeSet::new(),
+            live: Vec::new(),
+        }),
         resyncs: seed.is_multiple_of(3),
     };
     let mut unread = 0_u32;
@@ -226,9 +283,13 @@ fn runs(seeds: impl IntoIterator<Item = u64>, kinds: &[WorldKind]) -> Met {
 
 /// Seeds of [`LONG`] whose prediction world once did not converge. The first five lost a
 /// proxy: a tombstone from before a full frame of the step ended one that a later frame of the
-/// step had raised again. The others, whose client runs ahead of the server, lost a claim or
-/// rows of a tick older than the step that loaded their region again.
-const FOUND: [u64; 9] = [336, 366, 462, 482, 558, 21, 43, 95, 103];
+/// step had raised again. The next four, whose client runs ahead of the server, lost a claim or
+/// rows of a tick older than the step that loaded their region again. The next four kept
+/// what a release alone said of an entity where the same step went on about it, and the one
+/// after them held a removal beside a release against the claim a full frame of the step had
+/// stated and the step left out ([`Handovers`]). In the last, whose client has no lead, the
+/// replay of a step lost the release its last frame held.
+const FOUND: [u64; 15] = [336, 366, 462, 482, 558, 43, 95, 103, 131, 41, 273, 641, 661, 453, 738];
 
 const SHORT: Range<u64> = 0..12;
 
@@ -239,8 +300,9 @@ fn a_client_that_reads_several_frames_a_step_converges_in_both_worlds() {
     assert!(met.left_out > 0 && met.held > 0 && met.corrections > 0, "{met:?}");
 }
 
-/// The same runs over [`LONG`], by hand: one test for each world, which run side by side and
-/// each end before nextest's limit on a loaded machine.
+/// The same runs over [`LONG`], by hand: one test for the replicated world and one for each
+/// half of the prediction world's, the slower, which run side by side and each end before
+/// nextest's limit on a loaded machine.
 const LONG: Range<u64> = 0..1000;
 
 #[test]
@@ -250,9 +312,15 @@ fn a_replicated_world_that_reads_several_frames_a_step_converges_over_many_seeds
 }
 
 #[test]
-#[ignore = "1,000 seeds"]
+#[ignore = "500 seeds"]
 fn a_prediction_world_that_reads_several_frames_a_step_converges_over_many_seeds() {
-    runs(LONG, &[WorldKind::Prediction]);
+    runs(LONG.take(500), &[WorldKind::Prediction]);
+}
+
+#[test]
+#[ignore = "500 seeds"]
+fn a_prediction_world_that_reads_several_frames_a_step_converges_over_many_more_seeds() {
+    runs(LONG.skip(500), &[WorldKind::Prediction]);
 }
 
 /// Frames that wait unread for longer than the predictor's ring is deep: the oldest of them
