@@ -1297,6 +1297,10 @@ pub(crate) mod tests {
             HoldId::from_bits(bits).expect("numbered from one")
         }
 
+        fn hold_table(&self, _: &VersionTable, _: LoadPriority) -> HoldId {
+            unimplemented!("a server's tests hold sets alone")
+        }
+
         fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>> {
             let holds = self.holds.lock().unwrap_or_else(PoisonError::into_inner);
             holds.contains_key(&hold.to_bits()).then_some(Readiness::Pending)
@@ -1416,6 +1420,10 @@ pub(crate) mod tests {
     impl AssetResidency for Answers {
         fn hold(&self, set: &AssetSet, priority: LoadPriority) -> HoldId {
             self.stalled.hold(set, priority)
+        }
+
+        fn hold_table(&self, table: &VersionTable, priority: LoadPriority) -> HoldId {
+            self.stalled.hold_table(table, priority)
         }
 
         fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>> {

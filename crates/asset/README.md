@@ -26,6 +26,11 @@ replace), `crates/task/README.md` (tasks, `block_on`, shutdown), `crates/bundle/
 (the baseline) and `crates/core/README.md` (errors, `AllocTag`) are the contracts this
 crate builds on and never restates.
 
+**`AssetResidency::hold_table` (D201) is not built here:** its body is `todo!()` until lane
+`table-hold` builds it, as one step under the store's lock, with the own loads of a hold on
+a table published beside those of a hold on a set
+(`crates/asset-api/README.md`, "Residency", *A hold on a table*).
+
 **Residency (D173).** `Store` is a `lactose_asset_api::AssetResidency` and has
 `Store::retire`; "Residency" below states what they add, and the table at its end names
 the tests that prove it.

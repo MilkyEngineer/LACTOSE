@@ -9,7 +9,7 @@ use std::path::Path;
 
 use lactose_asset_api::{
     AssetId, AssetResidency, AssetSet, AssetVersion, Budgets, HoldId, LoadPriority, PinnedTable,
-    Readiness, ResidencyStats,
+    Readiness, ResidencyStats, VersionTable,
 };
 use lactose_core::Result;
 
@@ -24,6 +24,12 @@ impl AssetResidency for Store {
     /// the tasks of those the window admits are spawned after the lock is released.
     fn hold(&self, set: &AssetSet, priority: LoadPriority) -> HoldId {
         self.inner().step(|step| step.hold(set, priority))
+    }
+
+    /// Not built (D201): lane `table-hold` builds it, one step under the store's lock as
+    /// `hold` is.
+    fn hold_table(&self, _: &VersionTable, _: LoadPriority) -> HoldId {
+        todo!()
     }
 
     /// A lookup: read from the published state, off the store's lock.

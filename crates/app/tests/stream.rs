@@ -317,6 +317,10 @@ impl AssetResidency for Gate {
         hold
     }
 
+    fn hold_table(&self, _: &VersionTable, _: LoadPriority) -> HoldId {
+        unimplemented!("the streaming driver holds sets alone, and the gate records sets")
+    }
+
     fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>> {
         let mut state = self.state();
         let (set, _) = state.sets.get(&hold.to_bits())?;
