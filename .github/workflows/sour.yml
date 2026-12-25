@@ -20,29 +20,37 @@ env:
   CARGO_TERM_COLOR: always
 
 # SOUR, the determinism harness (architecture section 8.3), over every package listed under
-# [harness] in tools/xtask/ci-policy.toml: workers mode and one layout capacity on the two Linux
-# legs, and on every leg the baseline, whose hashes the last job compares across platforms. No
-# leg waits on a macOS runner, which GitHub does not always have: macos-arm64 is compared by
-# nightly.yml, and by the development Mac at every merge.
+# [harness] in tools/xtask/ci-policy.toml, except on windows-x64, which builds only those with a
+# test that records: workers mode and one layout capacity on the two Linux legs, and on every leg
+# the baseline, whose hashes the last job compares across platforms. No leg waits on a macOS
+# runner, which GitHub does not always have: macos-arm64 is compared by nightly.yml, and by the
+# development Mac at every merge.
 #
 # Where the budget of fifteen minutes goes (section 20; the header of ci.yml has the other jobs'),
-# in minutes, read from the logs of runs of 21 to 24 December 2026 and sized for the slowest
-# runner among them. Each leg builds the tests and runs the baseline over all of them; a mode
-# after it launches only the tests that read their configuration (tools/xtask/README.md, SOUR),
-# 116 of 1,553, whose times in those logs come to under 20 s on four cores.
+# in minutes, read from the logs of runs of 21 to 25 December 2026 and sized for the slowest
+# runner among them. Each Linux leg builds the tests and runs the baseline over all of them; a
+# mode after it launches only the tests that read their configuration (tools/xtask/README.md,
+# SOUR), 116 of 1,553, whose times in those logs come to under 20 s on four cores.
 # - linux-x64: 9 on a slow runner and 6 to 6.5 on most. The baseline ended 8.3 into run
 #   51595629919, which was cut at 15 because each mode ran every test, and 5.4 to 5.8 into two
 #   others of that day.
-# - windows-x64: 10 to 10.6 for the baseline alone, and 12 if the slowest build and the slowest
-#   baseline seen met in one run. It passes 10, so by decision 5.6 it runs no other mode. It skips
-#   the self-test, which proves that each mode catches its flaw: the nightly runs both there.
+# - windows-x64: the baseline alone, by decision 5.6, and since run 51776003112 of the recording
+#   tests alone. That run was cut at 15 with every test passed but one: the driver took 0.8, the
+#   build 8.0 and 5.1 had gone on the tests. The eight green runs before it took 8.1 to 14.6: the
+#   build 4.0 to 7.4 and the tests 2.7 to 5.3. It now launches 38 of 1,664, and in those
+#   nine logs the 38 take 43 to 81 s together and the longest 11 to 26 s. So the tests are
+#   estimated, and not measured, at 0.5 on four cores, and the leg at 6 to 10.5 with the builds as
+#   they were. What the leg no longer launches, `check (windows-latest, ...)` of ci.yml does on
+#   the same push, outside the harness. A test that records and is not listed is missed here and
+#   fails the Linux legs, which launch every test. The leg skips the self-test, which proves that
+#   each mode catches its flaw: the nightly runs every mode over every test there, and it.
 # - linux-arm64: not measured. With linux-x64's figures, 9, and 12 for a first run, whose cold
 #   dependencies took the nightly 3 more.
 #
 # The job is named `sour` here and in nightly.yml, so rust-cache, which keys by the job ID and
 # the host, gives each leg the dependencies the nightly's leg of that platform saved, or the
-# other way round. The two build the same packages; the release build of the nightly's last step
-# is cold when this workflow saved first.
+# other way round. The two build the same dependencies; the release build of the nightly's last
+# step is cold when this workflow saved first.
 jobs:
   sour:
     name: sour (${{ matrix.platform }})
@@ -57,7 +65,7 @@ jobs:
             selection: --pr
           - os: windows-latest
             platform: windows-x64
-            selection: --mode architecture
+            selection: --mode architecture --recording-only
           - os: ubuntu-24.04-arm
             platform: linux-arm64
             selection: --pr

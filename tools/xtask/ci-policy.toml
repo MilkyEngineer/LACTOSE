@@ -173,19 +173,22 @@ separate = [
 
 # Milestone 2 plan, decision 5.15: each check job of .github/workflows/ci.yml builds, lints and
 # tests one of these groups on each platform, so that no one job builds every package's tests.
-# The job reads its packages from `cargo xtask group <name>`, so this table is the only list.
+# The job reads its packages from `cargo xtask group <name>…`, so this table is the only list.
 # `cargo xtask boundary` reports a workspace package in no group or in two, an entry that
-# names no package and an empty group. The two names are fixed in tools/xtask/src/policy.rs,
-# and `cargo xtask boundary` holds the workflow's check job to them: its matrix names each group
-# in this order, and its steps hand each group its packages with no condition. A third group is
-# a finding until the workflow runs a job for it.
+# names no package and an empty group. The names are fixed in tools/xtask/src/policy.rs,
+# and `cargo xtask boundary` holds the workflow's check job to them: its matrix runs each group
+# in one job of each platform, and its steps hand each job its groups' packages with no
+# condition. A new group is a finding until the workflow runs it on every platform.
 #
 # `physics` is lactose-physics-api and every package whose normal dependencies reach it,
-# directly or through another package, so that one group alone compiles the vendored
-# rapier3d-f64 and the packages built on the physics interface; `base` is every other package.
-# A new package goes into the group that rule names. The rule balances the two builds (the
-# workflow's header gives the figures); a package that would unbalance them is moved here with
-# its reason.
+# directly or through another package, but for those of the next two groups, so that `base`
+# compiles neither the vendored rapier3d-f64 nor the packages built on the physics interface.
+# `app` is lactose-app and every package whose normal dependencies reach it, and `client`, taken
+# out of `app` in the same way, is lactose-app-client and every package whose normal dependencies
+# reach that: they build last and hold most of the test time. `base` is every other package. A
+# new package goes into the group that rule names. The rule balances the builds and the tests
+# (the workflow's header gives the figures); a package that would unbalance them is moved here
+# with its reason.
 [check_groups]
 base = [
   "lactose-core", "lactose-math", "lactose-task", "lactose-reflect", "lactose-reflect-macros",
@@ -197,7 +200,8 @@ base = [
 ]
 physics = [
   "lactose-physics-api", "lactose-physics-rapier", "lactose-anim", "lactose-predict",
-  "lactose-app", "lactose-app-headless", "lactose-cook", "lactose-present-api",
-  "lactose-renderer", "lactose-presentation", "game-sim", "lactose-app-client",
-  "lactose-scene-gen", "lactose-terrain",
+  "lactose-cook", "lactose-present-api", "lactose-renderer", "lactose-presentation",
+  "game-sim", "lactose-scene-gen", "lactose-terrain",
 ]
+app = ["lactose-app", "lactose-app-headless"]
+client = ["lactose-app-client"]

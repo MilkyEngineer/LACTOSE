@@ -17062,6 +17062,28 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
 - Driven by: D198, D199; decision 5.6 of `docs/plans/milestone-4.md`; the review of
   `sour-arch`, findings 1, 2 and 5.
 - Replaced: the runner's launch of every test in every configuration of a push.
+- Addendum (lane `sour-recording-only`, 25 December 2026): *the windows-x64 leg of a push launches
+  the tests that record hashes alone*, 38 of 1,664, by `sour run --mode architecture
+  --recording-only`. Run 51776003112 was cut there at its 15 minutes with 1,663 passed. A named mode
+  launches every test unless `--recording-only` is given; a nightly launches every test as before.
+  - *What a push loses.* A test that opens no session has 5 launches and not 6: two Linux baselines
+    and the three platforms' `check` jobs. One that opens a session and records nothing has 9 and
+    not 10. There are 80 of those, all of `lactose-ecs`. On Windows a push launches them in
+    `check (windows-latest, base)` alone, with the production layout, no chaos and 2 frame workers
+    where the baseline has 4. The Linux legs and the nightly keep the 4.
+  - *Why a list is right here.* This entry rules out a kept list of the tests to repeat, and keeps
+    none, because "a test that starts to read its configuration is tried in every mode from the run
+    in which it does". That holds where it did: the Linux legs of the same push launch every test in
+    the baseline and take their readers from it. `[harness]` `tests` is not a list of what to
+    repeat. It names the streams a baseline must record and existed before, and those legs fail if a
+    listed one is not recorded or an unlisted one is.
+  - *What holds the narrower run to the whole.* It fails at a listed stream no test is found for or
+    none records. A run of every test does not report each name that would make it do so, so a merge
+    runs it after `--pr` and compares the two files byte for byte (`docs/agents.md`, section 4).
+    Without that gate the push fails red and never passes silently.
+  - *Why the leg runs less.* This entry also rules out a longer limit for a push.
+  - What would change it: a fault that shows on Windows alone, at 4 workers, in a test that records
+    nothing.
 
 **D203. A pair of colliders is ordered by key and not by the arena's history, what stands first, by a patch of sixteen lines that stands on the owner's ruling; the solver colours a removed collider leaves are given back by the adapter; no rebuild at a period; criterion 3 read at the route's pace, as joined and after a resync, a reading looser than its words and the owner's to restate at the exit, with a slow walk, a join pressed along a static and pushed crates owed at milestone 5; the sleep-state rule and the claim policy's rules, which the game declares** (§8.2, §9.4, §16, §22, `vendor/rapier3d-f64-0.36.0`, `lactose-physics-rapier`, `lactose-predict`, `game-sim`, `docs/plans/milestone-4.md`)
 - Why: D199 left the lever of the solver's history, the sleep-state rule and the claim policy to a

@@ -98,6 +98,10 @@ runs the script and then every gate:
 - `cargo nextest run --workspace --no-tests=pass`, `cargo test --doc --workspace`;
 - `cargo deny check`, `cargo xtask sour run --pr --emit <file>`, whose file the coordinator
   compares with the `sour-hashes-linux-x64` artifact of that push's `sour` run;
+- after it, `cargo xtask sour run --mode architecture --recording-only --emit <file2>`, whose file
+  must equal the `--pr` file byte for byte (`cmp <file> <file2>`): the windows-x64 leg of the push
+  launches only the tests this run finds by the names in `[harness]` `tests`, and `--pr` does not
+  report every name that finds the wrong one;
 - the cross-target clippy runs (Linux and Windows) over the crates the branch changes, named
   with `-p` rather than `--workspace`, since a workspace run builds C dev-dependencies that
   need a cross C toolchain; Miri for `lactose-ecs` or `lactose-core` changes, and the loom

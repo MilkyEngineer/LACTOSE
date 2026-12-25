@@ -33,13 +33,15 @@ struct TestTargets {
 }
 
 /// The groups of CI's check jobs. Their names are fixed here, and `cargo xtask boundary`
-/// (`check_groups::check_workflow`) requires the workflow's matrix to name the same groups in
-/// the same order, so a third group is a finding until the workflow runs a job for it.
+/// (`check_groups::check_workflow`) requires the workflow's matrix to run each of them once on
+/// each platform, so a new group is a finding until the workflow runs it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CheckGroups {
     base: Vec<String>,
     physics: Vec<String>,
+    app: Vec<String>,
+    client: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -82,7 +84,7 @@ pub struct Policy {
     /// The test targets that stay binaries of their own beside a package's `integration`
     /// (D150), each as `package::target`.
     pub separate_test_targets: Vec<String>,
-    /// The package groups of CI's check jobs, each job building and testing one.
+    /// The package groups of CI's check jobs, each built and tested by one job a platform.
     pub check_groups: Vec<CheckGroup>,
 }
 
@@ -104,6 +106,8 @@ impl Policy {
             check_groups: vec![
                 CheckGroup { name: "base", packages: raw.check_groups.base },
                 CheckGroup { name: "physics", packages: raw.check_groups.physics },
+                CheckGroup { name: "app", packages: raw.check_groups.app },
+                CheckGroup { name: "client", packages: raw.check_groups.client },
             ],
         })
     }
@@ -133,7 +137,7 @@ mod tests {
     }
 
     #[test]
-    fn a_third_check_group_is_an_error() {
+    fn a_check_group_of_another_name_is_an_error() {
         let text = include_str!("../ci-policy.toml")
             .replace("[check_groups]\n", "[check_groups]\nrest = [\"lactose-core\"]\n");
         assert!(Policy::parse(&text).unwrap_err().contains("rest"));

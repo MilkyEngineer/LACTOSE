@@ -796,11 +796,13 @@ The harness, named SOUR, runs every simulation test in these modes and fails on 
 
 Layout and chaos modes gate milestone 1. A pull request runs workers mode and one layout
 capacity; the rest of the matrix runs nightly. A nightly launches every test of the harness
-packages in every configuration. A push or pull request launches every test in the baseline, and
-in a later configuration those that opened a session in it, or every test if the baseline
-failed. A test that opens none has the same inputs under every configuration but not the same
-schedule, so repeating it can find a rare order: a push gives that repetition up for its time
-limit, and the nightly keeps it (D202). From milestone 4 a pull request also runs
+packages in every configuration. A push or pull request launches every test in the baseline on its
+two Linux legs, and in a later configuration those that opened a session in it, or every test if
+the baseline failed. Its windows-x64 leg runs the baseline alone, and of it the tests that record
+hashes, which `[harness]` `tests` lists; the check jobs of the same push launch every test there,
+outside the harness. A test that opens no session has the same inputs under every configuration but
+not the same schedule, so repeating it can find a rare order: a push gives that repetition up for
+its time limit, and the nightly keeps it (D202). From milestone 4 a pull request also runs
 architecture mode over those modes' baseline: linux-x64 against windows-x64 and against
 aarch64, on a hosted linux-arm64 runner (D199). The nightly compares macos-arm64 as well. The
 development Mac's run at every merge is compared with that push's linux-x64 file, so every
@@ -1638,7 +1640,7 @@ The policy is in section 3.
   upstream's bytes (section 8.2), and a kind of file that is not text is named `binary` in
   the change that adds its first file (D148). `tools/xtask/line-endings.sh` checks git's
   listing of the tree against the rule: `merger` runs it at every merge, and each of CI's
-  check jobs, one for each package group, on the three platforms.
+  check jobs on the three platforms.
 
 ## 21. Unsafe policy
 

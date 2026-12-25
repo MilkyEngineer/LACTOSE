@@ -19,7 +19,7 @@ of a manifest it writes under the target directory.
 |---|---|
 | `tiers` | `crate-tiers.toml` against the workspace (architecture section 3) |
 | `boundary` | the file facts of the determinism boundary and the unsafe policy, the nightly Miri job's split of a package, one test binary per package, and one check group per package, run by the workflow's check job (sections 8.2, 8.3, 20, 21; D150) |
-| `group` | nothing: it prints the packages of a CI check job's group as cargo arguments, once the groups divide the workspace (under `boundary`) |
+| `group` | nothing: it prints the packages of a CI check job's groups as cargo arguments, once the groups divide the workspace (under `boundary`) |
 | `features` | identical boundary feature trees across shipped binaries, and the same features for every package two roots share where one is a harness package (section 8.3) |
 | `vendor` | each crate built from `vendor/` is its patch applied to its record, the patch is within the rule, the record is the crates.io archive's, and the advisory check covers the upstream versions (sections 8.2, 8.3) |
 | `sour run`, `sour compare`, `sour self-test`, `sour matrix` | SOUR, the determinism harness (section 8.3) |
@@ -286,23 +286,25 @@ already shows after its first step is not reported twice.
   file needs a process of its own is not checked: the list holds what review found. A test
   that runs its own binary again names itself by its path in the binary, `module_path!()`
   below the crate root, not by its bare name.
-- Check groups (`src/check_groups.rs`, milestone 2 plan decision 5.15): each workspace
-  package is in exactly one group of `[check_groups]`, which CI's check jobs build, lint and
-  test one each. Findings: a package in no group, which no check job would build or test; a
-  package in two groups, or twice in one; an entry that names no workspace package; and a
-  group that names none, which as cargo arguments would select the whole workspace. The two
-  group names, `base` and `physics`, are fixed in `src/policy.rs`. `boundary` also holds the
-  `check` job of `.github/workflows/ci.yml` to the table, so the policy job reports a workflow
-  that leaves a group untested, whichever groups the check jobs run: the job's head, whose
-  matrix names each group in the table's order with no `include`, `exclude`, condition or
-  other key, and its Packages, Clippy, Test and Doctests steps, which carry the group's
-  packages with no condition. Each is compared as the whole text of its block, after
-  whole-line comments are dropped, so a key added anywhere in one is a finding; an edit to
-  those lines of the workflow is an edit to `src/check_groups.rs`. `cargo xtask group <name>`
-  prints the group's packages as one line of cargo arguments, `-p <package>` each in the
-  table's order, which the check job passes to clippy, nextest and the doc tests; it prints
-  nothing and exits with 2 when the groups do not divide the workspace, so a job never tests
-  a division that leaves a package out.
+- Check groups (`src/check_groups.rs`, milestone 2 plan decision 5.15): each workspace package
+  is in exactly one group of `[check_groups]`, which CI's check jobs build, lint and test
+  between them on each platform. Findings: a package in no group, which no check job would
+  build or test; a package in two groups, or twice in one; an entry that names no workspace
+  package; and a group that names none, which as cargo arguments would select the whole
+  workspace. The group names, `base`, `physics`, `app` and `client`, are fixed in
+  `src/policy.rs`. `boundary` also holds the `check` job of `.github/workflows/ci.yml` to the
+  table, so the policy job reports a workflow that leaves a group untested on a platform,
+  whichever groups the check jobs run. The job's matrix lists each platform's jobs, one a line,
+  as `{ os: <platform>, group: <group> }`, with `, with: <groups>` for others in the same job,
+  and each group must be in one job of each platform: a platform whose job passes its time
+  divides it in the workflow alone. The job's other keys, and its Packages, Clippy, Test and
+  Doctests steps, which carry the groups' packages with no condition, are compared as whole
+  text, after whole-line comments are dropped, so an `exclude`, a condition or any key added in
+  one is a finding; an edit to those lines of the workflow is an edit to `src/check_groups.rs`.
+  `cargo xtask group <name>…` prints the groups' packages as one line of cargo arguments,
+  `-p <package>` each, those of a group in the table's order, which the check job passes to
+  clippy, nextest and the doc tests; it prints nothing and exits with 2 when the groups do not
+  divide the workspace, so a job never tests a division that leaves a package out.
 
 The scanner reads source text. It does not expand macros, so an attribute a macro writes is
 not seen. In the lint check it resolves a `#[path]` inside an inline `mod` block as if it
@@ -470,7 +472,7 @@ agree. `cargo xtask sour matrix` prints the modes; `src/harness/mod.rs` holds th
   packages of `[harness]` once per configuration and reports, per test, the first tick whose
   hash differs. It also reports a test whose stated configuration is not the one it was
   launched with, and a chaos test that left no execution log. The first configuration is the
-  baseline. Under `--nightly` and `--mode` every configuration runs every test of those
+  baseline. Under `--nightly` and a plain `--mode` every configuration runs every test of those
   packages. Under `--pr` the baseline does, and each later configuration runs the tests that
   opened a session in it, or every test if the baseline failed. A test that opens none has
   the same inputs under every configuration but not the same schedule, so repeating it can
@@ -483,6 +485,27 @@ agree. `cargo xtask sour matrix` prints the modes; `src/harness/mod.rs` holds th
   without the list. `--emit <file>` writes the baseline hashes. `--release` builds the tests
   with the release profile (`--cargo-profile release`), which drops debug assertions and
   overflow checks, and writes to `target/sour-release`.
+- `sour run --mode <name>… --recording-only` launches only the tests that record, in every
+  configuration of the modes named, and its baseline hashes are those of the whole run. It is for
+  a machine that has the other tests' results from elsewhere: the windows-x64 leg of a push,
+  whose `check` jobs run every test, and a run under an emulator. `--pr` and `--nightly` refuse
+  it. `[harness]` `tests` is the only list. It holds what is recorded and not which test records
+  it, so the runner asks `cargo nextest list` for the tests and finds each stream's among them:
+  the test whose name begins the stream's (`…::physics` and `…::a_last` are second streams of
+  one test), under the stream's module or, for a file such as `tests/sour.rs` declared as
+  `recorded`, under another; and for a stream with a name of its own, as `lactose-persist`'s
+  are, every test of its module. A package with no listed test is not built. A stream that no
+  test is found for fails the run before it launches anything, and one that a launched test did
+  not record fails it after, as it fails any run. A run of every test, `--pr` among them, reports
+  a stream it has recorded whose name fits no test that opened a session. It does not report a
+  name that fits the wrong test, such as one that records nothing and has the stream's path in
+  another module, or those of the module the name gives where a test elsewhere records it. So a
+  merge runs, after its `--pr`,
+  `cargo xtask sour run --mode architecture --recording-only --emit <file>`, whose file must
+  equal the `--pr` run's byte for byte (`docs/agents.md`, section 4). Without that gate the push
+  fails red at the stream that was not recorded, and never passes silently. What the narrower
+  run cannot see is a test that records and is not listed: that takes a run of every test, which
+  the Linux legs of the same push are.
 - `sour compare <reference> <file>` compares two emitted files. Architecture mode is each
   machine emitting and one job comparing (`.github/workflows/sour.yml` on every push and pull
   request, `nightly.yml` over every platform). A missing file, or a reference with no hashes,

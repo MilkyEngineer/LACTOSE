@@ -37,23 +37,24 @@ env:
 #   release tests still in it; they moved to the next job.
 # - check (<os>, base) and check (<os>, physics), since the split (milestone 2 plan, decision
 #   5.15): each job builds, lints and tests one group of [check_groups] in
-#   tools/xtask/ci-policy.toml. Expected on Windows, not yet measured: base about 6.2 and
-#   physics about 5.8 of their 15. The arithmetic: the whole test build took 6.5 in 43896909697.
-#   Its units, priced at one Apple M1 `cargo --timings` run and scheduled on four slots, take
-#   151.8 s; base's take 92.3 s and physics's 91.4 s, physics's bound by the chain through
-#   rapier3d-f64. So each half's build is about 4.0 on Windows. The test run, 1.7 for the whole,
-#   divides as the tests' summed times do, 224 s of 385 to base and 161 to physics: 1.0 and
-#   0.7 (physics's slowest test alone takes 0.6). Add 0.8 for the steps outside the test step and
-#   0.4 for `cargo xtask group`. Windows base is the slowest half expected. By the same method
-#   from the same three runs (43872419194, 43886836183, 43896909697), each platform's own: on
-#   macOS, whose runner has three cores (the halves' builds 0.61 and 0.50 of the whole's on
-#   three slots), base about 5.0 and physics about 4.4 (build 3.8, split 2.3 and 1.9; test run
-#   2.1, whose summed test times gave base 0.40 and 0.50 of the whole in two of the runs, so
-#   1.1 and 1.3 at each half's larger share, physics's slowest test 0.8 to 1.3; the release
-#   golden vectors 0.4, in base; clippy 0.3 each; `cargo xtask group` 0.3; the rest 0.6, from
-#   the whole job's median of 7.5); on Ubuntu base about 3.1 and physics about 2.8 (build 2.7,
-#   split 1.6 and 1.6; test run 0.9, split 0.5 and 0.5; the release golden vectors 0.3, in base;
-#   clippy 0.2 each; `cargo xtask group` 0.2; the rest 0.3, from the whole job's median of 4.4).
+#   tools/xtask/ci-policy.toml, or more. The medians of each job's three newest runs of main
+#   whose cache restore logged `full match: true`, on 25 December (51677604450, 51726476265 and
+#   51776003116): Windows base 7.9 and physics 13.2, macOS base 8.8 and physics 9.9, Ubuntu base
+#   4.9 and physics 6.9. A job's time depends on the machine it is given: the same Windows
+#   physics job took 8.0 in the first of the three and 13.2 and 13.5 in the others.
+# - check (windows-latest, app) and check (windows-latest, client), since physics passed 10
+#   there. Its 13.5 in 51776003116 were 1.9 outside the test step, 6.7 of build and 4.8 of tests,
+#   and 661 s of the 1,107 s its tests take together are lactose-app-client's. So the packages
+#   that reach lactose-app have a job of their own on Windows, and those that reach
+#   lactose-app-client another. Estimated on that run's machine, not measured: physics 8.4,
+#   app 5.5 to 7.0 and client 8.0 to 9.3. The arithmetic: the 1.9 again for each; the build as a
+#   share of the 6.7, 0.76, 0.43 to 0.65 and 0.45 to 0.65, from `cargo --timings` builds of the
+#   groups on an Apple M1 at four jobs, the higher share with each unit at its price in the build
+#   of the whole; and the tests of that log replayed over four cores, 1.4, 0.6 and
+#   3.0. The client's 3.0 is with its longest test started first (.config/nextest.toml); by name
+#   it is 4.2, and the job 9.2 to 10.5. Each job more is a runner more and a cache more, so the
+#   other two platforms run the three groups in one job. GitHub had no macOS runner within 15
+#   minutes for a check job of 5 of the 10 newest runs, and cancelled it.
 # - windows-lint-release, 2.6 to 3.6: clippy 0.5 to 0.7, the release golden vectors 1.3 to 2.3.
 # - check (ubuntu-latest) and check (macos-latest), before the split: 5.1 to 6.5 on Ubuntu
 #   (clippy 0.3, the test step 3.1 to 4.0, the release golden vectors 1.0 to 1.6; it links with
@@ -68,12 +69,14 @@ env:
 #
 # rust-cache keys every cache by job ID (its default add-job-id-key), so each job restores and
 # saves only its own. No job here may set `shared-key`, which drops the job ID: the Windows
-# jobs would then restore and overwrite each other's cache. The two check jobs of a platform
-# share a job ID, so each sets `key` to its group, which rust-cache puts ahead of the job ID:
-# their caches are `v0-rust-base-check-<os>-...` and `v0-rust-physics-check-<os>-...`, each
-# holding the dependencies its own group builds. Both save. A half that restored the other's
-# cache would build what that cache lacks on every run, and two halves on one key would race
-# to save it. Before the split each platform's one check cache held every dependency, at the
+# jobs would then restore and overwrite each other's cache. The check jobs of a platform share
+# a job ID, so each sets `key` to its group, which rust-cache puts ahead of the job ID: their
+# caches are `v0-rust-base-check-<os>-...`, `v0-rust-physics-check-<os>-...` and, on Windows,
+# `v0-rust-app-check-...` and `v0-rust-client-check-...`, each holding the dependencies its own
+# groups build. Each saves. A job that restored another's cache would build what that cache
+# lacks on every run, and two jobs on one key would race to save it. Taking app and client out of
+# Windows' physics changes no feature of a dependency it still builds, so its entries fit as they
+# are. Before the split each platform's one check cache held every dependency, at the
 # key of a053a13b 292.6 MB on Linux, 198.8 on macOS and 172.1 on Windows; the two halves hold
 # the dependencies they share twice. The repository's cache stood at 10.74 GB at a561b36, over
 # GitHub's 10 GB, but GitHub evicts the least recently used entries first, and most of it was
@@ -84,16 +87,19 @@ env:
 # But rust-cache saves only when its key missed, so a run on a new key that fails or is
 # cancelled before its build finishes leaves a partial entry that later runs restore and never
 # replace, until Cargo.lock, a manifest, .cargo/config.toml or the toolchain changes. Recovery:
-# `gh cache list --key v0-rust-physics-check-Windows` (or `base`), then `gh cache delete <key>`.
+# `gh cache list --key v0-rust-physics-check-Windows` (or `base`, `app` or `client` for
+# `physics`), then `gh cache delete <key>`.
 jobs:
-  # One job for each package group of [check_groups] in tools/xtask/ci-policy.toml on each
-  # platform. A job selects its group's packages with cargo's `-p`, not with a nextest filter,
-  # which would still build every package's tests and run only some: the build is most of the
-  # job. `cargo xtask group` prints them, and fails the job when the groups leave a package
-  # out or name one twice, so the table is the only list. `cargo xtask boundary`, in the policy
-  # job, holds this job's head and its Packages, Clippy, Test and Doctests steps to the table,
-  # text for text, whatever groups this job runs: an edit to them is an edit to
-  # tools/xtask/src/check_groups.rs.
+  # Each platform's jobs run the package groups of [check_groups] in tools/xtask/ci-policy.toml
+  # between them. `group` names the job and its cache, and `with` is the other groups the job
+  # runs: Windows gives `app` and `client` a job each, and the other two platforms run them with
+  # `physics` (header). A job selects its groups' packages with cargo's `-p`, not with a nextest
+  # filter, which would still build every package's tests and run only some: the build is most
+  # of the job. `cargo xtask group` prints them, and fails the job when the groups leave a
+  # package out or name one twice, so the table is the only list. `cargo xtask boundary`, in the
+  # policy job, fails a matrix that does not run every group once on each platform, and holds
+  # this job's other keys and its Packages, Clippy, Test and Doctests steps to one text, whatever
+  # groups this job runs: an edit to them is an edit to tools/xtask/src/check_groups.rs.
   check:
     name: check (${{ matrix.os }}, ${{ matrix.group }})
     runs-on: ${{ matrix.os }}
@@ -101,8 +107,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        group: [base, physics]
+        include:
+          - { os: ubuntu-latest, group: base }
+          - { os: ubuntu-latest, group: physics, with: app client }
+          - { os: windows-latest, group: base }
+          - { os: windows-latest, group: physics }
+          - { os: windows-latest, group: app }
+          - { os: windows-latest, group: client }
+          - { os: macos-latest, group: base }
+          - { os: macos-latest, group: physics, with: app client }
     steps:
       - uses: actions/checkout@v5
       # D148: the line-ending rule on this host's own checkout, before anything reads a file.
@@ -125,13 +138,15 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.group == 'base'
         run: cargo fmt --all --check
       # The assignment fails the step when the command does; an `echo` of its output would not.
+      # $WITH is unquoted: each of its groups is an argument, and an empty one none.
       - name: Packages
         id: group
         shell: bash
         env:
           GROUP: ${{ matrix.group }}
+          WITH: ${{ matrix.with }}
         run: |
-          packages=$(cargo xtask group "$GROUP")
+          packages=$(cargo xtask group "$GROUP" $WITH)
           echo "packages=$packages" >> "$GITHUB_OUTPUT"
       # Windows clippy runs in the windows-lint-release job, beside this job's test build.
       - name: Clippy

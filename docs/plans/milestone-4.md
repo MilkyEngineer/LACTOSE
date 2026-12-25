@@ -1270,9 +1270,11 @@ the M1's comparison needs. `sour-arch` takes main's `sour` legs out of that rule
 merges, the coordinator compares against the first run that completed at or after the merge,
 with the M1's hashes emitted at that run's commit.
 
-If the Windows leg passes 10 of its 15 minutes, it runs the baseline alone. If `session` at
-thirty-two clients takes the job past that mark on any leg, the pull request runs it at eight
-and the nightly at thirty-two.
+If the Windows leg passes 10 of its 15 minutes, it runs the baseline alone. It did, and run
+51776003112 was then cut at 15 in the baseline, so it runs the baseline of the recording tests
+alone (`sour run --mode architecture --recording-only`), and the push's Windows check jobs launch
+the rest (D202's addendum). If `session` at thirty-two clients takes the job past that mark on any
+leg, the pull request runs it at eight and the nightly at thirty-two.
 
 The float `%` lint (row 90) lands in the same lane, as D149 placed it. The Haswell-masked run is
 nightly and not a pull request's: it runs under an emulator, over the baseline of the recording
