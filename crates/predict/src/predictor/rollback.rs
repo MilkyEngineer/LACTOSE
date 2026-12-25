@@ -269,7 +269,7 @@ impl State {
             }
             match at {
                 Some(at) => {
-                    let Some(resolved) = self.confined(resolved, at) else { continue };
+                    let Some(resolved) = self.confined(resolved, at, applied) else { continue };
                     // A move or removal folded into the entity's statement states no
                     // component, so what the tolerance absorbed of it is not counted again.
                     let states = matches!(resolved.fact, Fact::Claimed { .. } | Fact::Rows { .. });
@@ -285,9 +285,10 @@ impl State {
     /// The tick a fact compared at `tick` by the rules, popped at `applied`, is kept at
     /// instead, if any. It follows the newest tick at or after `tick` holding kept facts
     /// about its entity, and is compared there; but if it places the entity in a region the
-    /// slot it is compared at lacks and slot `applied` holds, it is kept at `applied`: a
-    /// correction at that slot could not place it there, and the hook applied it at
-    /// `applied`. A region neither slot holds is logged, a sender defect or a region made
+    /// slot it is compared at lacks (`lacked`) and slot `applied` holds, it is kept at
+    /// `applied`: a correction at that slot could not place it there, or would place it in
+    /// what a later step's load replaces, and the hook applied it at `applied`. A region
+    /// neither slot holds is logged, a sender defect or a region made
     /// irrelevant again; the comparison skips it, and `confined` keeps it out of the kept
     /// facts.
     fn kept_at(&self, resolved: &Resolved, tick: Tick, applied: Tick) -> Option<Tick> {
@@ -300,7 +301,7 @@ impl State {
             .reduce(|a, b| if before(a, b) { b } else { a })
             .filter(|&at| !before(at, tick));
         let compared = follows.unwrap_or(tick);
-        let Some(region) = self.lacked(resolved, compared) else { return follows };
+        let Some(region) = self.lacked(resolved, compared, applied) else { return follows };
         if self.ring.slot(applied).is_some_and(|slot| slot.regions.contains(&region)) {
             return Some(applied);
         }
@@ -322,8 +323,8 @@ impl State {
     /// components still fold. A kept release or tombstone names none, the entity being
     /// absent from the record at `at`, and a claim after it is dropped, as one about an
     /// absent entity in such a region is skipped.
-    fn confined(&self, mut resolved: Resolved, at: Tick) -> Option<Resolved> {
-        if self.lacked(&resolved, at).is_none() {
+    fn confined(&self, mut resolved: Resolved, at: Tick, applied: Tick) -> Option<Resolved> {
+        if self.lacked(&resolved, at, applied).is_none() {
             return Some(resolved);
         }
         let key = resolved.fact.key();
@@ -340,21 +341,24 @@ impl State {
         }
     }
 
-    /// The region `resolved` places its entity in, if slot `tick` lacks it: a claimed
-    /// spawn's or move's region; for a removal or exact rows of an entity absent from the
-    /// slot, the region the predictor knows it in.
-    fn lacked(&self, resolved: &Resolved, tick: Tick) -> Option<RegionId> {
+    /// The region `resolved`, popped at `applied`, is of, if slot `tick` lacks it or a step
+    /// after `tick`, up to `applied`'s, loaded it again: the region of the slot is then
+    /// another than the one the server names, and what a correction wrote into it would end
+    /// with it. A claimed spawn's or move's region; for a removal or exact rows, the region
+    /// the slot records the entity in, or, absent from it, the one the predictor knows it in.
+    fn lacked(&self, resolved: &Resolved, tick: Tick, applied: Tick) -> Option<RegionId> {
         let slot = self.ring.slot(tick)?;
         let region = match &resolved.fact {
             Fact::Claimed { region, .. } | Fact::Moved { region, .. } => *region,
-            Fact::Removed { key, .. } | Fact::Rows { key, .. }
-                if !slot.record.contains_key(key) =>
-            {
-                resolved.region?
-            }
-            _ => return None,
+            Fact::Removed { key, .. } | Fact::Rows { key, .. } => match slot.record.get(key) {
+                Some(entry) => entry.region,
+                None => resolved.region?,
+            },
+            Fact::Released { .. } | Fact::Destroyed { .. } => return None,
         };
-        (!slot.regions.contains(&region)).then_some(region)
+        let lacks =
+            !slot.regions.contains(&region) || self.ring.loaded_since(tick, applied, region);
+        lacks.then_some(region)
     }
 
     /// The substitutions a frame reports and the repairs it makes due, by input tick,

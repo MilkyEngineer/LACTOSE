@@ -118,6 +118,15 @@ impl Ring {
         self.slots.get_mut(index)
     }
 
+    /// Whether a step after `tick`, up to `through`'s, loaded `region`: the slot of `tick`
+    /// then does not hold the region as the slot of `through` does, whether it lacks it or
+    /// holds what the load replaced.
+    pub(crate) fn loaded_since(&self, tick: Tick, through: Tick, region: RegionId) -> bool {
+        let (Some(from), Some(to)) = (self.index(tick), self.index(through)) else { return false };
+        let steps = self.slots.iter().take(to + 1).skip(from + 1);
+        steps.into_iter().any(|slot| slot.input.loaded.contains_key(&region))
+    }
+
     /// Appends `slot`, whose tick is the one after the newest (or any, to an empty ring),
     /// then drops the oldest beyond the depth.
     pub(crate) fn push(&mut self, slot: Slot) {

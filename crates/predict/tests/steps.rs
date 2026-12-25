@@ -337,3 +337,64 @@ fn a_correction_where_a_full_frame_restarted_the_ring_keeps_what_the_step_raised
         }
     }
 }
+
+/// `R` leaves and returns, in one step or two, and the server, a lead behind, states
+/// something of a tick after its own reload and before the client's: slot 18 holds `R` as it
+/// was before it left. The statement is of the region the later step loaded, and holds in
+/// it: a claim of an entity its document placed, a move into it, and the rows of an entity
+/// the reload took. Written at slot 18 each would end with the old region, and the server,
+/// whose packet arrived, does not say it again.
+#[test]
+fn a_statement_of_a_tick_before_the_client_reloaded_its_region_holds_in_the_new_one() {
+    for clumped in [false, true] {
+        for stated in ["a claim", "a move", "rows"] {
+            let what = format!("{stated}, one step: {clumped}");
+            let mut client = Client::new((stated == "a claim").then_some(true));
+            if stated == "rows" {
+                let mut moved = StagedFrame::new(Tick(15));
+                moved.moves.insert(cart(), R);
+                client.rig.push(moved);
+            }
+            client.step();
+            let [leave, back] = leave_and_return(&mut client, vec![cooked_row()]);
+            client.rig.push(leave);
+            if !clumped {
+                client.step();
+            }
+            client.rig.push(back);
+            client.step_to(23);
+
+            let mut late = StagedFrame::new(Tick(18));
+            let (key, held) = match stated {
+                "a claim" => {
+                    spawn_it(&mut late, true, 9);
+                    (it(), (R, Some(at(9, 0)), Some(Health(9)), Some(PLAYER)))
+                }
+                "a move" => {
+                    late.moves.insert(cart(), R);
+                    (cart(), (R, Some(at(50, 0)), Some(Health(10)), Some(PLAYER)))
+                }
+                _ => {
+                    assert!(!client.rig.world().contains(cart()), "the reload took it");
+                    exact(&mut late, cart(), &at(51, 0));
+                    exact(&mut late, cart(), &Health(10));
+                    (cart(), (R, Some(at(51, 0)), Some(Health(10)), Some(PLAYER)))
+                }
+            };
+            client.rig.push(late);
+            client.step();
+            assert_eq!(client.held().get(&key), Some(&held), "{what}");
+            client.step_to(30);
+            assert_eq!(client.held().get(&key), Some(&held), "{what}: 6 ticks on");
+
+            // What it says next, of a tick the region is the same at, is compared there.
+            let mut next = StagedFrame::new(Tick(26));
+            exact(&mut next, key, &at(11, 0));
+            exact(&mut next, key, &Health(11));
+            client.rig.push(next);
+            client.step();
+            let held = (R, Some(at(11, 0)), Some(Health(11)), Some(PLAYER));
+            assert_eq!(client.held().get(&key), Some(&held), "{what}: its next rows");
+        }
+    }
+}
