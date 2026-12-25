@@ -399,16 +399,17 @@ fn a_client_that_reads_several_frames_a_step_converges_in_both_worlds() {
     assert!(met.left_out > 0 && met.held > 0 && met.corrections > 0, "{met:?}");
 }
 
-/// The first four with a [`Relay`], then the seeds of [`LONG`] whose prediction world once did
-/// not converge with one: the release ended what the step that popped it had kept of the entity
-/// and left what an earlier step had.
+/// The first four with a [`Relay`], then the seeds that once did not converge with one. In the
+/// prediction world of the first two, the release ended what the step that popped it had kept of
+/// the entity and left what an earlier step had. In the replicated world of the last, a change
+/// of a region's table waited behind a document that a full frame of the same tick had replaced.
 #[test]
 fn an_entity_handed_through_two_regions_and_released_converges_in_both_worlds() {
     let met = runs((0..4).chain(FOUND_RELAYED), &[WorldKind::Client, WorldKind::Prediction], true);
     assert!(met.relayed > 0 && met.corrections > 0, "{met:?}");
 }
 
-const FOUND_RELAYED: [u64; 2] = [491, 551];
+const FOUND_RELAYED: [u64; 3] = [491, 551, 3697];
 
 /// The same runs over [`LONG`], without a [`Relay`] and with one, by hand: one test of each for
 /// the replicated world and one for each half of the prediction world's, the slower, which run

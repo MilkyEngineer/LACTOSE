@@ -2318,6 +2318,11 @@ impl Replication {
     /// packer.
     fn awaits_document(&self, region: RegionId) -> bool {
         let Some(state) = self.model.interest.regions.get(region) else { return false };
+        // An open region has its document with it. One of the same stamp still in `late` is of
+        // an entry in the tick of the full frame that opened it, and is dropped as it arrives.
+        if state.open {
+            return false;
+        }
         self.late.iter().any(|(_, late)| {
             matches!(late, Control::Region { region: of, tick, .. }
                 if *of == region && *tick == state.stamp)
