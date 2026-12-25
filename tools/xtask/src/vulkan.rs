@@ -303,11 +303,15 @@ pub const METAL_API_CANARY: (&str, &str) = (
 /// warning, which the test's messenger hears and the judge fails.
 pub const LAYER_TIMEOUT: (&str, &str) = ("VK_QUEUE_THREAD_DEFAULT_TIMEOUT", "60");
 
+/// The layer's post-processing of descriptor indexing turned off.
+const POST_PROCESSING_OFF: &[(&str, &str)] =
+    &[("VK_KHRONOS_VALIDATION_GPUAV_POST_PROCESS_DESCRIPTOR_INDEXING", "false")];
+
 /// [`Validators::test_settings`] of a GPU-assisted run, by the device test's name.
-const GPU_ASSISTED_BY_TEST: &[(&str, &[(&str, &str)])] = &[(
-    "conformance::submits_racing_on_one_queue_keep_their_order",
-    &[("VK_KHRONOS_VALIDATION_GPUAV_POST_PROCESS_DESCRIPTOR_INDEXING", "false")],
-)];
+const GPU_ASSISTED_BY_TEST: &[(&str, &[(&str, &str)])] = &[
+    ("conformance::submits_racing_on_one_queue_keep_their_order", POST_PROCESSING_OFF),
+    ("device::lighting::frames_in_flight_report_each_its_own_bins", POST_PROCESSING_OFF),
+];
 
 /// Which validators a run turns on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -368,6 +372,11 @@ impl Validators {
     /// later submit's among them. `submits_racing_on_one_queue_keep_their_order` reads the queue
     /// while a later submit of it waits for a signal the reading thread makes after the read,
     /// so the layer deadlocks it (D165). The test samples no heap slot, so it loses no check.
+    /// `frames_in_flight_report_each_its_own_bins` waits for a frame while the next is held for
+    /// a signal the waiting thread makes after the wait, so the layer deadlocks it on every run.
+    /// Its frames sample heap slots, whose type, format, layout and sampler are then not checked
+    /// in it: `each_frame_reports_its_own_bins_past_31_lights` draws the same scene through the
+    /// same passes under the run's settings, and there they are.
     #[must_use]
     pub fn test_settings(self, test: &str) -> &'static [(&'static str, &'static str)] {
         self.by_test().iter().find(|(name, _)| *name == test).map_or(&[], |(_, settings)| settings)
@@ -2790,18 +2799,39 @@ mod tests {
         }
     }
 
-    /// D165, lane `ga-postprocess`: a GPU-assisted run turns the layer's post-processing of
-    /// descriptor indexing off for the racing submits' test alone. No canary takes a setting
-    /// of its own, so each is heard under the run's settings exactly, and the plain run gives
-    /// no test any. A test's own setting is none of the run's, and the run clears an inherited
-    /// one, so it reaches no other test's process.
+    /// D165, lanes `ga-postprocess` and `in-flight-bins`: a GPU-assisted run turns the layer's
+    /// post-processing of descriptor indexing off for the two tests that read or wait for one
+    /// submit while a later one of its queue is held for a signal they make afterwards, and for
+    /// no other. No canary takes a setting of its own, so each is heard under the run's settings
+    /// exactly, and the plain run gives no test any. A test's own setting is none of the run's,
+    /// and the run clears an inherited one, so it reaches no other test's process.
     #[test]
-    fn a_gpu_assisted_run_turns_post_processing_off_for_one_test_and_no_canary() {
+    fn a_gpu_assisted_run_turns_post_processing_off_for_two_tests_and_no_canary() {
         const RACING: &str = "conformance::submits_racing_on_one_queue_keep_their_order";
+        const IN_FLIGHT: &str = "device::lighting::frames_in_flight_report_each_its_own_bins";
         const POST: &str = "VK_KHRONOS_VALIDATION_GPUAV_POST_PROCESS_DESCRIPTOR_INDEXING";
         let both = [Validators::Plain, Validators::GpuAssisted];
-        assert_eq!(Validators::GpuAssisted.test_settings(RACING), [(POST, "false")]);
-        assert_eq!(Validators::Plain.test_settings(RACING), []);
+        let alone: Vec<&str> = Validators::GpuAssisted.tests_set_alone().collect();
+        assert_eq!(alone, [RACING, IN_FLIGHT]);
+        // Each test, the file that holds it and the line there that makes it a test.
+        for (test, file, line) in [
+            (
+                RACING,
+                "rhi-vulkan/tests/conformance.rs",
+                "submits_racing_on_one_queue_keep_their_order",
+            ),
+            (
+                IN_FLIGHT,
+                "renderer/tests/device/lighting.rs",
+                "fn frames_in_flight_report_each_its_own_bins() {",
+            ),
+        ] {
+            assert_eq!(Validators::GpuAssisted.test_settings(test), [(POST, "false")], "{test}");
+            assert_eq!(Validators::Plain.test_settings(test), [], "{test}");
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates").join(file);
+            let source = fs::read_to_string(path).expect("the test's file");
+            assert!(source.lines().any(|read| read.trim() == line), "{test} is not in {file}");
+        }
         // The report shows it on the test's entry, under its word.
         let own = Validators::GpuAssisted.test_settings(RACING);
         let passed = ended("exit status: 0", "", "");
@@ -2821,13 +2851,8 @@ mod tests {
                 assert_eq!(validators.test_settings(test), [], "{validators:?} {test}");
             }
         }
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../crates/rhi-vulkan/tests/conformance.rs");
-        let conformance = fs::read_to_string(path).expect("rhi-vulkan's conformance tests");
         for (test, settings) in GPU_ASSISTED_BY_TEST {
             assert!(!is_canary(test), "{test}");
-            let name = test.strip_prefix("conformance::").expect("a conformance test");
-            assert!(conformance.lines().any(|line| line.trim() == name), "{test} is not run");
             for (name, _) in *settings {
                 let run = Validators::GpuAssisted.settings();
                 assert!(run.iter().all(|(set, _)| set != name), "{name} is the run's");

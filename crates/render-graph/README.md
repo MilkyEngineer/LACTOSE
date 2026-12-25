@@ -878,8 +878,9 @@ buffer being apart from it), but those checks of a slot are lost on every device
 for these two tests alone, which sample no heap slot, it would cost nothing and leave no
 part to skip; that needs post-processing off among the gate's settings of one test
 (`Validators::test_settings` in `tools/xtask`), which hold
-`conformance::submits_racing_on_one_queue_keep_their_order` alone (D165), not these two
-tests. The part skipped here is a check that the plain run makes on the same device in full.
+`conformance::submits_racing_on_one_queue_keep_their_order` (D165) and `lactose-renderer`'s
+`device::lighting::frames_in_flight_report_each_its_own_bins`, not these two tests. The part
+skipped here is a check that the plain run makes on the same device in full.
 The tests:
 - Frames on both queues read back what each pass wrote: words written on the compute
   queue, where it has one of its own, and read on the graphics queue in the next frame,

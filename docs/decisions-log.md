@@ -11343,6 +11343,16 @@ gate's wake is read from two debug spans** (§5.1, §20, §21, §22, `lactose-ta
   run that test alone runs with post-processing off, and the layer's wait ends at 60 s
   (`VK_QUEUE_THREAD_DEFAULT_TIMEOUT`), so a file of it taken at a later commit is the record as
   `-at-dfd276d` only by the owner's ruling.
+- Addendum (lane `in-flight-bins`, 25 December 2026): `lactose-renderer`'s
+  `device::lighting::frames_in_flight_report_each_its_own_bins` takes the racing test's setting. It
+  waits for one frame while the next is held for a signal it makes after the wait, so the layer
+  deadlocks it on every run on a device that is not integrated. In a GPU-assisted run its process
+  alone runs with post-processing off, and the test is unchanged. Unlike the racing test it samples
+  heap slots; `each_frame_reports_its_own_bins_past_31_lights` draws the same scene through the same
+  passes with post-processing on, and keeps those checks. Rules out: the test's order changed under
+  the layer, which would drop what it proves; a skip. It changes `tools/xtask` and
+  `crates/renderer`'s tests, measured inputs, and no measured code path but `rhi-conformance`'s
+  GPU-assisted gate.
 - Addendum (the owner's ruling, 2026-12-09, before session C; lane `desktop-record`): *session C
   and the desktop's first sitting are the record, and a timing miss on the desktop is not proven.*
   The desktop is `desktop-windows`, an AMD Ryzen 9 9950X under Windows with a Radeon RX 9060 XT on
