@@ -147,7 +147,7 @@ fn run(seed: u64, kind: WorldKind, executor: &Executor, met: &mut Met) {
     if kind == WorldKind::Prediction && !seed.is_multiple_of(2) {
         replication.lead = replication.lag + 1 + small(seed / 2 % 6);
     }
-    if seed % 4 != 0 {
+    if !seed.is_multiple_of(4) {
         replication.link = LinkConfig {
             loss: if seed % 4 == 1 { 0 } else { 15 },
             duplicates: 5,
@@ -164,7 +164,7 @@ fn run(seed: u64, kind: WorldKind, executor: &Executor, met: &mut Met) {
         next: 13,
         cooked,
         shots: Shots { live: Vec::new(), next: 1 },
-        resyncs: seed % 3 == 0,
+        resyncs: seed.is_multiple_of(3),
     };
     let mut unread = 0_u32;
     for n in 0..260 {
