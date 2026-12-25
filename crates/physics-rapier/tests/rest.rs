@@ -62,9 +62,9 @@ fn stacks_stay_at_rest() {
 #[test]
 fn a_wall_and_a_pyramid_stay_at_rest() {
     let brick = Collider::new(Shape::cuboid(v(0.4, 0.2, 0.2)));
-    let bricks: Vec<_> = (0..80)
+    let bricks: Vec<_> = (0..80_i32)
         .map(|i| {
-            let (row, column) = (i / 8, f64::from(i % 8));
+            let (row, column) = (i / 8, f64::from(i.rem_euclid(8)));
             let shift = if row % 2 == 0 { 0.0 } else { 0.4 };
             (at(0.81 * column + shift, 0.2 + 0.4 * f64::from(row), 0.0), brick)
         })
