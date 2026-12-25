@@ -675,10 +675,13 @@ impl Pass<'_> {
     }
 
     /// The row's `RigidBody` as the backend is to treat it: kinematic for a proxy, a
-    /// prediction-world row without a claim.
+    /// prediction-world row without a claim. A `Fixed` one stays so, since what stands on the
+    /// server is to stand here: a backend may order a pair by which of its bodies it moves.
     fn effective(&self, key: StableKey) -> Option<RigidBody> {
         let mut body = *self.world.get::<RigidBody>(key)?;
-        if self.world.kind() == WorldKind::Prediction && self.world.get::<ClaimedBy>(key).is_none()
+        if self.world.kind() == WorldKind::Prediction
+            && body.body_type != BodyType::Fixed
+            && self.world.get::<ClaimedBy>(key).is_none()
         {
             body.body_type = BodyType::Kinematic;
         }

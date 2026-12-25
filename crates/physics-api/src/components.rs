@@ -154,7 +154,8 @@ pub mod locked_axes {
 /// hands the backend a copy with `body_type = Kinematic`, and treats `ClaimedBy` added to
 /// or removed from the row as a change of this component, so a claim makes the body the
 /// row's type and a release makes it kinematic again; it is moved along its per-tick
-/// history by `lactose-predict`'s writes to its [`Transform`] row.
+/// history by `lactose-predict`'s writes to its [`Transform`] row. A `Fixed` row is `Fixed`
+/// in every world, claimed or not, and placed where its [`Transform`] says.
 #[component(key = "physics::rigid_body", persistent, replicated)]
 #[derive(PartialEq, Debug)]
 pub struct RigidBody {

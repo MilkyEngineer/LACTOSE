@@ -159,11 +159,13 @@ fn a_prediction_world_hands_the_effective_body() {
     let proxy = key(1);
     let claimed = key(2);
     let scenery = key(3);
+    let fixed = key(4);
     // No `Velocity` on the claimed row: the first write-back adds one.
     h.spawn(proxy, (at(0, 0, 0), RigidBody::dynamic(), sphere()));
     let claim = ClaimedBy { player: PLAYER };
     h.spawn(claimed, (at(3, 0, 0), RigidBody::dynamic(), sphere(), claim));
     h.spawn(scenery, (at(6, 0, 0), sphere()));
+    h.spawn(fixed, (at(9, 0, 0), RigidBody::fixed(), sphere()));
     h = h.run(1);
     let calls = sync_calls(&h.take());
     let bodies: Vec<_> = calls
@@ -175,7 +177,12 @@ fn a_prediction_world_hands_the_effective_body() {
         .collect();
     assert_eq!(
         bodies,
-        [(proxy, Some(BodyType::Kinematic)), (claimed, Some(BodyType::Dynamic)), (scenery, None),]
+        [
+            (proxy, Some(BodyType::Kinematic)),
+            (claimed, Some(BodyType::Dynamic)),
+            (scenery, None),
+            (fixed, Some(BodyType::Fixed)),
+        ]
     );
 
     // A claim is a change of the effective body; so is a release.
@@ -197,6 +204,26 @@ fn a_prediction_world_hands_the_effective_body() {
     let mut heavy_kinematic = heavy;
     heavy_kinematic.body_type = BodyType::Kinematic;
     assert_eq!(sync_calls(&h.take()), [Call::SetBody(claimed, Some(heavy_kinematic))]);
+
+    // A `Fixed` row stays so under a claim, after one and through a change of type without
+    // one, and is placed where its `Transform` says, as on the server.
+    h.world_mut().insert(fixed, ClaimedBy { player: PLAYER }).unwrap();
+    h = h.run(1);
+    assert_eq!(sync_calls(&h.take()), [Call::SetBody(fixed, Some(RigidBody::fixed()))]);
+    h.world_mut().remove::<ClaimedBy>(fixed).unwrap();
+    h.world_mut().insert(fixed, at(9, 1, 0)).unwrap();
+    h = h.run(1);
+    assert_eq!(
+        sync_calls(&h.take()),
+        [Call::SetBody(fixed, Some(RigidBody::fixed())), Call::SetTransform(fixed, at(9, 1, 0))]
+    );
+    h.world_mut().insert(fixed, RigidBody::dynamic()).unwrap();
+    h.world_mut().insert(claimed, RigidBody::fixed()).unwrap();
+    h = h.run(1);
+    assert_eq!(
+        sync_calls(&h.take()),
+        [Call::SetBody(claimed, Some(RigidBody::fixed())), Call::SetBody(fixed, Some(kinematic))]
+    );
 
     // In a server world the same rows are what they say.
     let mut server = Harness::new(WorldKind::Server);

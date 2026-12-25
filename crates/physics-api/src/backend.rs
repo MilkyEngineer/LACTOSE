@@ -23,8 +23,8 @@ use crate::query::{QueryFilter, Ray, RayHit, ShapeHit};
 pub struct BodyDesc<'a> {
     /// The effective body, or `None` for a fixed collider. The row's `RigidBody` as the
     /// backend is to treat it: in a `Prediction` world a row without `ClaimedBy` is a proxy
-    /// (architecture section 9.4), and the sync hands it with `body_type = Kinematic`
-    /// whatever the row says, here and in every later `set_body`; the backend holds no
+    /// (architecture section 9.4), and the sync hands it with `body_type = Kinematic` unless
+    /// the row says `Fixed`, here and in every later `set_body`; the backend holds no
     /// world-kind rule.
     pub body: Option<RigidBody>,
     /// The collider, or `None` for a body with no collider.
@@ -215,10 +215,10 @@ pub trait PhysicsBackend: Send + Sync + 'static {
 
     /// Replaces the body's effective [`RigidBody`]: `Some` with the new value (a type
     /// change included: a ragdoll going limp, or a prediction-world row claimed or
-    /// released, which the sync hands as kinematic while unclaimed and as the row's type
-    /// while claimed), `None` when the row lost the component and the entity is a fixed
-    /// collider now. The handle stays. The next step reports a body this makes kinematic,
-    /// unless it is frozen ([`step`](Self::step)).
+    /// released, which the sync hands as kinematic while unclaimed, unless it is `Fixed`, and
+    /// as the row's type while claimed), `None` when the row lost the component and the entity
+    /// is a fixed collider now. The handle stays. The next step reports a body this makes
+    /// kinematic, unless it is frozen ([`step`](Self::step)).
     fn set_body(&mut self, key: StableKey, body: Option<&RigidBody>);
 
     /// Replaces the body's [`Collider`] likewise; `None` when the row lost the component.

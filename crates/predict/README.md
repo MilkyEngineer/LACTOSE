@@ -366,7 +366,8 @@ sync point"; `crates/net-api/README.md`, "The staged frame")
   5. Each row in ascending (key, component) order. A dequantised row (`exact: false`) of
      a live unclaimed entity: `Transform`, `Velocity` and `Teleported` are written as the
      proxy's position for this tick, so the kinematic body sweeps there during this
-     tick's step and the physics sync pushes the write like any row write
+     tick's step (a `Fixed` one is placed there, as on the server) and the physics sync
+     pushes the write like any row write
      (`crates/physics-api/README.md`, "Bodies"); any other component is written whole as
      an upsert writes it. A proxy no row names this tick keeps its row: it rests where it
      was last put. An exact row (`exact: true`) of a claimed entity or of one that is not
@@ -936,10 +937,11 @@ addendum, review r2 of `lactose-net-host`, N1, prediction world)
   near each other and does not make them equal. It rests on a key naming one body on both
   ends, which a spawn's origin key does too (above). Two gaps of the rule reach a client. A
   kinematic body goes by its key and does not stand, and the prediction world holds every body
-  no claim covers as a kinematic one, a `Fixed` row's among them. And a body changed between
-  fixed and dynamic keeps its pairs' order until they part. Where the keys fall that way the
-  two ends order a pair differently, and a claimed body in it can be corrected for as long as
-  the two touch. What still counts ten corrections or more in ten minutes in some runs, a walk
+  no claim covers as a kinematic one, but for a `Fixed` row, which stands on both ends. And a
+  body changed between fixed and dynamic keeps its pairs' order until they part. Where the keys
+  fall that way the contact is remembered in the frame of the body that moves, or the two ends
+  order the pair differently, and a claimed body in it can be corrected for as long as the two
+  touch. What still counts ten corrections or more in ten minutes in some runs, a walk
   at one or two metres a second, a join pressed along a standing box and pushed crates, is
   counted by `crates/app/tests/spike/departure/order.rs`.
 
@@ -952,8 +954,8 @@ addendum, review r2 of `lactose-net-host`, N1, prediction world)
   re-simulated tick's sync then makes the calls the first run's did, apart from what the
   correction adds. A world without `Physics` at `Predictor::new` skips all three.
 - A proxy's position for a tick is written by the hook at the sync point (item 5 above)
-  and pushed by the physics sync as a kinematic sweep; a claimed entity's correction is
-  pushed by the sync with no sweep.
+  and pushed by the physics sync as a kinematic sweep, or as a placing for a `Fixed` row; a
+  claimed entity's correction is pushed by the sync with no sweep.
 - A region's collision in a rollback (D174) changes nothing of this crate's surface: a
   slot's two snapshots carry the region's table, which is handles, and the backend's
   copy, which holds each bound mesh by a clone of its `Arc`; `World::restore` then
