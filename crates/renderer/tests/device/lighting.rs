@@ -1240,6 +1240,18 @@ fn each_frame_reports_its_own_bins_past_31_lights() {
 /// is the later's, with the count of its own region's report, and
 /// `SceneStats::bin_overflow_frames` counts both. Each later one but the last is let go and
 /// read alone, with its own count, while the other region's frame is in flight.
+///
+/// That wait never ends under GPU-assisted validation on a device that is not integrated, as
+/// lavapipe's is not. For its post-processing of descriptor indexing the Khronos layer follows
+/// each command buffer there with a submit of its own and a fence, and it returns a host's wait
+/// (`Semaphore::RetireWait`) only once every such fence of the queue has signalled, the held
+/// frame's among them (`QueueSubState::Retire`, `gpuav/resources/gpuav_state_trackers.cpp`,
+/// under `layers/` at `vulkan-sdk-1.4.363.1`); the held frame waits for a signal this test
+/// makes after the wait. So `cargo xtask gpu --gpu-assisted` turns that post-processing off for
+/// this test's process (`Validators::test_settings` in `tools/xtask`), and the test is the same
+/// on every run. What it would have checked of the heap slots these frames sample,
+/// [`each_frame_reports_its_own_bins_past_31_lights`] has checked, whose frames draw the same
+/// scene through the same passes.
 #[test]
 #[ignore = "needs a GPU; run by `cargo xtask gpu`"]
 fn frames_in_flight_report_each_its_own_bins() {

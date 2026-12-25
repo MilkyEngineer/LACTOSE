@@ -1204,17 +1204,21 @@ so each writes its report.
      the layer holds there in its first minute fails with its
      `INTERNAL-ERROR-VkSemaphore-state-timeout` warning through the debug messenger, where at
      the default it was killed at its deadline saying nothing. The deadline counts from the
-     process's start, the layer's wait from each wait. One
-     test's process takes a setting of its own beyond the run's (`Validators::test_settings`):
-     `conformance::submits_racing_on_one_queue_keep_their_order` runs with the layer's
-     post-processing of descriptor indexing off
+     process's start, the layer's wait from each wait. Two
+     tests' processes take a setting of their own beyond the run's
+     (`Validators::test_settings`): `conformance::submits_racing_on_one_queue_keep_their_order`
+     and `lactose-renderer`'s `device::lighting::frames_in_flight_report_each_its_own_bins` run
+     with the layer's post-processing of descriptor indexing off
      (`VK_KHRONOS_VALIDATION_GPUAV_POST_PROCESS_DESCRIPTOR_INDEXING=false`). On a device that
-     is not integrated the layer returns a host's read of a completed submit only once every
-     later submit of its queue has finished (`QueueSubState::Retire`,
-     `Semaphore::RetireWait`), and the test reads the queue while a later submit waits for a
-     signal the reading thread makes after the read, so the layer deadlocks it (D165, the
-     addendum of lane `ga-postprocess`). The test samples no heap slot, so it loses no check.
-     No canary takes a setting of its own, and the plain run gives no test one;
+     is not integrated the layer returns a host's read of a completed submit, or its wait for
+     one, only once every later submit of its queue has finished (`QueueSubState::Retire`,
+     `Semaphore::RetireWait`), and each test reads the queue or waits on it while a later
+     submit waits for a signal the same thread makes afterwards, so the layer deadlocks it
+     (D165, the addendum of lane `ga-postprocess`): the first now and then, the second on every
+     run. The first samples no heap slot, so it loses no check. The second's frames sample
+     some, and `device::lighting::each_frame_reports_its_own_bins_past_31_lights`, which draws
+     the same scene through the same passes under the run's settings, has them checked. No
+     canary takes a setting of its own, and the plain run gives no test one;
    - MoltenVK writes its warnings and errors (`MVK_CONFIG_LOG_LEVEL=2`), and Mesa's banner for
      a driver that is not conformant is off (`MESA_VK_IGNORE_CONFORMANCE_WARNING=1`): it is
      no message about a call;

@@ -2148,9 +2148,10 @@ mod tests {
         );
     }
 
-    /// The racing test of rhi-vulkan's conformance tests, and the setting a GPU-assisted run
-    /// gives it alone (D165).
+    /// The racing test of rhi-vulkan's conformance tests, the renderer's test of frames in
+    /// flight, and the setting a GPU-assisted run gives those two alone (D165).
     const RACING: &str = "conformance::submits_racing_on_one_queue_keep_their_order";
+    const IN_FLIGHT: &str = "device::lighting::frames_in_flight_report_each_its_own_bins";
     const POST: &str = "VK_KHRONOS_VALIDATION_GPUAV_POST_PROCESS_DESCRIPTOR_INDEXING";
 
     /// The Vulkan step gives the racing test's process its setting under GPU-assisted
@@ -2218,9 +2219,12 @@ mod tests {
         use vulkan::Validators::{GpuAssisted, Plain};
         let other = "conformance::a_case".to_owned();
         let moved = "conformance::racing::submits_racing_on_one_queue_keep_their_order".to_owned();
-        assert_eq!(unheld_alone(GpuAssisted, &[other.clone(), RACING.to_owned()]), [] as [&str; 0]);
-        assert_eq!(unheld_alone(GpuAssisted, &[other.clone(), moved]), [RACING]);
-        assert_eq!(unheld_alone(GpuAssisted, &[]), [RACING]);
+        let [racing, in_flight] = [RACING, IN_FLIGHT].map(str::to_owned);
+        let held = [other.clone(), racing.clone(), in_flight.clone()];
+        assert_eq!(unheld_alone(GpuAssisted, &held), [] as [&str; 0]);
+        assert_eq!(unheld_alone(GpuAssisted, &[other.clone(), moved, in_flight]), [RACING]);
+        assert_eq!(unheld_alone(GpuAssisted, &[other.clone(), racing]), [IN_FLIGHT]);
+        assert_eq!(unheld_alone(GpuAssisted, &[]), [RACING, IN_FLIGHT]);
         assert_eq!(unheld_alone(Plain, &[other]), [] as [&str; 0]);
     }
 
