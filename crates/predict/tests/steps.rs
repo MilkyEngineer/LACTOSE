@@ -399,6 +399,25 @@ fn a_statement_of_a_tick_before_the_client_reloaded_its_region_holds_in_the_new_
     }
 }
 
+/// A document for a region the client has loaded is refused, and the region stays as it was:
+/// a statement of a tick before it is compared at its own tick, whose slot holds the region.
+#[test]
+fn a_statement_of_a_tick_before_a_refused_load_is_compared_at_its_tick() {
+    let mut client = Client::new(Some(true));
+    let mut again = StagedFrame::new(Tick(19));
+    client.relevant(&mut again, Vec::new());
+    client.rig.push(again);
+    client.step_to(23);
+    let mut late = StagedFrame::new(Tick(20));
+    exact(&mut late, it(), &at(7, 0));
+    exact(&mut late, it(), &Health(7));
+    client.rig.push(late);
+    let reconciled = client.step();
+    assert_eq!(reconciled.resimulated, 4, "from its tick on, the refused load among them");
+    let held = (R, Some(at(7, 0)), Some(Health(7)), Some(PLAYER));
+    assert_eq!(client.held().get(&it()), Some(&held));
+}
+
 /// A region a document placed the entity in loads at 21. One step or three pop its claim,
 /// of tick 19, whose slot lacks the region; a change of the cart, at 20; and its tombstone,
 /// at 24. The claim and the tombstone are compared where the claim was popped, and a replay

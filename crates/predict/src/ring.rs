@@ -120,11 +120,16 @@ impl Ring {
 
     /// Whether a step after `tick`, up to `through`'s, loaded `region`: the slot of `tick`
     /// then does not hold the region as the slot of `through` does, whether it lacks it or
-    /// holds what the load replaced.
+    /// holds what the load replaced. A bundle the step refused is no load: one for a region
+    /// the step before held and the step did not unload, or one it did not end with.
     pub(crate) fn loaded_since(&self, tick: Tick, through: Tick, region: RegionId) -> bool {
         let (Some(from), Some(to)) = (self.index(tick), self.index(through)) else { return false };
-        let steps = self.slots.iter().take(to + 1).skip(from + 1);
-        steps.into_iter().any(|slot| slot.input.loaded.contains_key(&region))
+        (from..to).any(|before| {
+            let (before, slot) = (&self.slots[before], &self.slots[before + 1]);
+            let entered =
+                slot.input.unloaded.contains(&region) || !before.regions.contains(&region);
+            entered && slot.input.loaded.contains_key(&region) && slot.regions.contains(&region)
+        })
     }
 
     /// Appends `slot`, whose tick is the one after the newest (or any, to an empty ring),
