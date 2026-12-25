@@ -496,10 +496,16 @@ agree. `cargo xtask sour matrix` prints the modes; `src/harness/mod.rs` holds th
   `recorded`, under another; and for a stream with a name of its own, as `lactose-persist`'s
   are, every test of its module. A package with no listed test is not built. A stream that no
   test is found for fails the run before it launches anything, and one that a launched test did
-  not record fails it after, as it fails any run. A run of every test reports a stream it has
-  recorded whose name the narrower run could not use, so a merge's `--pr` finds it first. What
-  the narrower run cannot see is a test that records and is not listed: that takes a run of
-  every test, which the Linux legs of the same push are.
+  not record fails it after, as it fails any run. A run of every test, `--pr` among them, reports
+  a stream it has recorded whose name fits no test that opened a session. It does not report a
+  name that fits the wrong test, such as one that records nothing and has the stream's path in
+  another module, or those of the module the name gives where a test elsewhere records it. So a
+  merge runs, after its `--pr`,
+  `cargo xtask sour run --mode architecture --recording-only --emit <file>`, whose file must
+  equal the `--pr` run's byte for byte (`docs/agents.md`, section 4). Without that gate the push
+  fails red at the stream that was not recorded, and never passes silently. What the narrower
+  run cannot see is a test that records and is not listed: that takes a run of every test, which
+  the Linux legs of the same push are.
 - `sour compare <reference> <file>` compares two emitted files. Architecture mode is each
   machine emitting and one job comparing (`.github/workflows/sour.yml` on every push and pull
   request, `nightly.yml` over every platform). A missing file, or a reference with no hashes,

@@ -103,10 +103,16 @@ pub fn resolve(listed: &[String], tests: &BTreeSet<TestId>) -> (BTreeSet<TestId>
 }
 
 /// What [`resolve`] would report of the streams `listed` that the run of every test recorded
-/// in `baseline`, over the tests that opened a session in it. A stream no session's test may
-/// record by its name has a name a run of the recording tests alone cannot use, and the run
-/// that has just recorded it says so before the narrower one does. Nothing if no test opened a
-/// session, as after a baseline that failed.
+/// in `baseline`, over the tests that opened a session in it: the streams whose names fit none
+/// of those tests, which a run of the recording tests alone cannot use. Nothing if no test
+/// opened a session, as after a baseline that failed.
+///
+/// A name that fits the wrong test is not reported, and the narrower run launches that test and
+/// not the one that records. It may be one that opens no session and has the stream's path in
+/// another module, which only the narrower run sees, or those of the module the name gives where
+/// a test elsewhere records it. The narrower run then fails at the stream it did not record; for
+/// a push not to be the first to find it, a merge compares that run's hashes with those of the
+/// run of every test (`docs/agents.md`, section 4).
 #[must_use]
 pub fn unselectable(
     listed: &[String],

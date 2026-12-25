@@ -87,7 +87,8 @@ env:
 # But rust-cache saves only when its key missed, so a run on a new key that fails or is
 # cancelled before its build finishes leaves a partial entry that later runs restore and never
 # replace, until Cargo.lock, a manifest, .cargo/config.toml or the toolchain changes. Recovery:
-# `gh cache list --key v0-rust-physics-check-Windows` (or `base`), then `gh cache delete <key>`.
+# `gh cache list --key v0-rust-physics-check-Windows` (or `base`, `app` or `client` for
+# `physics`), then `gh cache delete <key>`.
 jobs:
   # Each platform's jobs run the package groups of [check_groups] in tools/xtask/ci-policy.toml
   # between them. `group` names the job and its cache, and `with` is the other groups the job

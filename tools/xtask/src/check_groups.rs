@@ -152,9 +152,11 @@ impl<'a> Job<'a> {
             Some((group, with)) => iter::once(group).chain(with.split(' ')).collect(),
             None => vec![groups],
         };
-        // One word each: anything more is a key or an expression this form does not hold.
+        // One word each: anything more is a key or an expression this form does not hold. A
+        // runner's name may have a dot, `ubuntu-24.04-arm`.
         let word = |name: &str| {
-            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
         };
         (word(os) && groups.iter().all(|group| word(group))).then_some(Self { os, groups })
     }
@@ -572,6 +574,13 @@ mod tests {
             misses(&names, &cases[0].1),
             ["the `check` job's matrix has no job on `windows-latest` that runs the group \
               `client` of [check_groups], so its packages are not built, linted or tested there"]
+        );
+        // A platform with a dot in its name is an unknown one, not a line of another form.
+        let arm = "          - { os: ubuntu-24.04-arm, group: client }\n";
+        assert_eq!(
+            misses(&names, &edited(client, &format!("{client}{arm}"))),
+            ["the `check` job's matrix lists a job on `ubuntu-24.04-arm`, which is not one of \
+              the platforms `ubuntu-latest`, `windows-latest`, `macos-latest`"]
         );
         // A group in the policy that no job of the matrix runs, and one the policy lost.
         let missed = misses(&["base", "physics", "app", "client", "rest"], workflow);

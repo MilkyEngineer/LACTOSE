@@ -20,10 +20,11 @@ env:
   CARGO_TERM_COLOR: always
 
 # SOUR, the determinism harness (architecture section 8.3), over every package listed under
-# [harness] in tools/xtask/ci-policy.toml: workers mode and one layout capacity on the two Linux
-# legs, and on every leg the baseline, whose hashes the last job compares across platforms. No
-# leg waits on a macOS runner, which GitHub does not always have: macos-arm64 is compared by
-# nightly.yml, and by the development Mac at every merge.
+# [harness] in tools/xtask/ci-policy.toml, except on windows-x64, which builds only those with a
+# test that records: workers mode and one layout capacity on the two Linux legs, and on every leg
+# the baseline, whose hashes the last job compares across platforms. No leg waits on a macOS
+# runner, which GitHub does not always have: macos-arm64 is compared by nightly.yml, and by the
+# development Mac at every merge.
 #
 # Where the budget of fifteen minutes goes (section 20; the header of ci.yml has the other jobs'),
 # in minutes, read from the logs of runs of 21 to 25 December 2026 and sized for the slowest
@@ -48,8 +49,8 @@ env:
 #
 # The job is named `sour` here and in nightly.yml, so rust-cache, which keys by the job ID and
 # the host, gives each leg the dependencies the nightly's leg of that platform saved, or the
-# other way round. The two build the same packages; the release build of the nightly's last step
-# is cold when this workflow saved first.
+# other way round. The two build the same dependencies; the release build of the nightly's last
+# step is cold when this workflow saved first.
 jobs:
   sour:
     name: sour (${{ matrix.platform }})
