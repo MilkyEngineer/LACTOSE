@@ -51,10 +51,13 @@ pub enum RegionFault {
     Bundle,
     /// The sync point of one of the two worlds refused its bundle, for whatever cause:
     /// every refusal is counted. One made because the world held an entity of the bundle
-    /// in another region can only be of a `Relevant` outside a full frame. It is a
+    /// in another region can only be of a `Relevant` outside a full frame, since a full
+    /// frame is the last frame of the step that pops it, in either world. It is a
     /// region's first failure, which the full frame it asks for cannot meet again, but in
     /// one corner: a region with one failure counted that a full frame did not name
-    /// (`README.md`, "The session", *Every refusal counts*).
+    /// (`README.md`, "The session", *Every refusal counts*). A refusal by the prediction
+    /// world resynced that world, so it asks for a full frame at a region's second
+    /// failure as at its first (*Every resync of the prediction world has its request*).
     Refused,
 }
 

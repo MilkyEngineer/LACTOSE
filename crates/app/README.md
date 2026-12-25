@@ -4351,23 +4351,65 @@ restate. `tests/session.rs` is the sketch of what each lane writes against it.
   - *`Client::push`.* Every frame enters at once, between runs. A frame whose tick is
     not after the newest this client was pushed is refused, logged, and `false`. An
     accepted frame goes into the hold if the hold keeps a frame or the frame is `full`,
-    and into both inboxes otherwise. A frame the hold takes is accepted: `true`. An
-    accepted frame is read where it is pushed, held or not, for two things: where the
-    player's own character is (*The player's own region*), and what it says of each
-    region's content, which is rows 1 to 6 of *The table*, below.
+    and into both inboxes otherwise; while a full frame waits in the prediction world's
+    inbox, the frame waits behind it for that inbox (*The hold*). A frame the hold
+    takes, and one that waits, is accepted: `true`. An accepted frame is read where it
+    is pushed, held or not, for two things: where the player's own character is (*The
+    player's own region*), and what it says of each region's content, which is rows 1 to
+    6 of *The table*, below.
   - *The hold.* A full frame is kept out of both inboxes, with every frame pushed after
     it, in order. It waits for the regions row 9 of the table names. It ends in the
     first `Client::frame` that finds it waiting for none, or `HOLD_LIMIT` passed since
     the `now` of the first `Client::frame` that found the frame held. The held frames
-    are then pushed into both inboxes in their order. `ClientOutput::held` is the held
-    frame's tick while the hold stands.
+    are then pushed in their order: all of them into the replicated world's inbox, and
+    the full frame alone into the prediction world's. The prediction world pops a full
+    frame in a step of its own. The frames behind it enter that world's inbox once it
+    has popped the full frame, and a re-join or a newer full frame drops them as it
+    drops held ones. `ClientOutput::held` is the held frame's tick while the hold
+    stands, and says nothing of the frames that wait behind a full frame the hold has
+    let go.
+  - *A full frame is the last frame of its step,* in either world. The replicated world
+    steps one server tick a step, and its step that pops a full frame pops it with the
+    frames queued before it and none after (*It skips no tick but to a full frame*). The
+    prediction world is ahead of the server, so every frame in its inbox is due at its
+    next step, and one step would pop a full frame and the frames behind it together. A
+    sync point loads its bundles in ascending region order, whichever frame each came
+    from (`crates/sim/README.md`, "Regions"). So where an entity moved between the full
+    frame's stamp and that of a `Relevant` behind it, for a lower region, the later
+    document was loaded first and the full frame's own was the one refused: a second
+    failure for a region whose content is sound, where the frame is the one its first
+    failure asked for (`a_full_frame_is_the_last_frame_of_its_step`; the order is that
+    of `two_documents_that_place_one_entity_are_resynced_once` in `lactose-net-host`'s
+    tests). So while a full frame is in the prediction world's inbox the client pushes
+    nothing into that inbox behind it. The frames wait in the client, in their order:
+    those the hold kept behind the full frame, and those pushed since. They are pushed
+    after the first step of that world that leaves its inbox empty, which is the step
+    that popped the full frame, since it was the newest frame there: between two steps
+    of one client frame where the pacer grants several, and before the next frame's
+    steps otherwise. The price is one step: the frames behind a full frame reach the
+    prediction world a step after it, which is a client frame later where the pacer
+    grants one. The frames queued before a full frame are popped with it, as they were,
+    and it replaces them. A frame that waits was read for content where it was pushed,
+    as a held one is (rows 1 to 6). It is a frame and no change a world keeps: the full
+    frame's step drops what the world keeps and not the frames behind it. A resync of
+    the prediction world keeps them as it keeps its inbox, and step 8's hint counts
+    them: it is the newest tick `push` accepted for that world, in its inbox or waiting,
+    so one resync still lands at or beyond every frame the client holds for it. Nothing
+    of `crates/net-api/README.md`, "The staged frame", moves. With the full frame last
+    in its step, *A step that pops several frames* leaves no entry of that frame out for
+    a frame behind it, and a `Mode` behind a full frame reaches the world a step later,
+    after the frame's loads and in the server's order (row 13).
   - *A second full frame.* A full frame pushed while the hold keeps one replaces it and
-    every frame held before it, and its limit starts again. What the replaced frames
-    said of a region's content was read where each was pushed, and the new frame is
-    read as any full frame is (rows 1 and 2).
+    every frame held before it, and its limit starts again. A full frame pushed while
+    frames wait behind an earlier one for the prediction world's inbox drops them from
+    that wait, where it is pushed; the replicated world's inbox keeps them, and its step
+    that pops the new frame replaces them. What the replaced and the dropped frames said
+    of a region's content was read where each was pushed, and the new frame is read as
+    any full frame is (rows 1 and 2).
   - *A re-join.* `Client::rejoin(accepted, lead)` is a new session over the worlds the
-    client holds, between runs. Both inboxes are reset and the hold is emptied, whatever
-    it kept, and the newest tick `push` compares with is forgotten, so the join's full
+    client holds, between runs. Both inboxes are reset, the hold is emptied, whatever it
+    kept, the frames that wait behind a full frame for the prediction world's inbox are
+    dropped, and the newest tick `push` compares with is forgotten, so the join's full
     frame is accepted whatever its tick. The replicated world's tick is set to
     `accepted.tick`, as `build_client` builds it, and the join's full frame sets it one
     back as it does there. The prediction world is resynced to `accepted.tick + lead`,
@@ -4394,7 +4436,9 @@ restate. `tests/session.rs` is the sketch of what each lane writes against it.
     table over plain values, with no store and no world: its client is written from the
     rows, each sequence the reviews of D201 found is a script of it, and its seeded
     runs hold *What the table promises* after every push and every frame. Lane
-    `client-worlds` ports it over the real client.
+    `client-worlds` ports it over the real client. The port is a unit test under `src/`,
+    which reads a region's standing and tries. Where the model lists several requests of
+    one frame, the client gives the one *The request* names.
   - *A document* is one `Relevant` of one region. Its region and its `stamp` name it,
     as they name it to the server in `ClientReady`.
   - *A try* is what the client holds for one change of one region: the holds one
@@ -4441,7 +4485,9 @@ restate. `tests/session.rs` is the sketch of what each lane writes against it.
     model's: the facade shows a standing through `Client::out` and nowhere else.
   - *What a world holds.* Each world **holds** a region from the document try whose
     document it loaded, and **shows** one table for it: the document's own, which may
-    be none, and then that of the newest `Assets` try it folded. A world's step reads
+    be none, and then that of the newest `Assets` try it folded. A region an earlier
+    change of the same step loads counts as held (rows 12 and 13), and what the step
+    folded over a load its sync point refuses goes with it. A world's step reads
     the frames due at it in order. A full frame among them replaces every frame before
     it: the step unloads every region the world holds and drops every change the world
     keeps, before the frame's own changes are read. An `Irrelevant` unloads its region
@@ -4479,9 +4525,9 @@ restate. `tests/session.rs` is the sketch of what each lane writes against it.
     | 11 | A world's step reaches a `Relevant` whose try is the region's | By the try's answer. None yet: the world keeps the change. `Ready`: the bundle is built from the document and the answer's handles (`RegionRelevance::to_bundle`) and the step's sync point loads it; the world then holds the region from this try and shows the document's table. A bundle that cannot be built is a failure, `Bundle`, and a load the sync point refuses is a failure, `Refused` (row 14); the world leaves the document out. | The world leaves it out. | As `Clear`. | The world leaves it out. |
     | 12 | A world's step reaches an `Assets` | The world leaves it out where its try is over, or where the world does not hold the region from the document try it stands behind. Otherwise by the try's answer. None yet: the world keeps the change. `Ready`: folded (`TickInput::assets`), and the world shows its table. | The world leaves it out. | As `Clear`. | The world leaves it out. |
     | 13 | A world's step reaches a `Mode` | Folded where the world holds the region; kept behind a change of the region the world keeps; dropped otherwise. | As `Clear`. | As `Clear`. | As `Clear`. |
-    | 14 | A failure: a `Failed` of row 8, the limit of row 9, a bundle or a refusal of row 11 | `→ Asked`. The error goes to the policy as `Source::Cooked`, which answers `Resync`. Asks: with `AssetFailure` for `Lookup`, with `Divergence` for the other three. The tries stand. A world that alone holds the region from the region's document try unloads it at its next step; a region both worlds hold stays as they hold it. | No row counts a failure here. | `→ Out` with the fault. The error goes to the policy as `Source::Region`. Nothing is asked. The tries are over, but for `Limit`, where they stand. A world that alone holds the region from the region's document try unloads it at its next step. | No row counts a failure here. |
+    | 14 | A failure: a `Failed` of row 8, the limit of row 9, a bundle or a refusal of row 11 | `→ Asked`. The error goes to the policy as `Source::Cooked`, which answers `Resync`. Asks: with `AssetFailure` for `Lookup`, with `Divergence` for the other three. The tries stand. A world that alone holds the region from the region's document try unloads it at its next step; a region both worlds hold stays as they hold it. | No row counts a failure here. | `→ Out` with the fault. The error goes to the policy as `Source::Region`. Asks, with `Divergence`, where the fault is `Refused` by the prediction world, whose refusal resynced it; for the other faults, and for a refusal by the replicated world, nothing is asked. The tries are over, but for `Limit`, where they stand. A world that alone holds the region from the region's document try unloads it at its next step. | No row counts a failure here. |
     | 15 | A step ends with both worlds holding the region from the region's document try, for the first time for that try | Acknowledged: `ClientOutput::ready` of the frame holds `ClientReady` with the region and the document's stamp. | No world loads a region that is `Asked` (row 11). | Acknowledged, as `Clear`. `→ Clear`. | No world loads a region that is `Out` (row 11). |
-    | 16 | A re-join (`Client::rejoin`) | The hold is emptied and both inboxes are reset, so what they held of the region is gone, and each world drops what it keeps. The standing, the tries and what each world holds stand, until the join's full frame is pushed and read as any full frame is (rows 1 and 2). | As `Clear`. | As `Clear`. | As `Clear`: the region stays in `Client::out`. |
+    | 16 | A re-join (`Client::rejoin`) | The hold is emptied, both inboxes are reset and the frames that wait behind a full frame are dropped, so what they held of the region is gone, and each world drops what it keeps. The standing, the tries and what each world holds stand, until the join's full frame is pushed and read as any full frame is (rows 1 and 2). | As `Clear`. | As `Clear`. | As `Clear`: the region stays in `Client::out`. |
     | 17 | A try is over, no world holds a region from it or shows its table, and every try this client has begun has had its task return | The try's holds are released (`AssetResidency::release`), each once, by a detached background task spawned in the first frame that finds all three so. | As `Clear`. | As `Clear`. | As `Clear`. |
     | 18 | The client ends (`Client::shutdown`, or its drop) | Every try is over. Each try's holds are released by a detached task that first awaits the try's own task where that has not returned. | As `Clear`. | As `Clear`. | As `Clear`. |
 
@@ -4540,7 +4586,8 @@ restate. `tests/session.rs` is the sketch of what each lane writes against it.
     frame and came back would stay out, with no `Irrelevant` left to clear it. So such
     a frame leaves a region that has a count at one, with a full frame behind it,
     whatever the count was: its next `Relevant` is its last try, and its failure asks
-    for nothing.
+    for nothing, but where it is the prediction world's refusal (*Every resync of the
+    prediction world has its request*).
   - *What clears a count.* The acknowledgement (row 15) and an `Irrelevant` (row 6), and
     nothing else: not the full frame a failure asked for, not a full frame that does not
     name the region, and not a re-join. A region out by the limit whose content came
@@ -4581,17 +4628,52 @@ restate. `tests/session.rs` is the sketch of what each lane writes against it.
     `Refused` fault whatever the cause, a world that holds one of the bundle's entities
     in another region among them. The client cannot tell that cause: the error is
     `InvalidData` with a message, and a test of its own after the step finds the entity
-    gone where the same step's hook applied its tombstone. Such a refusal can only be
-    of a `Relevant` outside a full frame: a full frame's step unloads every region
-    before it loads any, and its documents are cut at one stamp, in which no entity is
-    in two regions. A region that is `Asked` is tried by a full frame alone, so this
-    refusal is a region's first failure wherever the full frame that answers names the
-    region: it asks for a resync, and that frame cannot meet the cause again. It is a
-    second failure in one corner: the region is `Retried` because a full frame did not
-    name it (row 1), and its next `Relevant`, outside a full frame, meets the cause.
-    The region is then out until its next `Irrelevant`, or until the next full frame
-    that does not name it, which gives it one more try
+    gone where the same step's hook applied its tombstone. Such a refusal can only be of
+    a `Relevant` outside a full frame. A full frame is the last frame of the step that
+    pops it, in either world (*A full frame is the last frame of its step*); that step
+    unloads every region before it loads any, and the frame's documents are cut at one
+    stamp, in which no entity is in two regions. A region that is `Asked` is tried by a
+    full frame alone, so this refusal is a region's first failure wherever the full
+    frame that answers names the region: it asks for a resync, and that frame cannot
+    meet the cause again. It is a second failure in one corner: the region is `Retried`
+    because a full frame did not name it (row 1), and its next `Relevant`, outside a
+    full frame, meets the cause. The region is then out until its next `Irrelevant`, or
+    until the next full frame that does not name it, which gives it one more try
     (`a_second_refusal_outside_a_full_frame_puts_a_region_out`).
+  - *Every resync of the prediction world has its request* (row 14). A refusal by the
+    prediction world's sync point resyncs that world (*The resync a failure makes*),
+    which empties its ring and clears its record: the world then predicts from what it
+    has until a full frame rebuilds it, and `app` is to ask for that frame
+    (`crates/predict/README.md`, `Predictor::resync`). A resync with no request leaves
+    the world waiting for a frame nobody sends. So a region's second failure asks, with
+    `Divergence`, where it is the prediction world's refusal, although the region goes
+    out and the frame that answers tries nothing of it. The other three faults enter no
+    world and a refusal by the replicated world rolls nothing back, so for those a
+    second failure asks for nothing
+    (`every_resync_of_the_prediction_world_has_its_request`). Where the region is the
+    player's own, the frame stops and gives no output (*`Stop`*); a stopped client runs
+    nothing until `rejoin`, which resyncs the prediction world again, and the join's
+    full frame rebuilds it. No form was found that has neither the stale world nor the
+    request and adds no state: the resync is what keeps a rollback from applying the
+    refused bundle again, and `lactose-predict` has no call that takes one bundle out of
+    its ring. The rule brings back a loop, with a bound. A region whose document the
+    prediction world refuses every time, and which the server leaves out of every full
+    frame, goes round: the full frame its refusal asked for does not name it, so it has
+    one more try (row 1); it enters again, is refused, goes out and asks; and that frame
+    does not name it either. The loop costs one full frame for each time the region
+    enters again. A region a full frame left out enters again no sooner than
+    `CUT_RETRY_TICKS` later, one second, and the server cuts one full frame a client
+    asked for in `RESYNC_SPACING_TICKS` at the most, five seconds (`lactose-net`), so it
+    is one full frame in five seconds as the two stand. It needs both defects at once,
+    and the prediction world to be the one that refuses: the replicated world steps
+    first, so a document both would refuse is refused there wherever that world is
+    level, which resyncs nothing. Either defect alone is quiet. A region the prediction
+    world refuses and the full frames name asks twice and is out, and the second frame
+    tries nothing of it. A region left out whose fault is a `Lookup`, the common one, a
+    `Bundle` or the replicated world's refusal asks once, goes out at its second failure
+    and asks no more, whatever full frames follow
+    (`a_region_refused_and_left_out_costs_one_full_frame_an_entry`,
+    `a_region_left_out_of_every_full_frame_goes_out`).
   - *Out by the limit* (rows 7 to 9). The limit is no proof of a damaged file, since a
     store may only be slow. So a region out by `Limit` keeps its tries, whose loads go
     on, and a `Relevant` pushed for it begins a try that no world folds. When its
@@ -4620,7 +4702,10 @@ restate. `tests/session.rs` is the sketch of what each lane writes against it.
     table (`a_release_waits_for_every_try_begun`). So no release is spawned while any
     try's task is out, and none needs a task moved into it but at the client's end. A
     task is one step of the store, so the wait is as long as the background queue is,
-    and a release that waits keeps memory and nothing else.
+    and a release that waits keeps memory and nothing else. Nothing bounds the wait but
+    a frame that finds no try's task out. Lane `client-worlds` logs or counts the
+    longest wait and the most tries waiting (`docs/verification.md`, the row on the
+    session's constants).
   - *What a release cannot wait for.* One sequence is outside row 17, and no rule of
     the client closes it. A release is spawned and has not run. A `Relevant` is then
     pushed that names content the release is about to let go, and its try answers
@@ -4638,13 +4723,19 @@ restate. `tests/session.rs` is the sketch of what each lane writes against it.
     shown or tried region needs: the holds of a region's tries are live, and what a
     world holds of a region, its baseline and the table it shows, is resident, but in
     the sequence of *What a release cannot wait for*. A world loads a document from
-    that document's own try. A failure
-    is counted once a try, and only for what failed: a hold's own `Failed`, a limit
-    that passed, a bundle that cannot be built, a refusal. A region is `Asked` or
-    `Retried` after one failure at the least and `Out` after two. Both worlds hold a
-    region from one document or neither holds it, with three exceptions that end by
-    themselves: while the replicated world has yet to fold what the prediction world
-    folded, for the one step row 14 allows, and from a re-join to the fold of its full
+    that document's own try, and a document is acknowledged once. A failure is counted
+    once a try, and only for what failed: a hold's own `Failed`, a limit that passed, a
+    bundle that cannot be built, a refusal. A region is `Asked` or `Retried` after one
+    failure at the least and `Out` after two. A full frame's own document is never
+    refused for an entity a document behind it placed. A frame asks where a row asks
+    and nowhere else: at a region's first failure, at a second that is the prediction
+    world's refusal, and where a region out by the limit has its content answer (rows 7
+    and 14), so every resync a refusal makes of the prediction world has its request.
+    Both worlds hold a region from one document or neither holds it, with three
+    exceptions that end by themselves. While one world has yet to fold what the other
+    folded: the replicated world after a hold, and the prediction world for the frames
+    that wait behind a full frame, or that a newer full frame dropped, until that frame
+    is folded. For the one step row 14 allows. From a re-join to the fold of its full
     frame. And once the server has nothing more to send and every load has ended: each
     region it has sent and not taken back is either held by both worlds from its newest
     document with its newest table and mode, and acknowledged, or `Out`; a region it
@@ -4681,7 +4772,7 @@ restate. `tests/session.rs` is the sketch of what each lane writes against it.
     `ResyncReason::BehindCatchUp` for every resync of the clock. Where a frame has
     several causes, a region's failure is named before the clock, and the lowest
     region first: one full frame answers them all, since each region that asked is
-    `Asked` when it is pushed.
+    `Asked` when it is pushed, or out, which that frame does not try.
   - *The resync a failure makes.* A refusal by the prediction world's sync point
     resyncs that world at its own tick with the pacer untouched, as step 8 of "The
     client's frame" does today. It restarts the ring, so that no rollback applies the
@@ -4689,8 +4780,9 @@ restate. `tests/session.rs` is the sketch of what each lane writes against it.
     other three faults enter no world and a refusal by the replicated world rolls
     nothing back: they resync no world. `ClientOutput::resync` is `Some` where the
     prediction world was resynced, by the clock or by a refusal, and
-    `ClientOutput::request` is `Some` in every such frame and in each frame a region
-    failed with the worlds left as they stand.
+    `ClientOutput::request` is `Some` in every such frame, a refusal that puts its
+    region out included (*Every resync of the prediction world has its request*), and
+    in each frame a row asks with the worlds left as they stand (rows 7 and 14).
   - *A run that failed is not a refusal.* A step that refused a bundle ran. A run of
     the replicated world that fails with the world kept is `Source::Replicated { kept:
     true }`, which answers `Resync` as a kept failure of the prediction run does: the
@@ -4711,13 +4803,13 @@ restate. `tests/session.rs` is the sketch of what each lane writes against it.
   - *The policy.* A client is built with `ErrorPolicy::MILESTONE_4`. A failed run of
     the replicated world is `Source::Replicated`, decided as `Source::Prediction` is.
   - *What crosses threads.* A frame is an `Arc<StagedFrame>` the hold and both inboxes
-    share, read and never written. A try's holds are taken, and released, on background
-    tasks that own a clone of the store's handle and nothing of the client; the client
-    keeps a try's task until it returns and never drops one that has not (*A try's
-    task*). What a lookup answers is the store's own `Arc`, which the try keeps with
-    its answer, both worlds share once each has loaded it, and the last of the three to
-    let go frees. Each world's solver pool is its backend's, with its own count of
-    threads that have exited.
+    share, with the frames that wait behind a full frame, read and never written. A
+    try's holds are taken, and released, on background tasks that own a clone of the
+    store's handle and nothing of the client; the client keeps a try's task until it
+    returns and never drops one that has not (*A try's task*). What a lookup answers is
+    the store's own `Arc`, which the try keeps with its answer, both worlds share once
+    each has loaded it, and the last of the three to let go frees. Each world's solver
+    pool is its backend's, with its own count of threads that have exited.
 - **The policy's table at milestone 4** is `ErrorPolicy::MILESTONE_4`'s doc and
   "Errors", above. From the first lane that routes a session's source, every world is
   built with it: its rows for the sources of milestones 1 and 2 are theirs, unchanged.

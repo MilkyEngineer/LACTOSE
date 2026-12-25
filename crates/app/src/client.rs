@@ -744,11 +744,12 @@ pub struct ClientOutput {
     pub events: PresentEventBatch,
     /// The request for a full frame this frame owes the server, with its reason, for the
     /// caller to hand to `ClientSession::resync` as it is: at most one a frame, whenever
-    /// `resync` is `Some` and also where a region failed with the worlds left as they
-    /// stand (`README.md`, "The session", *The request*). The caller sends each one and
-    /// keeps no state: the network half drops a request a frame on its way answers, and
-    /// the server spaces a second one. **Not built:** `None` in every frame until lane
-    /// `client-worlds`, and the caller sends `BehindCatchUp` for `resync` meanwhile.
+    /// `resync` is `Some`, a refusal that puts its region out included, and also where a
+    /// row of a region's table asks with the worlds left as they stand (`README.md`,
+    /// "The session", *The request*). The caller sends each one and keeps no state: the
+    /// network half drops a request a frame on its way answers, and the server spaces a
+    /// second one. **Not built:** `None` in every frame until lane `client-worlds`, and
+    /// the caller sends `BehindCatchUp` for `resync` meanwhile.
     pub request: Option<ResyncRequest>,
     /// The regions that came to be loaded in both worlds this frame, in region order,
     /// each with the stamp of the document it was loaded from: the caller hands each to

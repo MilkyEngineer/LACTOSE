@@ -139,7 +139,7 @@ impl ErrorPolicy {
     /// | `Replicated { kept: true }` | `Resync`, as a kept failure of the prediction run is: the next frame resyncs the pacer and the prediction world to the clock target and asks for a full frame; the replicated world is left as it stands until that frame replaces what it holds |
     /// | `Replicated { kept: false }` | `Stop` |
     /// | `Cooked` | `Resync`, as before: a region's first failure, which asks for the one resync the region is given |
-    /// | `Region { own: false }` | `Log`: the region's second failure; the client plays without it and asks for nothing more |
+    /// | `Region { own: false }` | `Log`: the region's second failure; the client plays without it and asks for nothing more, but for the full frame a refusal by the prediction world owes that world, which it resynced |
     /// | `Region { own: true }` | `Stop`: the client has no character to show |
     /// | `Save` | `Log`, as before, whatever the kind: `StorageFull` is the disk-full path, and the server runs on with its last save in the slot |
     /// | `Load` | `Stop`, as before, whatever the kind: a save whose front cannot be read starts no world |

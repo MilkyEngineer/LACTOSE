@@ -11,6 +11,15 @@
 //! holds what the table promises after every push and every frame, and
 //! [`Session::settle`] the rest once a script is quiet.
 //!
+//! A world's sync point is here as far as one thing goes: it unloads before it loads,
+//! loads in ascending region order, and refuses a document that places an entity the
+//! world holds in another region ([`Client::sync_point`]). An entity is a key a document
+//! places, and a world holds it for as long as it holds the region from that document.
+//! The stream that moves an entity or takes it out is not here, so the model refuses
+//! more often than a client does: wherever a document places a key the world still holds
+//! from an earlier one, which a client's stream has often moved by then. The pacer is
+//! here as one number, the steps it gives the prediction world in a client frame.
+//!
 //! Each rule a review of D201 asked for, or this model found, is a field of [`Rules`]
 //! that a test unsets: with it the run holds, without it the run is red. Each sequence
 //! of those reviews is a script below, and the seeded runs sweep [`SEEDS`], a fixed
@@ -18,7 +27,9 @@
 //!
 //! Lane `client-worlds` ports this file over the real client: the scripts and the checks
 //! stand, and [`Client`] is replaced by `lactose_app::Client` over a store, an executor
-//! and two worlds.
+//! and two worlds. The port is a unit test under `src/`, which reads a region's standing
+//! and tries. Where the model lists several requests of one frame, the client gives the
+//! one *The request* names.
 
 #![forbid(unsafe_code)]
 #![allow(dead_code, missing_docs)]
@@ -28,13 +39,15 @@ use std::ops::Range;
 
 type Region = u8;
 type Asset = u16;
+type Entity = u8;
 type TryId = usize;
 type HoldId = usize;
 
 /// An exact-version table: the versions it names.
 type Table = BTreeSet<Asset>;
 
-/// The prediction world: it is ahead of the server, so every frame is due when it comes.
+/// The prediction world: it is ahead of the server, so every frame is due when it comes,
+/// but a frame behind a full frame, which waits until that one is popped.
 const PREDICTION: usize = 0;
 /// The replicated world: one step a server tick, in order, behind after a hold.
 const REPLICATED: usize = 1;
@@ -62,6 +75,8 @@ struct Document {
     simulated: bool,
     /// Whether a bundle can be built from it (`RegionRelevance::to_bundle`).
     sound: bool,
+    /// The entities it places: those that resided in the region at the stamp.
+    entities: BTreeSet<Entity>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -106,7 +121,24 @@ fn relevant(stamp: u32, baseline: Asset, assets: Option<&[Asset]>) -> Change {
         table: assets.map(table),
         simulated: true,
         sound: true,
+        entities: BTreeSet::new(),
     })
+}
+
+/// The same `Relevant`, its document placing `entity` too.
+fn placing(mut change: Change, entity: Entity) -> Change {
+    if let Change::Relevant(document) = &mut change {
+        document.entities.insert(entity);
+    }
+    change
+}
+
+/// The same `Relevant`, of a document no bundle can be built from.
+fn unsound(mut change: Change) -> Change {
+    if let Change::Relevant(document) = &mut change {
+        document.sound = false;
+    }
+    change
 }
 
 // ---- The store ----
@@ -456,6 +488,14 @@ struct Rules {
     a_failure_is_a_holds: bool,
     /// At a failure the world that holds the region alone unloads it at its next step.
     neither_after_a_failure: bool,
+    /// The prediction world pops a full frame in a step of its own: the frames behind
+    /// it enter that world's inbox once it has popped the full frame. Unset, a step of
+    /// that world pops whatever has come.
+    a_full_frame_steps_alone: bool,
+    /// Every resync of the prediction world has its request: a refusal by that world
+    /// asks at a region's second failure as at its first. Unset, a second failure asks
+    /// for nothing, whatever it was.
+    a_resync_has_its_request: bool,
 }
 
 impl Rules {
@@ -470,6 +510,8 @@ impl Rules {
         release_waits: Waits::Every,
         a_failure_is_a_holds: true,
         neither_after_a_failure: true,
+        a_full_frame_steps_alone: true,
+        a_resync_has_its_request: true,
     };
 }
 
@@ -566,6 +608,9 @@ struct Shown {
 #[derive(Default, Debug)]
 struct World {
     inbox: VecDeque<Frame>,
+    /// The prediction world's alone: the frames that wait behind a full frame it has
+    /// yet to pop, in order.
+    behind: VecDeque<Frame>,
     shown: BTreeMap<Region, Shown>,
     /// The changes a step reached and could not fold yet, by region, in frame order,
     /// each with its name.
@@ -588,6 +633,8 @@ struct Counted {
     fault: Fault,
     id: TryId,
     world: Option<usize>,
+    /// The region's second failure: it put the region out.
+    out: bool,
 }
 
 /// A change a world folded from a try, for the checks: a document loaded, or a table
@@ -624,13 +671,18 @@ struct Oracle {
     refuse: u64,
     /// The refusals a script asks for: the world, the region and the document's stamp.
     scripted: BTreeSet<(usize, Region, u32)>,
-    /// What was refused, for the checks.
+    /// The worlds that refuse every document of a region.
+    always: BTreeSet<(usize, Region)>,
+    /// What was refused, for the checks, and what of it for an entity the world held in
+    /// another region.
     refused: BTreeSet<(usize, TryId)>,
+    clashed: BTreeSet<(usize, TryId)>,
 }
 
 impl Oracle {
     fn refuses(&mut self, world: usize, region: Region, stamp: u32, id: TryId) -> bool {
         let refuse = self.scripted.remove(&(world, region, stamp))
+            || self.always.contains(&(world, region))
             || (self.refuse > 0 && self.rng.below(1000) < self.refuse);
         if refuse {
             self.refused.insert((world, id));
@@ -674,6 +726,9 @@ struct Client {
     loaded: Vec<Loaded>,
     /// How long the hold that ended at its limit in the last frame had stood.
     limit_after: Option<u32>,
+    /// The steps the pacer gives the prediction world in a client frame: one, unless a
+    /// script says otherwise.
+    steps: u32,
 }
 
 impl Client {
@@ -690,6 +745,7 @@ impl Client {
             counted: Vec::new(),
             loaded: Vec::new(),
             limit_after: None,
+            steps: 1,
         }
     }
 
@@ -728,14 +784,29 @@ impl Client {
             }
         }
         if frame.full {
-            // A second full frame replaces the first and every frame held behind it.
+            // A second full frame replaces the first and every frame held behind it,
+            // and drops what waits behind a full frame the prediction world has yet to
+            // pop.
+            self.worlds[PREDICTION].behind.clear();
             self.held = Some(HeldFrames { frames: vec![frame], since: None });
         } else if let Some(held) = &mut self.held {
             held.frames.push(frame);
         } else {
-            for world in &mut self.worlds {
-                world.inbox.push_back(frame.clone());
-            }
+            self.deliver(frame);
+        }
+    }
+
+    /// A frame the hold does not keep, or keeps no longer: into the replicated world's
+    /// inbox, and into the prediction world's unless a full frame waits there to be
+    /// popped, which is the last frame of its step.
+    fn deliver(&mut self, frame: Frame) {
+        self.worlds[REPLICATED].inbox.push_back(frame.clone());
+        let alone = self.rules.a_full_frame_steps_alone;
+        let prediction = &mut self.worlds[PREDICTION];
+        if alone && !frame.full && prediction.inbox.iter().any(|queued| queued.full) {
+            prediction.behind.push_back(frame);
+        } else {
+            prediction.inbox.push_back(frame);
         }
     }
 
@@ -870,8 +941,15 @@ impl Client {
             let frames: Vec<Frame> = inbox.drain(..=through).collect();
             self.step(REPLICATED, frames, oracle);
         }
-        let frames: Vec<Frame> = self.worlds[PREDICTION].inbox.drain(..).collect();
-        self.step(PREDICTION, frames, oracle);
+        // The prediction world: whatever is in its inbox is due. What waits behind a
+        // full frame enters once the step that pops that frame has run.
+        for _ in 0..self.steps {
+            let frames: Vec<Frame> = self.worlds[PREDICTION].inbox.drain(..).collect();
+            self.step(PREDICTION, frames, oracle);
+            let prediction = &mut self.worlds[PREDICTION];
+            let behind = std::mem::take(&mut prediction.behind);
+            prediction.inbox.extend(behind);
+        }
         self.releases(tasks);
         std::mem::take(&mut self.output)
     }
@@ -927,19 +1005,31 @@ impl Client {
     /// Row 14: a failure. Counted for a region that is `Clear` or `Retried`, and for no
     /// other.
     fn failed(&mut self, region: Region, fault: Fault, id: TryId, world: Option<usize>) {
+        // A refusal by the prediction world resynced it, and every such resync has its
+        // request.
+        let resynced = self.rules.a_resync_has_its_request
+            && fault == Fault::Refused
+            && world == Some(PREDICTION);
         let state = self.state(region);
         let document = state.document;
-        match state.standing {
+        let out = match state.standing {
             Standing::Clear => {
                 state.standing = Standing::Asked;
                 let reason =
                     if fault == Fault::Lookup { Reason::AssetFailure } else { Reason::Divergence };
                 self.output.requests.push((region, reason));
+                false
             }
-            Standing::Retried => state.standing = Standing::Out(fault),
+            Standing::Retried => {
+                state.standing = Standing::Out(fault);
+                if resynced {
+                    self.output.requests.push((region, Reason::Divergence));
+                }
+                true
+            }
             Standing::Asked | Standing::Out(_) => return,
-        }
-        self.counted.push(Counted { region, fault, id, world });
+        };
+        self.counted.push(Counted { region, fault, id, world, out });
         // In both worlds or in neither: a world that holds the region alone, from the
         // document that failed, unloads it at its next step.
         if let Some(document) = document
@@ -995,16 +1085,15 @@ impl Client {
         }
         let held = self.held.take().expect("checked");
         for frame in held.frames {
-            for world in &mut self.worlds {
-                world.inbox.push_back(frame.clone());
-            }
+            self.deliver(frame);
         }
     }
 
     /// One step of a world: the unloads a failure left owed, then what was kept, then
     /// the frames due, oldest first. A full frame among them replaces everything before
-    /// it.
+    /// it. The step's sync point then refuses what it must of the documents folded.
     fn step(&mut self, world: usize, frames: Vec<Frame>, oracle: &mut Oracle) {
+        let folded = self.loaded.len();
         let owed = std::mem::take(&mut self.worlds[world].owed);
         for (region, document) in owed {
             let shown = &mut self.worlds[world].shown;
@@ -1042,7 +1131,54 @@ impl Client {
                 self.settle(world, region, oracle);
             }
         }
+        self.sync_point(world, folded, oracle);
         self.acknowledge();
+    }
+
+    /// The entities the document of a try places.
+    fn placed(&self, id: TryId) -> &BTreeSet<Entity> {
+        match &self.tries[id].kind {
+            Kind::Document(document) => &document.entities,
+            Kind::Assets(..) => unreachable!("a region is loaded from a document"),
+        }
+    }
+
+    /// A step's sync point, as far as entities go. The step's unloads are done, and its
+    /// loads run in ascending region order: one whose document places an entity the
+    /// world holds in another region by then is refused, a `Refused` fault (row 11), and
+    /// what the step folded over it goes with it. `folded` is where the step's own
+    /// folds begin in `loaded`.
+    fn sync_point(&mut self, world: usize, folded: usize, oracle: &mut Oracle) {
+        let loads: BTreeSet<Region> = self.loaded[folded..]
+            .iter()
+            .filter(|loaded| {
+                loaded.world == world && matches!(self.tries[loaded.id].kind, Kind::Document(_))
+            })
+            .map(|loaded| loaded.region)
+            .collect();
+        for &region in &loads {
+            let shown = &self.worlds[world].shown;
+            let Some(id) = shown.get(&region).map(|shown| shown.document) else { continue };
+            let clash = shown.iter().any(|(&other, held)| {
+                // A higher region the step loads is not loaded yet.
+                let loaded = other < region || !loads.contains(&other);
+                other != region
+                    && loaded
+                    && !self.placed(held.document).is_disjoint(self.placed(id))
+            });
+            if !clash {
+                continue;
+            }
+            self.worlds[world].shown.remove(&region);
+            let mut index = 0;
+            self.loaded.retain(|loaded| {
+                index += 1;
+                index <= folded || loaded.world != world || loaded.region != region
+            });
+            oracle.refused.insert((world, id));
+            oracle.clashed.insert((world, id));
+            self.failed(region, Fault::Refused, id, Some(world));
+        }
     }
 
     /// Folds what a world keeps of a region, in order, as far as the answers allow.
@@ -1212,12 +1348,14 @@ impl Client {
         }
     }
 
-    /// Row 16: a re-join. The hold and both inboxes are emptied, and what a world kept is
-    /// dropped; the counts, what is out and the tries stand.
+    /// Row 16: a re-join. The hold and both inboxes are emptied, with what waits behind a
+    /// full frame, and what a world kept is dropped; the counts, what is out and the
+    /// tries stand.
     fn rejoin(&mut self) {
         self.held = None;
         for world in &mut self.worlds {
             world.inbox.clear();
+            world.behind.clear();
             world.kept.clear();
         }
     }
@@ -1283,6 +1421,8 @@ struct Run {
     raced: BTreeSet<TryId>,
     /// A re-join whose full frame has yet to be pushed: the worlds hold what they held.
     rejoined: bool,
+    /// The documents full frames carried, each by its region and stamp.
+    full: BTreeSet<(Region, u32)>,
     ended: bool,
 }
 
@@ -1299,7 +1439,9 @@ impl Run {
                 rng: Rng::new(seed ^ 0x51c),
                 refuse: 0,
                 scripted: BTreeSet::new(),
+                always: BTreeSet::new(),
                 refused: BTreeSet::new(),
+                clashed: BTreeSet::new(),
             },
             client: Client::new(rules),
             round: 0,
@@ -1312,12 +1454,20 @@ impl Run {
             direct: BTreeSet::new(),
             raced: BTreeSet::new(),
             rejoined: false,
+            full: BTreeSet::new(),
             ended: false,
         }
     }
 
     fn push(&mut self, frame: Frame) -> Result<(), String> {
         self.rejoined &= !frame.full;
+        if frame.full {
+            for (&region, change) in &frame.regions {
+                if let Change::Relevant(document) = change {
+                    self.full.insert((region, document.stamp));
+                }
+            }
+        }
         self.client.push(frame, &mut self.tasks);
         self.check(false)
     }
@@ -1332,7 +1482,24 @@ impl Run {
         self.idle();
         self.residency()?;
         let releasing = self.tasks.releasing();
+        let counted = self.client.counted.len();
+        let limited: BTreeSet<Region> = self
+            .client
+            .regions
+            .iter()
+            .filter(|(_, state)| state.standing == Standing::Out(Fault::Limit))
+            .map(|(&region, _)| region)
+            .collect();
         let output = self.client.frame(&self.store, &mut self.tasks, &mut self.oracle);
+        self.asks(counted, &limited, &output)?;
+        for ready in &output.ready {
+            expect(!self.ready.contains(ready), || {
+                format!(
+                    "region {}: the document stamped {} is acknowledged twice",
+                    ready.0, ready.1
+                )
+            })?;
+        }
         for (id, tried) in self.client.tries.iter().enumerate() {
             if tried.answer == Answer::Ready && tried.holds.is_none() && self.direct.insert(id) {
                 let sets = tried.sets();
@@ -1350,6 +1517,52 @@ impl Run {
         self.loads()?;
         self.check(true)?;
         Ok(output)
+    }
+
+    /// A frame asks where a row of the table asks, and nowhere else: at a region's
+    /// first failure, with the reason its fault has (row 14); at a second failure that
+    /// was the prediction world's refusal, which resynced that world (row 14); and when
+    /// a region out by the limit has its content answer (row 7). `counted` is where the
+    /// frame's own failures begin, and `limited` the regions out by the limit before it.
+    fn asks(
+        &self,
+        counted: usize,
+        limited: &BTreeSet<Region>,
+        output: &Output,
+    ) -> Result<(), String> {
+        let mut owed: Vec<(Region, Reason, bool)> = Vec::new();
+        for counted in &self.client.counted[counted..] {
+            let resynced = counted.fault == Fault::Refused && counted.world == Some(PREDICTION);
+            if !counted.out || resynced {
+                let reason = if counted.fault == Fault::Lookup {
+                    Reason::AssetFailure
+                } else {
+                    Reason::Divergence
+                };
+                owed.push((counted.region, reason, counted.out));
+            }
+        }
+        for &(region, reason) in &output.requests {
+            let found = owed.iter().position(|&(owes, with, _)| (owes, with) == (region, reason));
+            if let Some(index) = found {
+                owed.swap_remove(index);
+            } else {
+                expect(reason == Reason::Divergence && limited.contains(&region), || {
+                    format!(
+                        "region {region}: a full frame is asked for, {reason:?}, and no row asks"
+                    )
+                })?;
+            }
+        }
+        match owed.first() {
+            None => Ok(()),
+            Some(&(region, _, true)) => Err(format!(
+                "region {region}: the prediction world is resynced and no full frame is asked for"
+            )),
+            Some(&(region, reason, false)) => Err(format!(
+                "region {region}: a first failure asks for nothing, and owes {reason:?}"
+            )),
+        }
     }
 
     /// A round with no client frame.
@@ -1567,6 +1780,19 @@ impl Run {
             expect(self.charged.insert(counted.id), || {
                 format!("region {}: try {} is counted twice", counted.region, counted.id)
             })?;
+            // A refusal for an entity held elsewhere is never of a full frame's own
+            // document: that frame is the last of its step, which unloads every region
+            // before it loads any.
+            let clashed = counted
+                .world
+                .is_some_and(|world| self.oracle.clashed.contains(&(world, counted.id)));
+            expect(!clashed || !self.full.contains(&(tried.region, tried.name)), || {
+                format!(
+                    "region {}: a full frame's own document is refused for an entity a \
+                     document behind it placed",
+                    counted.region
+                )
+            })?;
             *self.faults.entry(counted.region).or_default() += 1;
         }
         // No region is out without two failures, and none has a count without one.
@@ -1587,18 +1813,20 @@ impl Run {
                 )
             })?;
         }
-        // Both worlds hold a region or neither does, but while the replicated world has
-        // yet to reach what the prediction world folded, an unload is owed, or a re-join
-        // waits for its full frame.
+        // Both worlds hold a region or neither does, but while one world has yet to
+        // reach what the other folded, an unload is owed, or a re-join waits for its
+        // full frame. The replicated world is the one behind after a hold, and the
+        // prediction world for the frames behind a full frame it has yet to pop.
         if framed && !self.rejoined {
             let regions: BTreeSet<Region> =
                 client.worlds.iter().flat_map(|world| world.shown.keys().copied()).collect();
-            let replicated = &client.worlds[REPLICATED];
             for region in regions {
                 let names = |frame: &Frame| frame.full || frame.regions.contains_key(&region);
-                let behind = replicated.inbox.iter().any(names)
-                    || replicated.kept.contains_key(&region)
-                    || client.held.as_ref().is_some_and(|held| held.frames.iter().any(names));
+                let behind =
+                    client.worlds.iter().any(|world| {
+                        world.inbox.iter().chain(&world.behind).any(names)
+                            || world.kept.contains_key(&region)
+                    }) || client.held.as_ref().is_some_and(|held| held.frames.iter().any(names));
                 let owed = client
                     .worlds
                     .iter()
@@ -1651,6 +1879,10 @@ struct Server {
     always: bool,
     /// The chance, in hundredths, that a document cannot be built into a bundle.
     unsound: u64,
+    /// Where each entity that roams resides: a document places those of its region.
+    roamers: Vec<Region>,
+    /// How often each region entered outside a full frame.
+    entries: BTreeMap<Region, u32>,
     rng: Rng,
     fulls: u32,
 }
@@ -1670,6 +1902,8 @@ impl Server {
             leave_out: BTreeSet::new(),
             always: false,
             unsound: 0,
+            roamers: Vec::new(),
+            entries: BTreeMap::new(),
             rng: Rng::new(seed ^ 0x5e7),
             fulls: 0,
         }
@@ -1678,12 +1912,14 @@ impl Server {
     fn document(&mut self, region: Region, stamp: u32) -> Document {
         let sound = !(self.unsound > 0 && self.rng.chance(self.unsound));
         let content = &self.content[&region];
+        let entities = (0..).zip(&self.roamers).filter(|&(_, &at)| at == region);
         Document {
             stamp,
             baseline: content.baseline,
             table: content.table.clone(),
             simulated: content.simulated,
             sound,
+            entities: entities.map(|(entity, _)| entity).collect(),
         }
     }
 
@@ -1744,6 +1980,7 @@ impl Server {
             if !self.interest.contains_key(&region) && !waits {
                 self.unavailable.remove(&region);
                 self.interest.insert(region, tick);
+                *self.entries.entry(region).or_default() += 1;
                 let document = self.document(region, tick);
                 self.queued.entry(region).or_default().push_back(Change::Relevant(document));
             }
@@ -1803,6 +2040,11 @@ struct Script {
     /// hundredths that a document builds no bundle.
     refuse: u64,
     unsound: u64,
+    /// One of the server's two roaming entities moves to another region, which the
+    /// server then wants the client to have, one time in two.
+    roam: u64,
+    /// The pacer gives the prediction world no step in a client frame.
+    stall: u64,
 }
 
 impl Script {
@@ -1823,6 +2065,8 @@ impl Script {
         slow: 0,
         refuse: 0,
         unsound: 0,
+        roam: 0,
+        stall: 0,
     };
 
     /// Content that is sound: every load ends well and within the limit, every bundle
@@ -1844,6 +2088,10 @@ impl Script {
     /// Content that fails in every way the table names.
     const ROUGH: Self =
         Self { once: 12, always: 6, slow: 8, refuse: 25, unsound: 3, ..Self::SOUND };
+
+    /// Content that fails, in a world whose entities cross between regions, on a client
+    /// whose prediction world does not step in every frame.
+    const ROAMING: Self = Self { roam: 40, stall: 30, ..Self::ROUGH };
 }
 
 struct Session {
@@ -1870,6 +2118,9 @@ impl Session {
         };
         session.run.oracle.refuse = script.refuse;
         session.server.unsound = script.unsound;
+        if script.roam > 0 {
+            session.server.roamers = vec![1 % script.regions, 2 % script.regions];
+        }
         for region in 0..script.regions {
             let baseline = Asset::from(region);
             session.fate(baseline);
@@ -1932,6 +2183,14 @@ impl Session {
         if self.rng.chance(script.rejoin) {
             self.rejoin();
         }
+        // The draws below are a roaming script's alone, so the others' runs stand.
+        if script.roam > 0 && self.rng.chance(script.roam) {
+            let entity = usize::from(self.rng.chance(50));
+            self.server.roamers[entity] = region;
+            if region != 0 && self.rng.chance(50) {
+                self.server.wanted.insert(region);
+            }
+        }
     }
 
     /// The binary dialled again: what was on its way is the old session's, and the
@@ -1949,10 +2208,14 @@ impl Session {
     fn round(&mut self, scripted: bool) -> Result<(), String> {
         let mut wait = 0;
         let mut framed = true;
+        self.run.client.steps = 1;
         if scripted {
             self.op();
             wait = self.rng.small(self.script.delay + 1);
             framed = self.rng.chance(self.script.frames);
+            if self.script.stall > 0 && self.rng.chance(self.script.stall) {
+                self.run.client.steps = 0;
+            }
         }
         let frame = self.server.step();
         let last = self.flight.back().map_or(0, |&(at, _)| at);
@@ -1989,7 +2252,9 @@ impl Session {
         self.server.quiet()
             && self.flight.is_empty()
             && client.held.is_none()
-            && client.worlds.iter().all(|world| world.inbox.is_empty() && world.owed.is_empty())
+            && client.worlds.iter().all(|world| {
+                world.inbox.is_empty() && world.behind.is_empty() && world.owed.is_empty()
+            })
             && self.run.tasks.queue.is_empty()
             && !self.run.store.busy()
             && client.tries.iter().all(|tried| tried.over || tried.answer != Answer::Pending)
@@ -2010,9 +2275,10 @@ impl Session {
             })?;
         }
         // Once the script is quiet a client asks for one full frame a region at the
-        // most, and one more for a region that was out by the limit.
+        // most, one more for a region that was out by the limit, and one more where the
+        // prediction world's refusal put the region out.
         let after = self.run.requests.len() - asked;
-        expect(after <= 2 * usize::from(self.script.regions), || {
+        expect(after <= 3 * usize::from(self.script.regions), || {
             format!("{after} full frames asked for after the script was quiet")
         })?;
         let client = &self.run.client;
@@ -2110,16 +2376,42 @@ impl Play {
         Self { run: Run::new(rules), tick: 0 }
     }
 
+    /// Pushes a full frame of the changes `regions` makes from its tick, and returns
+    /// that tick, which is its documents' stamp.
+    fn full_of(
+        &mut self,
+        regions: impl FnOnce(u32) -> Vec<(Region, Change)>,
+    ) -> Result<u32, String> {
+        self.tick += 1;
+        let mut frame = Frame::full(self.tick);
+        frame.regions.extend(regions(self.tick));
+        self.run.push(frame)?;
+        Ok(self.tick)
+    }
+
     /// Pushes a full frame that names each region with a document of this baseline and
     /// table, and returns its tick, which is the documents' stamp.
     fn full(&mut self, regions: &[(Region, Asset, Option<&[Asset]>)]) -> Result<u32, String> {
-        self.tick += 1;
-        let mut frame = Frame::full(self.tick);
-        for &(region, baseline, assets) in regions {
-            frame.regions.insert(region, relevant(self.tick, baseline, assets));
-        }
-        self.run.push(frame)?;
-        Ok(self.tick)
+        self.full_of(|tick| {
+            let document = |&(region, baseline, assets)| (region, relevant(tick, baseline, assets));
+            regions.iter().map(document).collect()
+        })
+    }
+
+    /// As `full`, with the document of region `at` placing `entity`.
+    fn full_placing(
+        &mut self,
+        regions: &[(Region, Asset, Option<&[Asset]>)],
+        at: Region,
+        entity: Entity,
+    ) -> Result<u32, String> {
+        self.full_of(|tick| {
+            let document = |&(region, baseline, assets)| {
+                let change = relevant(tick, baseline, assets);
+                (region, if region == at { placing(change, entity) } else { change })
+            };
+            regions.iter().map(document).collect()
+        })
     }
 
     /// Pushes a frame with one change of one region, made from the frame's tick, and
@@ -2166,6 +2458,19 @@ fn sound_content_converges_and_asks_for_nothing() {
 fn content_that_fails_converges_too() {
     let red = sweep(Rules::TABLE, Script::ROUGH);
     assert!(red.is_empty(), "{} seeds are red, the first: {:?}", red.len(), red.first());
+}
+
+#[test]
+fn content_whose_entities_roam_converges_too() {
+    let red = sweep(Rules::TABLE, Script::ROAMING);
+    assert!(red.is_empty(), "{} seeds are red, the first: {:?}", red.len(), red.first());
+    // The hold as it stood, whose end let one step of the prediction world pop a full
+    // frame and the frames behind it.
+    let old = Rules { a_full_frame_steps_alone: false, ..Rules::TABLE };
+    let red = sweep(old, Script::ROAMING);
+    assert!(red.len() > 8, "{} seeds are red", red.len());
+    let other = red.iter().find(|(_, error)| !error.contains("a full frame's own document"));
+    assert!(other.is_none(), "red for another reason: {other:?}");
 }
 
 // ---- The reviews' sequences ----
@@ -2600,7 +2905,8 @@ fn a_refused_document_is_in_neither_world() {
 
 /// B8, and the corner E4's rule opens: a refusal is a region's first failure, the full
 /// frame it asked for leaves the region out, and the region's next `Relevant`, outside
-/// a full frame, is refused too.
+/// a full frame, is refused too. The second refusal is the prediction world's, which it
+/// resynced: it asks, and the frame that answers tries nothing of a region that is out.
 #[test]
 fn a_second_refusal_outside_a_full_frame_puts_a_region_out() {
     let mut play = Play::new(Rules::TABLE);
@@ -2618,7 +2924,13 @@ fn a_second_refusal_outside_a_full_frame_puts_a_region_out() {
     play.frames(4).unwrap();
     play.run.expect_standing(7, Standing::Out(Fault::Refused)).unwrap();
     play.run.expect_neither(7).unwrap();
-    play.run.expect_requests(&[(7, Reason::Divergence)]).unwrap();
+    let asked = [(7, Reason::Divergence), (7, Reason::Divergence)];
+    play.run.expect_requests(&asked).unwrap();
+    play.run.expect_holds(7, 0).unwrap();
+    play.full(&[(0, 5, None), (7, 1, None)]).unwrap();
+    play.frames(3).unwrap();
+    play.run.expect_standing(7, Standing::Out(Fault::Refused)).unwrap();
+    play.run.expect_neither(7).unwrap();
     play.run.expect_holds(7, 0).unwrap();
     // Out until it leaves: an `Irrelevant` clears it, and it is tried as any region.
     play.delta(7, |_| Change::Irrelevant).unwrap();
@@ -2626,6 +2938,7 @@ fn a_second_refusal_outside_a_full_frame_puts_a_region_out() {
     play.frames(4).unwrap();
     play.run.expect_both(7, third, None).unwrap();
     play.run.expect_standing(7, Standing::Clear).unwrap();
+    play.run.expect_requests(&asked).unwrap();
     play.run.end().unwrap();
 }
 
@@ -2646,6 +2959,346 @@ fn a_rejoin_keeps_the_counts() {
     play.run.expect_neither(7).unwrap();
     play.run.expect_both(0, stamp, None).unwrap();
     play.run.expect_requests(&[(7, Reason::AssetFailure)]).unwrap();
+    play.run.expect_holds(7, 0).unwrap();
+    play.run.end().unwrap();
+}
+
+// ---- The third review ----
+
+/// Finding 1: a region's second failure is a refusal by `world`'s sync point, of the
+/// document the full frame it asked for carries. Returns what the client asked for,
+/// through the frame that answers.
+fn a_second_failure_that_is_a_refusal(
+    rules: Rules,
+    world: usize,
+) -> Result<Vec<(Region, Reason)>, String> {
+    let mut play = Play::new(rules);
+    play.run.store.fate(1, 0, 1);
+    play.full(&[(0, 5, None), (7, 1, None)])?;
+    play.frames(3)?;
+    play.run.expect_standing(7, Standing::Asked)?;
+    let retry = play.full(&[(0, 5, None), (7, 1, None)])?;
+    play.run.oracle.scripted.insert((world, 7, retry));
+    play.frames(3)?;
+    play.run.expect_standing(7, Standing::Out(Fault::Refused))?;
+    play.run.expect_neither(7)?;
+    // The next full frame names a region that is out, and tries nothing of it.
+    play.full(&[(0, 5, None), (7, 1, None)])?;
+    play.frames(3)?;
+    play.run.expect_standing(7, Standing::Out(Fault::Refused))?;
+    play.run.expect_holds(7, 0)?;
+    play.run.end()?;
+    Ok(play.run.requests)
+}
+
+#[test]
+fn every_resync_of_the_prediction_world_has_its_request() {
+    // The prediction world's refusal resynced it: the frame asks, although the region
+    // goes out. The replicated world's rolls nothing back and asks for nothing.
+    let asked = a_second_failure_that_is_a_refusal(Rules::TABLE, PREDICTION).unwrap();
+    assert_eq!(asked, [(7, Reason::AssetFailure), (7, Reason::Divergence)]);
+    let asked = a_second_failure_that_is_a_refusal(Rules::TABLE, REPLICATED).unwrap();
+    assert_eq!(asked, [(7, Reason::AssetFailure)]);
+    // Row 14 as it stood: no second failure asks, and the world the refusal resynced
+    // waits for a full frame nobody sends.
+    let old = Rules { a_resync_has_its_request: false, ..Rules::TABLE };
+    let error = a_second_failure_that_is_a_refusal(old, PREDICTION).unwrap_err();
+    assert!(error.contains("the prediction world is resynced and no full frame"), "{error}");
+    assert!(!sweep(old, Script::ROUGH).is_empty());
+}
+
+/// A server that wants region 1 from its first tick, for a client on which `world`
+/// refuses every document of the region. With `left_out` the server leaves the region
+/// out of every full frame as well.
+fn a_region_a_world_refuses_every_time(world: usize, left_out: bool) -> Session {
+    let mut session = Session::new(Rules::TABLE, Script::STILL, 0);
+    session.run.oracle.always.insert((world, 1));
+    session.server.always = left_out;
+    if left_out {
+        session.server.leave_out.insert(1);
+    }
+    session.server.wanted.insert(1);
+    session
+}
+
+/// The loop that rule brings back, and its bound. It needs two defects at once: the
+/// prediction world refuses the region's document every time, and the server leaves the
+/// region out of every full frame. Each full frame then gives the region one more try
+/// (row 1), each re-entry is refused, resyncs the prediction world and asks.
+#[test]
+fn a_region_refused_and_left_out_costs_one_full_frame_an_entry() {
+    let mut session = a_region_a_world_refuses_every_time(PREDICTION, true);
+    let rounds = 12 * ASK_SPACING;
+    session.rounds(rounds).unwrap();
+    let asked = session.run.requests.clone();
+    let entries = session.server.entries[&1];
+    assert!(asked.iter().all(|&request| request == (1, Reason::Divergence)), "{asked:?}");
+    assert!(asked.len() > 6, "the loop is gone: {asked:?}");
+    // One full frame for each re-entry, and one re-entry in `CUT_RETRY` at the most. The
+    // server besides cuts one full frame a client asked for in `ASK_SPACING` at the most,
+    // which is the longer of the two.
+    assert_eq!(u32::try_from(asked.len()).unwrap(), entries);
+    assert!(entries <= 1 + rounds / CUT_RETRY, "{entries} entries in {rounds} rounds");
+    assert!(entries <= 1 + rounds / ASK_SPACING, "{entries} entries in {rounds} rounds");
+    assert_eq!(session.server.fulls, entries);
+    session.run.end().unwrap();
+
+    // Either defect alone is quiet. The refusal alone: the full frames name the region,
+    // and the one its second failure asked for tries nothing of it.
+    let mut session = a_region_a_world_refuses_every_time(PREDICTION, false);
+    session.rounds(6 * ASK_SPACING).unwrap();
+    session.settle().unwrap();
+    assert_eq!(session.run.requests, [(1, Reason::Divergence), (1, Reason::Divergence)]);
+    assert_eq!(session.run.client.standing(1), Standing::Out(Fault::Refused));
+    // A region left out whose fault resyncs no world: the replicated world's refusal
+    // here, and a lookup in `a_region_left_out_of_every_full_frame_goes_out`.
+    let mut session = a_region_a_world_refuses_every_time(REPLICATED, true);
+    session.rounds(6 * ASK_SPACING).unwrap();
+    session.settle().unwrap();
+    assert_eq!(session.run.requests, [(1, Reason::Divergence)]);
+    assert_eq!(session.run.client.standing(1), Standing::Out(Fault::Refused));
+}
+
+/// Finding 2, and the order of `two_documents_that_place_one_entity_are_resynced_once`
+/// in `lactose-net-host`'s tests. A full frame places an entity in region 3 and is held
+/// for that region's content; behind it region 2 enters with a later document, which
+/// places the same entity, moved there meanwhile. Region 3 has one failure counted when
+/// the frame is pushed: the frame is the one that failure asked for.
+fn two_documents_that_place_one_entity(rules: Rules) -> Result<(), String> {
+    let mut play = Play::new(rules);
+    play.run.store.fate(1, 6, 1);
+    play.full(&[(0, 5, None), (3, 1, None)])?;
+    play.frames(9)?;
+    play.run.expect_standing(3, Standing::Asked)?;
+    let full = play.full_placing(&[(0, 5, None), (3, 1, None)], 3, 9)?;
+    play.frames(5)?;
+    expect(play.run.client.held.is_some(), || "the full frame is held no more".to_owned())?;
+    play.delta(2, |tick| placing(relevant(tick, 2, None), 9))?;
+    play.frames(6)?;
+    // The full frame's own region is loaded, and its count is cleared.
+    play.run.expect_both(3, full, None)?;
+    play.run.expect_standing(3, Standing::Clear)?;
+    // The later document is the one refused: a first failure, which asks.
+    play.run.expect_neither(2)?;
+    play.run.expect_standing(2, Standing::Asked)?;
+    let asked = [(3, Reason::AssetFailure), (2, Reason::Divergence)];
+    play.run.expect_requests(&asked)?;
+    // The frame that answers is cut at one stamp, with the entity in region 2 alone.
+    let stamp = play.full_placing(&[(0, 5, None), (2, 2, None), (3, 1, None)], 2, 9)?;
+    play.frames(3)?;
+    play.run.expect_both(2, stamp, None)?;
+    play.run.expect_both(3, stamp, None)?;
+    play.run.expect_standing(2, Standing::Clear)?;
+    play.run.expect_requests(&asked)?;
+    play.run.end()
+}
+
+#[test]
+fn a_full_frame_is_the_last_frame_of_its_step() {
+    two_documents_that_place_one_entity(Rules::TABLE).unwrap();
+    // The hold as it stood: its end pushed the full frame and the frames behind it into
+    // the prediction world's inbox, and one step popped them all. Loads run in ascending
+    // region order, so region 2 is loaded first, from the later document, and the full
+    // frame's own region 3 is refused: its second failure, with its content sound.
+    let old = Rules { a_full_frame_steps_alone: false, ..Rules::TABLE };
+    let error = two_documents_that_place_one_entity(old).unwrap_err();
+    assert!(error.contains("a full frame's own document is refused"), "{error}");
+}
+
+/// What waits behind a full frame the prediction world has yet to pop is dropped by a
+/// newer full frame and by a re-join, as what the hold keeps is. The pacer gives the
+/// prediction world no step here while the replicated world goes on.
+#[test]
+fn what_waits_behind_a_full_frame_is_dropped_as_held_frames_are() {
+    let mut play = Play::new(Rules::TABLE);
+    play.full(&[(0, 5, None)]).unwrap();
+    play.frames(3).unwrap();
+    play.run.client.steps = 0;
+    play.full(&[(0, 5, None)]).unwrap();
+    play.frames(1).unwrap();
+    let waits = play.delta(7, |tick| relevant(tick, 1, None)).unwrap();
+    play.frames(2).unwrap();
+    // The replicated world has folded the document, and the prediction world has yet to
+    // pop the full frame before it.
+    assert_eq!(play.run.shown(REPLICATED, 7), Some((waits, None)));
+    assert_eq!(play.run.shown(PREDICTION, 7), None);
+    assert!(!play.run.client.worlds[PREDICTION].behind.is_empty());
+    let second = play.full(&[(0, 5, None), (7, 1, None)]).unwrap();
+    assert!(play.run.client.worlds[PREDICTION].behind.is_empty());
+    play.run.client.steps = 1;
+    play.frames(3).unwrap();
+    play.run.expect_both(7, second, None).unwrap();
+    let folded = |play: &Play, name: u32| {
+        play.run
+            .client
+            .loaded
+            .iter()
+            .any(|loaded| loaded.world == PREDICTION && loaded.name == name)
+    };
+    assert!(!folded(&play, waits), "the prediction world folded a frame a full frame replaced");
+
+    // A re-join: the old session's frames are gone from the hold, from both inboxes and
+    // from behind the full frame.
+    play.run.client.steps = 0;
+    play.full(&[(0, 5, None), (7, 1, None)]).unwrap();
+    play.frames(1).unwrap();
+    play.delta(7, |_| Change::Irrelevant).unwrap();
+    assert!(!play.run.client.worlds[PREDICTION].behind.is_empty());
+    play.run.rejoin();
+    assert!(play.run.client.worlds.iter().all(|world| world.inbox.len() + world.behind.len() == 0));
+    play.run.client.steps = 1;
+    let join = play.full(&[(0, 5, None), (7, 1, None)]).unwrap();
+    play.frames(3).unwrap();
+    play.run.expect_both(7, join, None).unwrap();
+    play.run.end().unwrap();
+}
+
+/// Finding 3, row 1, `Out`: a full frame that does not name a region gives a region that
+/// is out one more try, whose failure asks for nothing.
+#[test]
+fn a_full_frame_that_leaves_a_region_out_gives_it_one_more_try() {
+    let mut play = Play::new(Rules::TABLE);
+    play.run.store.fate(1, 0, 3);
+    for _ in 0..2 {
+        play.full(&[(0, 5, None), (7, 1, None)]).unwrap();
+        play.frames(3).unwrap();
+    }
+    play.run.expect_standing(7, Standing::Out(Fault::Lookup)).unwrap();
+    play.full(&[(0, 5, None)]).unwrap();
+    play.frames(3).unwrap();
+    play.run.expect_standing(7, Standing::Retried).unwrap();
+    play.delta(7, |tick| relevant(tick, 1, None)).unwrap();
+    play.frames(3).unwrap();
+    play.run.expect_standing(7, Standing::Out(Fault::Lookup)).unwrap();
+    play.run.expect_requests(&[(7, Reason::AssetFailure)]).unwrap();
+    // The content is mended: the next such frame lets the region back.
+    play.full(&[(0, 5, None)]).unwrap();
+    let stamp = play.delta(7, |tick| relevant(tick, 1, None)).unwrap();
+    play.frames(4).unwrap();
+    play.run.expect_both(7, stamp, None).unwrap();
+    play.run.expect_standing(7, Standing::Clear).unwrap();
+    play.run.end().unwrap();
+}
+
+/// Finding 3, row 6: an `Irrelevant` clears the count, so the next failure is a first
+/// one and asks.
+#[test]
+fn an_irrelevant_clears_the_count() {
+    let mut play = Play::new(Rules::TABLE);
+    play.run.store.fate(1, 0, u32::MAX);
+    play.full(&[(0, 5, None), (7, 1, None)]).unwrap();
+    play.frames(3).unwrap();
+    play.run.expect_standing(7, Standing::Asked).unwrap();
+    play.delta(7, |_| Change::Irrelevant).unwrap();
+    play.run.expect_standing(7, Standing::Clear).unwrap();
+    play.delta(7, |tick| relevant(tick, 1, None)).unwrap();
+    play.frames(3).unwrap();
+    play.run.expect_standing(7, Standing::Asked).unwrap();
+    play.run.expect_requests(&[(7, Reason::AssetFailure), (7, Reason::AssetFailure)]).unwrap();
+    // The count of a region that has its one more try is cleared as well: the failure
+    // after it is a first one, where the region would have gone out.
+    play.full(&[(0, 5, None), (7, 1, None)]).unwrap();
+    play.run.expect_standing(7, Standing::Retried).unwrap();
+    play.delta(7, |_| Change::Irrelevant).unwrap();
+    play.run.expect_standing(7, Standing::Clear).unwrap();
+    play.delta(7, |tick| relevant(tick, 1, None)).unwrap();
+    play.frames(4).unwrap();
+    play.run.expect_standing(7, Standing::Asked).unwrap();
+    play.run.expect_requests(&[(7, Reason::AssetFailure); 3]).unwrap();
+    play.run.end().unwrap();
+}
+
+/// Finding 3, rows 8 and 9, `Out` by the limit: the hold does not wait for the region,
+/// and a load that fails after all ends its tries.
+#[test]
+fn a_region_out_by_the_limit_holds_no_frame_back_and_lets_go_at_a_failure() {
+    let mut play = Play::new(Rules::TABLE);
+    play.run.store.fate(1, 40, u32::MAX);
+    for _ in 0..2 {
+        play.full(&[(0, 5, None), (7, 1, None)]).unwrap();
+        play.frames(11).unwrap();
+    }
+    play.run.expect_standing(7, Standing::Out(Fault::Limit)).unwrap();
+    let stamp = play.full(&[(0, 5, None), (7, 1, None)]).unwrap();
+    play.frames(2).unwrap();
+    assert!(play.run.client.held.is_none(), "held for a region that is out");
+    play.run.expect_both(0, stamp, None).unwrap();
+    play.frames(40).unwrap();
+    play.run.expect_standing(7, Standing::Out(Fault::Limit)).unwrap();
+    play.run.expect_holds(7, 0).unwrap();
+    play.run.expect_requests(&[(7, Reason::Divergence)]).unwrap();
+    play.run.end().unwrap();
+}
+
+/// Row 16: a re-join drops what each world keeps. A document of the old session whose
+/// content answers after the re-join is loaded by no world and acknowledged to nobody;
+/// its try stands until the join's full frame is read.
+#[test]
+fn a_rejoin_drops_what_a_world_keeps() {
+    let mut play = Play::new(Rules::TABLE);
+    play.run.store.fate(1, 6, 0);
+    play.full(&[(0, 5, None)]).unwrap();
+    play.frames(3).unwrap();
+    let old = play.delta(7, |tick| relevant(tick, 1, None)).unwrap();
+    play.frames(2).unwrap();
+    assert!(play.run.client.worlds.iter().all(|world| world.kept.contains_key(&7)));
+    play.run.rejoin();
+    // The old session's frames are gone, and the new one's full frame has yet to come.
+    for _ in 0..10 {
+        play.run.frame().unwrap();
+    }
+    assert!(play.run.store.has(1), "the content has not answered");
+    assert_eq!(play.run.shown(PREDICTION, 7), None);
+    assert_eq!(play.run.shown(REPLICATED, 7), None);
+    play.run.expect_holds(7, 1).unwrap();
+    let join = play.full(&[(0, 5, None), (7, 1, None)]).unwrap();
+    play.frames(3).unwrap();
+    play.run.expect_both(7, join, None).unwrap();
+    assert!(!play.run.ready.contains(&(7, old)), "an old session's document is acknowledged");
+    assert!(play.run.ready.contains(&(7, join)));
+    play.run.end().unwrap();
+}
+
+/// Row 15: a document is acknowledged once, in the frame that first finds both worlds
+/// holding its region from it, and not again for whatever is folded over it.
+#[test]
+fn a_document_is_acknowledged_once() {
+    let mut play = Play::new(Rules::TABLE);
+    let first = play.full(&[(7, 1, Some(&[10]))]).unwrap();
+    play.frames(3).unwrap();
+    assert_eq!(play.run.ready, [(7, first)]);
+    play.delta(7, |_| Change::Assets(table(&[11]))).unwrap();
+    play.delta(7, |_| Change::Mode(false)).unwrap();
+    play.frames(6).unwrap();
+    play.run.expect_both(7, first, Some(&[11])).unwrap();
+    assert_eq!(play.run.ready, [(7, first)]);
+    // A newer document of the region is another try, acknowledged in its turn.
+    let second = play.full(&[(7, 1, Some(&[11]))]).unwrap();
+    play.frames(4).unwrap();
+    play.run.expect_both(7, second, Some(&[11])).unwrap();
+    assert_eq!(play.run.ready, [(7, first), (7, second)]);
+    play.run.end().unwrap();
+}
+
+/// Rows 11 and 14: a document no bundle can be built from is a `Bundle` fault, which
+/// asks with `Divergence` at a region's first failure and for nothing at its second.
+#[test]
+fn a_bundle_that_cannot_be_built_asks_with_divergence() {
+    let mut play = Play::new(Rules::TABLE);
+    play.full(&[(0, 5, None)]).unwrap();
+    play.frames(3).unwrap();
+    play.delta(7, |tick| unsound(relevant(tick, 1, None))).unwrap();
+    play.frames(3).unwrap();
+    play.run.expect_standing(7, Standing::Asked).unwrap();
+    play.run.expect_neither(7).unwrap();
+    play.run.expect_requests(&[(7, Reason::Divergence)]).unwrap();
+    // A first failure leaves the tries standing.
+    play.run.expect_holds(7, 1).unwrap();
+    let both = |tick| vec![(0, relevant(tick, 5, None)), (7, unsound(relevant(tick, 1, None)))];
+    play.full_of(both).unwrap();
+    play.frames(3).unwrap();
+    play.run.expect_standing(7, Standing::Out(Fault::Bundle)).unwrap();
+    play.run.expect_requests(&[(7, Reason::Divergence)]).unwrap();
     play.run.expect_holds(7, 0).unwrap();
     play.run.end().unwrap();
 }
