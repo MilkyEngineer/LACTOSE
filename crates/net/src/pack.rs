@@ -153,7 +153,9 @@ pub enum PackerInput {
     /// structural log the packer reads from it who has claimed what
     /// (`StagingFrame::claims`) and the `NetId` bound to each predicted spawn
     /// (`StagingFrame::binds`): a spawn's `claimed`, its `net` and its `origin` come from
-    /// nowhere else.
+    /// nowhere else. An entity the log spawned and no claim names is claimed by nobody,
+    /// whatever was known of its key before, and a claim named may be the one it had
+    /// (`StagingFrame::merge`).
     Gathered(StagingFrame),
     /// The answer to a [`CutRequest`]: its documents are cut at `tick`, which is the tick
     /// of the gathered frame given last. `unavailable` names the regions of the request

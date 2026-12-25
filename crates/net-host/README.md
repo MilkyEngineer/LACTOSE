@@ -19,9 +19,10 @@ is `lactose-net-api`, inside the boundary.
 body runs, and every row of the two proof tables is proved by the tests it names. The
 packer and the receiver that use these types are `lactose-net`'s: "Handles and packets",
 "Interest and the packer", "What opens a region" and "What leaves a region before it opens"
-state the rules they keep, and `tests/replication.rs`, `tests/readiness.rs` and
-`tests/departures.rs` run a model of each, held to those rules, between a real server and a
-real client world. `wire` is text and constants, the byte form `lactose-net` encodes and
+state the rules they keep, and `tests/replication.rs`, `tests/readiness.rs`,
+`tests/departures.rs` and `tests/clumps.rs` run a model of each, held to those rules,
+between a real server and a real client world. `wire` is text and constants, the byte form
+`lactose-net` encodes and
 parses; nothing in this crate encodes a datagram. Every sentence under "Behaviour the
 signatures cannot express" is one a dependent crate may rely on. Architecture sections 4,
 5.1, 5.3, 9.1, 9.2, 9.3, 9.4, 11, 14 and 22 are the design; where this file and the
@@ -501,17 +502,20 @@ and changes nothing the crate ships.
   enters nowhere and nothing of it is sent, and a tombstone it owes still follows it at
   every move, unsent, so the invariant holds when the set ends ("What leaves a region
   before it opens").
-- With these rules and the two sections below, the client converges to the server's
-  relevant regions under region toggling, loss, reordering, joins, resyncs, claims, a store
-  that answers late, and regions that flap while their entities change, depart and come
-  back (`tests/replication.rs`, `tests/readiness.rs`, `tests/departures.rs`), and every
-  cooked entity the server has in a region keeps its unreplicated rows on the client unless
-  its departure reached the client. Milestone 1 left one case open here: an entity a
-  region's load placed on the client, for which the client holds no handle, stood until the
-  region unloaded or a full frame came if the server destroyed it or moved it away. It is
-  closed (D200). A tombstone names the key while no state under the entity's present handle
-  is acknowledged, and what left a region between its document's cut and its opening is
-  kept and settled at the opening. What is left is of the client's step, not of the packer:
+- With these rules and the two sections below, the client converges to the server's relevant
+  regions under region toggling, loss, reordering, joins, resyncs, claims, a store that
+  answers late, and regions that flap while their entities change, depart and come back
+  (`tests/replication.rs`, `tests/readiness.rs`, `tests/departures.rs`, `tests/clumps.rs`),
+  and every cooked entity the server has in a region keeps its unreplicated rows on the
+  client unless its departure reached the client, or one step of the client pops both its
+  move into the region and the leave of the region it moved from: that step's unload takes
+  it before the hook could move it, and the whole send beside the move brings back its
+  replicated components alone. Milestone 1 left one case open here: an entity a region's
+  load placed on the client, for which the client holds no handle, stood until the region
+  unloaded or a full frame came if the server destroyed it or moved it away. It is closed
+  (D200). A tombstone names the key while no state under the entity's present handle is
+  acknowledged, and what left a region between its document's cut and its opening is kept
+  and settled at the opening. What is left is of the client's step, not of the packer:
   - A load naming a key still live elsewhere on the client is refused, and the client asks
     for a resync. The models reach it by two orders and count each apart from every other
     refusal, of which there is none: an entity moves from an open region into one sent in
@@ -533,14 +537,15 @@ and changes nothing the crate ships.
     still settled by where it resides, so one a prediction system moved into the region a
     later `Left` tombstone names is kept (`lactose-predict`'s accepted residual).
 - What this costs, accepted: a spawn or a move into a region that the step popping it folds
-  into no load (its `Relevant` and `Irrelevant` together, or a full frame's unload) is
-  refused with `NotFound` and skipped by the hook, which happens under region toggling and
-  is harmless, since the region's own changes settle the entity; the replicated world's hook
-  logs it below warning. A claimed entity whose region leaves the client's set gets a tombstone,
-  which `lactose-predict` reconciles as its destruction (`Fact::Destroyed`). So does a
-  claimed entity that moves into a region the packer may not name yet (an object the player
-  claimed crossing into a region the client has not acknowledged; the player's own
-  character is held at the border of a region that is not ready, milestone 4's plan,
+  into no load (its `Relevant` and `Irrelevant` together, or a full frame's unload) is left
+  out by the hook of either world, since a later frame of the step changes the region; it
+  happens under region toggling and is harmless, since the region's own changes settle the
+  entity, and it is logged at debug. A claimed entity whose region leaves the client's set
+  gets a tombstone, which `lactose-predict` reconciles as its destruction
+  (`Fact::Destroyed`). So does a claimed entity that moves into a region the packer may not
+  name yet (an object the player claimed crossing into a region the client has not
+  acknowledged; the player's own character is held at the border of a region that is not
+  ready, milestone 4's plan,
   decision 5.9): the prediction world destroys it until the region opens, which is the
   client's load and its acknowledgement, and the claimed re-entry spawn re-creates it from
   its replicated components (review r2, N3). An entity of a set of departures is not shown
@@ -793,10 +798,11 @@ an open region would be spawned there and the load of the region it left then re
   window and the per-client input queue of `lactose_input::SampleHistory` windows, the
   reliable ordered channel, the clock-sync estimator, the region-origin table the packer
   subtracts and the receiver adds: `lactose-net`, milestone 4, whose facade names each.
-  `tests/replication.rs`, `tests/readiness.rs` and `tests/departures.rs` hold models of
-  the packer and the receiver that keep the rules above, which `lactose-net`'s must keep
-  as well. A state datagram is staged as one frame and a client stages at most one for a
-  tick, so what does not fit one datagram waits for a later tick's by its priority.
+  `tests/replication.rs`, `tests/readiness.rs`, `tests/departures.rs` and `tests/clumps.rs`
+  hold models of the packer and the receiver that keep the rules above, which
+  `lactose-net`'s must keep as well. A state datagram is staged as one frame and a client
+  stages at most one for a tick, so what does not fit one datagram waits for a later tick's
+  by its priority.
 - The sender's rule for `substituted` (`crates/net-api/README.md`, "The staged frame"):
   every packet for a tick at or after a substituted input tick of the receiving player
   carries it until an acknowledgement covers a packet that carried it, with the owed ticks
@@ -833,7 +839,7 @@ an open region would be spawned there and the load of the region it left then re
 | The whole, under seeds | `tests/readiness.rs`: 64 short runs with regions that flap and stores that answer up to five ticks late, half over a link that loses, delays and reorders, and three long runs with churn, loss, resyncs and late loads; `tests/replication.rs` as at milestone 1 with the new rules. Each run ends with the client equal to the server, each relevant region's asset table equal too, no entity of a standing set named, and no load refused but for an entity the client still held. The entries the hook refused on the way are counted apart from convergence |
 | Full frames and late documents (D200's fix round) | `tests/full_frames.rs`, 48 seeds a test over the same model with a document reaching the packer up to nine ticks after its cut and a full frame waiting up to eight for its place; each rule is a field a test unsets, and the test beside it asserts that some run then fails: a document that arrives stale is dropped; a request while a full frame is awaited is dropped; a second full frame in flight, and a gather that starts over under a joined client, are survived by the epoch and not without it; a table replaced after a cut waits behind the document and does not overtake it; a packer that carries ten to sixty hundredths of what is owed converges with every delay at once; 300 seeds more converge with the refused entries counted. By hand: a predicted spawn is staged under its `NetId` with its origin and named by the origin after; a packet of another epoch is dropped and not acknowledged, and a full frame moves the epoch. The second review's rules the same way, each beside a run without it: the first request after a join is cut at once, where a spacing that counts the join's frame leaves the client standing four seconds, and a client that asks without end is cut one frame a spacing; a connection whose request waits is sent its state datagrams, where a silent one starves the clock, and a request that crosses a gather's frame silences nobody; frames dropped unread ask once the session reads again, no frame while a window is held for ten minutes and one when it is let go, where asking at the drop asks in a loop; a key held unnamed whose region leaves is given to `leave`, by hand and over 200 runs with the cap at five, where dropping it keeps a ghost in some; a full frame too large for its message is cut again without its farthest region, at most as often as allowed and the last time of the player's own region alone, and a connection whose own region does not fit ends at the bound. Of the third review: a gather's frame answers a request that waits, at once, and does not count for the next, each rule beside a run without it; a gather's frame read after frames were dropped unread leaves nothing to ask for, where a request owed whatever was staged costs a frame; and 150 of that review's runs with frames cut again under every kind of change at once, which found two faults of the model (a region changed more than once behind a frame cut again, which entered, left and entered in the tick the frame was queued; a connection ended for size while a run settles) and none of the rules |
 | The resend clock and the receipt | `tests/channel.rs`, a model of `wire`'s text for one message under a join budget: no fragment is sent twice on a link that loses nothing, at any round trip from none to 100 ms, and a delay of the round trip alone sends each three times over a loopback; the sender's estimate settles between the round trip and that with the receipt interval; the largest message arrives under loss without the receiver standing still; a receipt that leaves out the message `next` names never finishes a message of 47 fragments; the text's example receipt is its fourteen bytes; and a receipt of everything a receiver may hold is at most `RECEIPT_BYTES_MAX`. Of the second review: a round trip of 450 ms, longer than the first delay, is learnt and no fragment in ten is sent twice, where a measure of the fragments sent once alone learns nothing and sends nearly all of them twice; a link that slows from 50 to 250 ms is followed, and one that recovers is followed back down; and under a loss of half the estimate reads long and the cap bounds it |
-| A step that pops several frames | `tests/departures.rs`, over frames built by hand, in a replicated world and in a prediction world, each with the hook it ships with: a spawn and a move into a region a later frame of the step takes out leave no ghost; a frame before a full frame of the same step writes nothing; a row and a tombstone of an earlier frame do not reach what a later frame of the step loaded. Each case runs with every frame popped in its own step and with all popped in one, and the two worlds are equal. The orders of the row "What leaves a region before it opens" run over both worlds too |
+| A step that pops several frames | `tests/departures.rs`, over frames built by hand, in a replicated world and in a prediction world, each with the hook it ships with: a spawn and a move into a region a later frame of the step takes out leave no ghost; a frame before a full frame of the same step writes nothing, nor does one that names a region the full frame alone takes out, which is left out and not refused, its predicted key unbound; a row and a tombstone of an earlier frame do not reach what a later frame of the step loaded. Each case runs with every frame popped in its own step and with all popped in one, and the two worlds are equal, with no entry refused and no full frame asked for. `tests/clumps.rs`, over the model: a client whose frames wait unread up to fourteen ticks at a time and are then popped in one step, over both worlds, with churn, claims, predicted spawns and their binds, moves, regions that flap, full frames, loss, and stores and documents that answer late, and in half the runs a prediction world that runs ahead of the server; each run ends with the client equal to the server, its claims and its binds too, and a prediction world makes corrections through such steps all the while. Seeds are named that are red without the rule of `lactose-predict` for a tombstone from before a full frame of the step (336, 366, 462, 482, 558) and without the one for a statement of a tick older than the region's load (11, 21, 43, 95, 103), and 1,000 seeds over each world run by hand. Frames that wait longer than the predictor's ring is deep make it ask for a full frame, once, which the model sends. The orders of the row "What leaves a region before it opens" run over both worlds too |
 | Stamped failures | `tests/failures.rs`, over the model packer, the model receiver and a real client world: a failure that arrives in time enters in the frame and the step of its tick; one six ticks late enters once, in the next frame staged, under the server's tick; of failures stamped on both sides of a full frame's cut, that frame carries none, those at or before its tick are never carried and those after it follow in the order stamped |
 | A client's entities | `tests/interest.rs`: `enter` refuses the entity past `MAX_ENTITIES_PER_CLIENT`, changes nothing else and remembers the key; an entity so refused is owed its end by key when it is destroyed or leaves, is named when a handle comes free, and a full frame past the cap names the first it is given and holds the rest. `src/lib.rs` and `src/wire.rs` assert the cap is no more than the handles a connection has, and the other relations between the caps of `wire` |
 | The phase | `tests/interpolation.rs`: a phase blends forward between two states of the same thing, across the wrap, and nothing blends across a change of what it is of; the stress test derives the phase's word from its counter as it does the others, so a sample torn in that word is caught |

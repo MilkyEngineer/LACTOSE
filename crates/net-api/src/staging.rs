@@ -75,7 +75,8 @@ pub struct StagingFrame {
     ///
     /// [`merge`](Self::merge) keeps the newer frame's statement of an entity, drops the
     /// statement of an entity the newer frame despawned, takes a full newer frame's
-    /// statements alone, and leaves a full frame with no `None`.
+    /// statements alone, and leaves a full frame with no `None`. It is not always what one
+    /// gather over both windows states, and says the same of every entity.
     pub claims: BTreeMap<StableKey, Option<PlayerId>>,
     /// The `NetId` the server bound to each entity whose origin key is `Predicted`, by that
     /// key: what a sender keys [`StagedFrame::spawns`](crate::StagedFrame::spawns) by for an
@@ -183,9 +184,11 @@ impl StagingFrame {
     /// `newer`'s rows alone. `newer`'s structural entries also apply to the rows here: a row of
     /// an entity it despawned or of a component it removed is dropped, and a row of an entity
     /// it moved resides in the entity's new region. A full frame here stays full and keeps no
-    /// structural entry. The statements fold as [`transient`](Self::transient) states. Nothing
-    /// is lost, the result never holds two values of one row, and it is the frame one gather
-    /// over both windows produces.
+    /// structural entry. The statements fold as [`transient`](Self::transient),
+    /// [`claims`](Self::claims) and [`binds`](Self::binds) state. Nothing is lost, the result
+    /// never holds two values of one row, and but for the claims it is the frame one gather
+    /// over both windows produces: which claims are stated can differ both ways, and a reader
+    /// ends with the same ones (README, "The gather").
     pub fn merge(&mut self, mut newer: Self) {
         if newer.full {
             newer.finish();

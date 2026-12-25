@@ -1,6 +1,6 @@
 //! The rule for a step that pops several frames (README, "The staged frame"; D200): which
 //! entries of a frame a later frame of the same step unmakes. Both client worlds' hooks ask
-//! it, so the two worlds leave out the same entries.
+//! it, each of its own step and its own world.
 //!
 //! Boundary code may use this module: keys, regions and positions in a list; no float, no
 //! clock.
@@ -28,8 +28,8 @@ use crate::staged::StagedFrame;
 /// A frame changes a region's relevance if it holds [`RegionChange::Relevant`] or
 /// [`RegionChange::Irrelevant`] for it, and a full frame changes every region's; a table or a
 /// mode changes none. In a step of one frame nothing is left out. The answer depends on the
-/// step's frames and on where the entity resides, so a step run again over the same frames
-/// leaves out the same entries.
+/// step's frames and on where the entity resides when it is asked: a step the predictor runs
+/// again after a correction moved the entity may leave out another entry than its first run.
 #[derive(Clone, Debug)]
 pub struct StepChanges {
     /// The place of the last full frame.

@@ -42,7 +42,7 @@ change that breaks it is a signature change to list.
 | Item | Purpose |
 |---|---|
 | `StagedFrame`, `StagedSpawn`, `Tombstone`, `TombstoneCause`, `StagedRow`, `StagedRows` | What a client received for one server tick, as the sync point applies it: spawns (or upserts) with the server's key and origin, the transient components of claimed entities by key, moves, component removals, rows by (origin key, component) with their server tick and precision, tombstones, the time scale, the processed-input acknowledgement, substituted inputs, stamped asset failures and region changes |
-| `ReplicatedHook`, `Unapplied`, `FrameEntry`, `UnappliedReason` | The replicated world's `StagedState` hook, and what it reports of an entry it did not apply |
+| `ReplicatedHook` | The replicated world's `StagedState` hook |
 | `StepChanges` | The rule for a step that pops several frames, which this crate's hook and `lactose-predict`'s both keep |
 | `StagedInbox`, `DueFrames` | The service resource `app` fills between runs and a client world's `StagedState` hook drains inside the tick, without a lock; `due` is what `app` folds into the step's `TickInput` |
 | `RemoteSlot`, `InterpolationSlot` | The one component this crate adds to a client world: the entity's slot in `lactose-net-host`'s interpolation buffer, written by the hook from the staged spawn |
@@ -67,7 +67,7 @@ and its source is part of the boundary build ID.
 | | The client worlds at the server's tick | `SimulationBuilder::tick(accepted.tick)`, or on a re-join `World::set_tick` with `StagedInbox::reset` beside it, from `lactose-net-host`'s `JoinAccepted` |
 | `app` (server) | Register the gather and take its frame | `register_systems`, `setup`; `gather_state(&mut simulation)`, then `GatherState::take`, between runs, the frame to the packer |
 | | The relevance message on a region entering a client's set | `lactose-persist`'s `RegionRecords::from_export` over the `RegionExport`, then `to_relevance(stamp, mode, table)` (D129, D200); `with_digest` for a client that caches |
-| `app` (client, milestone 4) | The replicated world's hook | `ReplicatedHook::new(report)` into `SimulationBuilder::staged_state`, `report` logging what it is told |
+| `app` (client, milestone 4) | The replicated world's hook | `ReplicatedHook::new()` into `SimulationBuilder::staged_state` |
 | `lactose-net` (milestone 4) | Who an entity is sent to whole and exact, and what a predicted entity is sent as | `StagingFrame::claims`; `StagingFrame::binds`, the key of `StagedFrame::spawns`, with the prediction key as `StagedSpawn::origin` |
 | | What to state of a claimed entity's transient components | `StagingFrame::transient` from the gather, kept in the packer's mirror; `StagedFrame::transient` beside every claimed spawn and every claimed entity's exact rows ("Transient presence") |
 | | Resync and late join as one path | `StagedFrame::resync`, `full` |
@@ -214,16 +214,16 @@ move the mark. `app` orders another crate's exclusive system of `Pass::Gather` a
   else: it applies each move and each tombstone to the one entity named, never to what
   that entity owns ("One entity per entry" below). It writes replicated components alone:
   a component of a spawn, or a row, that the registry lacks or holds as unreplicated is a
-  defect of the sender, reported and skipped with the rest of the spawn applied (D141),
+  defect of the sender, logged and skipped with the rest of the spawn applied (D141),
   and it does not read `transient`. An entry that fails (a spawn into a region
-  the world has not loaded, a move or a decode the world refuses) is reported and skipped,
+  the world has not loaded, a move or a decode the world refuses) is logged and skipped,
   never returned as the hook's error: the frame is already popped, and the rest of it
-  applies. This crate writes no log, so the hook hands each entry it did not apply to the
-  function it was made with, as an `Unapplied` that says which frame, which entry and why;
-  whoever builds the world logs it, an entry left out for a later frame of the step below
-  warning and any other at warning. The function is told of the world and cannot reach it. A
-  frame never names a key both in `spawns` and in `despawns`, never names a tombstoned key
-  in `removed`, and never holds a row for a key it tombstones.
+  applies. The log is at target `net-api`, each line with the frame's tick and the entity's
+  key: at warn for a component that is not a replicated one and for an entry the world
+  refuses, and at debug for one left out for a later frame of the step, which is no fault.
+  Nothing reads it back: it orders, keys and hashes nothing. A frame never names a key both
+  in `spawns` and in `despawns`, never names a tombstoned key in `removed`, and never holds
+  a row for a key it tombstones.
 - A row whose entity does not exist. A spawn lost on the link costs nothing: the server
   holds nothing of the entity acknowledged, sends it whole again, and no row of it
   travels without its spawn. A row finds no entity only where a spawn that was staged was
@@ -330,14 +330,17 @@ move the mark. `app` orders another crate's exclusive system of `Pass::Gather` a
   every region's; a table or a mode changes none. With one frame a step the rule leaves
   nothing out. `StepChanges` is the rule, built once: `StepChanges::of` over the step's
   frames, then `left_out` when a hook reaches an entry, which answers with the region.
-  Both hooks call it. A left-out spawn binds nothing in the replicated world. The
-  prediction world's hook keeps it for a claimed entity as for a proxy, and an entry it
-  leaves out is no reconciliation fact either: a fact is compared, or kept, at a tick that
-  holds the region as the newer document placed it (`crates/predict/README.md`, "The
-  hook"). The rule asks for the step's frames and the world alone, so a step run again over
-  the same frames leaves out the same entries. `crates/net-host/tests/departures.rs` runs
-  each case over both worlds twice, a frame a step and every frame in one step, and holds
-  the two equal.
+  Both hooks call it. A left-out spawn binds nothing in the replicated world, and in the
+  prediction world only one whose entity is live, the player's own. The prediction world's
+  hook keeps it for a claimed entity as for a proxy, and an entry it leaves out is no
+  reconciliation fact either: a fact is compared, or kept, at a tick that holds the region
+  as the newer document placed it (`crates/predict/README.md`, "The hook"). The rule asks
+  for the step's frames and for where each entity resides when its entry is reached, so two
+  hooks need not leave out the same entries of one frame: the two worlds pop different
+  frames in a step and may hold an entity in different regions, and a step the predictor
+  runs again may find it where a correction put it. Each answer is right for the world it is
+  given. `crates/net-host/tests/departures.rs` runs each case over both worlds twice, a
+  frame a step and every frame in one step, and holds the two equal.
 - A region leaving a client's set is sent as `Irrelevant` beside a tombstone, at the tick
   it leaves, for every entity of the client's set residing in it (D121, the decision on
   region leave); a region that leaves before it opened to the client's packer is sent no
@@ -477,8 +480,8 @@ move the mark. `app` orders another crate's exclusive system of `Pass::Gather` a
   the newer
   frame's statement of an entity, drops the statement of an entity the newer frame
   despawned, takes a full newer frame's statements alone, and leaves a full frame with no
-  empty set (a full frame states an entity that has none by not stating it), so a merged
-  frame states what one gather over both windows would.
+  empty set (a full frame states an entity that has none by not stating it), so the
+  transient components a merged frame states are those one gather over both windows would.
 - Claims (D200). `StagingFrame::claims` says who has claimed what, by origin key, as the
   gather found `ClaimedBy`: the fact and no rule about it. `ClaimedBy` is derived and is in
   no row, so this is the only place a sender learns of a claim: `lactose-net`'s packer sends
@@ -505,10 +508,16 @@ move the mark. `app` orders another crate's exclusive system of `Pass::Gather` a
   That a game's rules never write one claim over another is that game's policy, and
   this does not rest on it. `merge` keeps the newer frame's statement of an entity, drops
   the statement of one the newer frame despawned, takes a full newer frame's statements
-  alone, and leaves a full frame with no `None`. A merged frame may state an entity whose
-  claim went and came back between two gathers, which one gather over both windows would
-  leave unstated; it states the claim the entity has. Claims are keyed by origin key and
-  the same under every chunk layout. A frame that holds a claim alone is not empty.
+  alone, and leaves a full frame with no `None`. So a merged frame does not always state the
+  claims one gather over both windows would, in either direction. It may state an entity
+  whose claim went and came back between two gathers, which one gather leaves unstated: it
+  states the claim the entity has. And it may leave unstated an entity that was claimed, was
+  despawned in the first window and was spawned again unclaimed in the second, for which one
+  gather states `None`: the log it carries spawned the entity, and an entity the log spawned
+  and no statement names is unclaimed. A reader that folds the log's spawns before the
+  statements ends with the same claims either way, and one that takes a statement for a
+  change must bear an equal one. Claims are keyed by origin key and the same under every
+  chunk layout. A frame that holds a claim alone is not empty.
 - Binds (D200). `StagingFrame::binds` is the `NetId` the server bound to each entity whose
   origin key is `Predicted`. A full frame states every such entity live at the gather; an
   incremental frame those the structural log spawned since the cursor. A bind never changes
@@ -664,11 +673,11 @@ tombstones through `World::move_alone_to_region` and `World::despawn_alone`.
 | `a_released_item_survives_its_former_owners_tombstone` | A `Client` world loads a region document in which an item is `OwnedBy` an owner. The server then releases the item, which no frame carries, and destroys the owner: one frame, one tombstone, the owner's. After the step the owner is gone and the item is live in its region with every component the document gave it, its `OwnedBy` as written; the server's next row of the item is written. With `World::despawn` in the hook the item is gone and the row skipped, which is the failure the test names | `staged.rs` |
 | `a_released_item_stays_when_its_former_owner_moves` | The same document; the frame moves the owner to another loaded region. The owner resides there and the item where it was; a later frame's move of the item moves it | `staged.rs` |
 | `every_entity_of_a_destroyed_tree_leaves_by_its_own_tombstone` | An owner and what it owns, both destroyed on the server, their tombstones in two frames: the owned entity is live between them, its owner not, and gone after its own; the structural log holds one `Despawned` entry for each | `staged.rs` |
-| `the_hook_writes_replicated_components_alone` | A spawn that carries, beside its replicated components, a derived one and an unreplicated transient one as values gives the row neither, reports both and applies the rest; a row of an unreplicated component is skipped; a frame's `transient` statements change nothing in a `Client` world | `staged.rs` |
+| `the_hook_writes_replicated_components_alone` | A spawn that carries, beside its replicated components, a derived one and an unreplicated transient one as values gives the row neither, logs both and applies the rest; a row of an unreplicated component is skipped; a frame's `transient` statements change nothing in a `Client` world | `staged.rs` |
 | `a_statement_is_part_of_a_frame` | Two frames that differ in one statement are unequal; a frame that holds a statement alone is not empty | `staged.rs` |
 | `the_gather_states_what_it_spawned_and_what_changed` | Under every layout and with one and several workers, equal frames: an incremental gather states an entity spawned in its window that has such a component, with its set, and states nothing of one spawned without any; it restates an entity that gained or lost one (the empty set after the last), states nothing of an entity whose rows alone changed, and never names a replicated, persistent or derived component; an entity spawned and despawned in one window is not stated, and one despawned and spawned again without any leaves no statement | `gather.rs` |
 | `a_full_gather_states_every_entity_that_has_one` | After a stale mark: every entity with an unreplicated transient component is stated with its set, and no other entity | `gather.rs` |
-| `a_merged_frame_states_what_one_gather_would` | Two frames not taken: the newer statement of an entity wins, the statement of an entity the newer frame despawned is gone, a full newer frame's statements stand alone, an empty set merged into a full frame leaves no statement, and the result equals one gather over both windows | `gather.rs` |
+| `a_merged_frame_states_what_one_gather_would` | Two frames not taken: the newer statement of an entity wins, the statement of an entity the newer frame despawned is gone, a full newer frame's statements stand alone, an empty set merged into a full frame leaves no statement, and the result, in a scene without claims, equals one gather over both windows | `gather.rs` |
 
 ## Proof for D200
 
@@ -681,12 +690,13 @@ and through a re-simulation in `crates/predict/tests/steps.rs`, the late failure
 | Test | What it holds | File |
 |---|---|---|
 | `a_full_frame_a_leave_and_a_return_leave_the_same_rows_in_one_step_as_in_three` | A full frame places an entity in a region, the region leaves with it, and returns from a newer document that lacks it: a client that pops the three in one step holds what a client that pops one a step holds | `hook.rs` |
-| `every_entry_a_later_frame_of_the_step_unmakes_is_left_out` | A spawn, a move, a removal, a row and a tombstone of an earlier frame, each left out and each reported with the region that decided it, the document's entity as the document placed it | `hook.rs` |
+| `every_entry_a_later_frame_of_the_step_unmakes_is_left_out` | A spawn, a move, a removal, a row and a tombstone of an earlier frame, each left out and each logged with the region that decided it, the document's entity as the document placed it | `hook.rs` |
 | `a_left_out_spawn_binds_nothing` | The alias of a predicted key is not made for an entity that did not enter | `hook.rs` |
 | `a_mode_or_an_earlier_change_leaves_nothing_out`, `the_rule_names_the_region_a_later_frame_changes` | `StepChanges` alone: a table, a mode, a change of the same frame and a change of an earlier one leave nothing out; a later `Relevant`, `Irrelevant` or full frame does, by the region an entry names or the one its entity resides in | `hook.rs` |
 | `every_claim_is_stated_at_the_gather_after_it_whoever_wrote_it` | A claim made, written over another player's and withdrawn, by an exclusive system, by a command and by the session applier, each stated by the gather that follows it, with no row and no log entry of it; an entity despawned and spawned again claimed; the binds beside them; equal frames under every layout and with one and four workers | `claims.rs` |
 | `a_reader_of_the_frames_knows_every_claim_whatever_frames_were_merged` | A reader that folds the frames as this file states holds exactly the world's claims at every frame it takes, whichever frames were left to merge | `claims.rs` |
 | `a_merge_keeps_the_newer_statement_of_each_entity`, `a_claim_or_a_bind_alone_makes_a_frame_that_is_not_empty` | The merge by hand: the newer statement kept, a despawned entity's claim and bind gone, a full newer frame's alone, no `None` in a full frame | `claims.rs` |
+| `no_bind_is_stated_of_an_entity_whose_region_has_unloaded` | An entity spawned under a predicted key whose region unloads before the gather: the world keeps the bind and the log holds the spawn, and the frame states no bind | `claims.rs` |
 | `no_system_reaches_the_gathers_state`, `another_crates_pass_system_is_ordered_against_the_gather_by_its_set` | A system that names `GatherState` is refused at `build` in every kind; `sets::GATHER` orders another crate's pass system before or after the gather | `registration.rs` |
 | `a_scene_replicated_to_a_client` | Under SOUR, and beside what the row above says of it: the packer learns of every claim and bind from the gathered frames alone, a claim written over another among them; the world's hash and each region's are the same before the passes, after them and after passes that follow no tick (D152) | `sour.rs` |
 | `cost_of_reading_every_claim` | Ignored, run by hand: the figure "The gather" gives | `cost.rs` |
