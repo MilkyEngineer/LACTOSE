@@ -162,6 +162,18 @@ fn travel(cmd: Commands, input: &PlayerInput) {
     }
 }
 
+/// Takes the cooked entity to [`REGION`] while the player moves forward and to
+/// [`TRAVEL_REGION`] while it moves back: one that crosses alone, and by a sample whose
+/// substitute crosses again.
+#[system(name = "test::carry", worlds = [server, prediction])]
+fn carry(cmd: Commands, input: &PlayerInput) {
+    match input.movement.y {
+        1.. => cmd.move_to_region(cooked_key(), REGION),
+        0 => {}
+        _ => cmd.move_to_region(cooked_key(), TRAVEL_REGION),
+    }
+}
+
 /// The owner of `Trail` gives it to a row that lacks it, with the value the cache holds for
 /// the row as it is: no `writes = [Trail]`, which the schedule refuses beside `Without`.
 #[system(name = "test::add_trail", worlds = [server, prediction])]
@@ -225,6 +237,7 @@ pub fn register_game(registration: &mut Registration) {
         .add(&THROW)
         .add(&KICK)
         .add(&TRAVEL)
+        .add(&CARRY)
         .add(&BRACE);
     registration.stage(Stage::Post).add(&ADD_TRAIL).add(&TRAIL).add(&CHIRP);
     registration.pass(Pass::Extract).add(&EXTRACT);
@@ -306,6 +319,13 @@ pub fn press(action: Action) -> PlayerInput {
 /// Standing, with `Interact` pressed: the kick of key 5 into [`OTHER_REGION`].
 pub fn kicking() -> PlayerInput {
     press(Action::Interact)
+}
+
+/// Taking the cooked entity to [`REGION`], or to [`TRAVEL_REGION`].
+pub fn carrying(region: RegionId) -> PlayerInput {
+    let mut sample = PlayerInput::IDLE;
+    sample.movement.y = if region == REGION { 1 } else { -1 };
+    sample
 }
 
 /// Moving by `x` with `Jump` held, and pressed on this sample if `pressed`.

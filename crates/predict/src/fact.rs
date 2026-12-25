@@ -57,8 +57,9 @@ pub(crate) enum Fact {
     },
     /// The entity is gone. `claimed` is whether the hook found it claimed for the local
     /// player or, once the fact is resolved, the predictor knew it so. `raised` is whether a
-    /// later frame of the step that popped the tombstone raised it again as a proxy: that
-    /// step's own slot then holds the proxy, and the tombstone is not compared there
+    /// later frame of the step that popped the tombstone raised it again as a proxy, or
+    /// brought the document for which the step left the tombstone out: that step's own slot
+    /// then holds what the server has now, and the tombstone is not compared there
     /// (`State::keep`). Written there it would despawn what the server has sent and will not
     /// send again, with no replay of the spawn to follow.
     Destroyed { key: StableKey, claimed: bool, raised: bool },

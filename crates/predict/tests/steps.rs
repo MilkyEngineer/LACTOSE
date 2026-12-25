@@ -348,6 +348,33 @@ fn a_correction_where_a_full_frame_restarted_the_ring_keeps_what_the_step_raised
     }
 }
 
+/// The same with the entity's return in the document `R` comes back from: the step leaves the
+/// tombstone out for it, and the slot holds the document's entity, which a correction there
+/// must not take.
+#[test]
+fn a_correction_where_a_full_frame_restarted_the_ring_keeps_what_a_document_placed() {
+    for corrected in [false, true] {
+        let build = |client: &mut Client| {
+            let mut full = join_frame(Tick(15));
+            for region in [REGION, R] {
+                full.regions.insert(region, client.empty(region, Tick(15)));
+            }
+            spawn_it(&mut full, true, 1);
+            let [mut leave, back] = leave_and_return(client, vec![cooked_row()]);
+            if corrected {
+                let cart = claimed(REGION, vec![data(at(60, 0)), data(Health(10))]);
+                leave.spawns.insert(net(2), cart);
+            }
+            vec![full, leave, back]
+        };
+        let (client, _) = one_step_leaves_what_three_do(None, &build, &nothing);
+        let placed = (R, Some(at(7, 7)), Some(Health(7)), None);
+        assert_eq!(client.held().get(&it()), Some(&placed), "corrected: {corrected}");
+        let cart_at = if corrected { at(60, 0) } else { at(50, 0) };
+        assert_eq!(client.rig.position(cart()), Some(cart_at), "corrected: {corrected}");
+    }
+}
+
 /// One thing a frame states of an entity the server has claimed for the player.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Stated {
@@ -728,8 +755,8 @@ fn a_replay_ends_an_entity_claimed_and_destroyed_that_a_document_placed() {
 
 /// A claim kept at the step that loaded its region, which a later step takes away and loads
 /// again from a document that places the entity as a proxy. The step leaves the claimed one's
-/// tombstone out, so the kept facts end with no release or tombstone; the replay of the step
-/// ends the region they are kept in, and the entity with it.
+/// tombstone out; the replay of the step ends the region the claim is kept in, and the entity
+/// with it.
 #[test]
 fn a_kept_claim_ends_with_its_region_where_the_step_left_its_tombstone_out() {
     for clumped in [false, true] {
@@ -757,6 +784,136 @@ fn a_kept_claim_ends_with_its_region_where_the_step_left_its_tombstone_out() {
         exact(&mut own, me(), &at(5, 0));
         client.rig.push(own);
         assert_eq!(client.step().resimulated, 25 - 18);
+        assert_eq!(client.held().get(&it()), Some(&placed), "clumped: {clumped}");
+    }
+}
+
+/// A client whose player has [`it`] claimed in `region`, which its step 21 loaded; the claim,
+/// of 18, is kept at step 22, which popped it.
+fn kept_in(region: RegionId) -> Client {
+    let mut client = Client { rig: Rig::joined(), baselines: BTreeMap::new() };
+    client.step_to(20);
+    let mut entry = StagedFrame::new(Tick(17));
+    entry.regions.insert(region, client.empty(region, Tick(17)));
+    client.rig.push(entry);
+    client.step();
+    let mut claim = StagedFrame::new(Tick(18));
+    let StableKey::Net(net) = it() else { panic!("a NetId") };
+    claim.spawns.insert(net, claimed(region, components(1)));
+    client.rig.push(claim);
+    client.step();
+    assert_eq!(client.held()[&it()], (region, Some(at(1, 0)), Some(Health(1)), Some(PLAYER)));
+    client
+}
+
+/// The player's entity crosses into `R` by the client's input a tick before the server's
+/// does, while `R` leaves the client's relevance: its tombstone names `R`, which returns from
+/// a document that has the entity, the player's no longer. One step pops the three frames,
+/// finds the entity where the document placed it, and leaves the tombstone out. The claim is
+/// kept at an earlier step, of a region that never left, and ends with the tombstone.
+#[test]
+fn a_tombstone_the_step_left_out_ends_what_is_kept_of_the_entity_in_another_region() {
+    const FIRST: RegionId = RegionId(4);
+    for undone in [false, true] {
+        for clumped in [false, true] {
+            let what = format!("the crossing undone: {undone}, clumped: {clumped}");
+            let mut client = kept_in(FIRST);
+            let mut other = StagedFrame::new(Tick(19));
+            other.regions.insert(R, client.empty(R, Tick(19)));
+            client.rig.push(other);
+            client.step();
+            client.step_with(carrying(R));
+            assert_eq!(client.rig.world().region_of(it()), Some(R), "{what}: crossed");
+            let mut leave = StagedFrame::new(Tick(20));
+            leave.regions.insert(R, RegionChange::Irrelevant);
+            let mut gone = StagedFrame::new(Tick(21));
+            gone.despawns.insert(it(), left(21));
+            let mut back = StagedFrame::new(Tick(22));
+            client.relevant(&mut back, vec![cooked_row()]);
+            for frame in [leave, gone, back] {
+                client.rig.push(frame);
+                if !clumped {
+                    client.step();
+                }
+            }
+            client.step_to(27);
+            let placed = (R, Some(at(7, 7)), Some(Health(7)), None);
+            assert_eq!(client.held().get(&it()), Some(&placed), "{what}");
+            // The server ran 24, the crossing's tick, with another sample, or states a row
+            // there: a correction the entity's replay to the reload starts from.
+            let mut told = StagedFrame::new(Tick(24));
+            if undone {
+                told.substituted.insert(Tick(24));
+            }
+            exact(&mut told, me(), &at(5, 0));
+            client.rig.push(told);
+            assert!(client.step().resimulated > 0, "{what}");
+            client.step_to(60);
+            assert_eq!(client.held().get(&it()), Some(&placed), "{what}");
+        }
+    }
+}
+
+/// A document for a region the client holds, which no server sends: the step refuses it, and
+/// so finds the entity its other frame destroyed in the region that document would replace.
+/// The entity ends all the same.
+#[test]
+fn a_tombstone_left_out_for_a_document_the_step_refused_ends_its_entity() {
+    const FIRST: RegionId = RegionId(4);
+    for clumped in [false, true] {
+        let mut client = kept_in(FIRST);
+        let mut dead = StagedFrame::new(Tick(19));
+        let cause = TombstoneCause::Destroyed;
+        dead.despawns.insert(it(), Tombstone { region: FIRST, tick: Tick(19), cause });
+        let mut again = StagedFrame::new(Tick(20));
+        again.regions.insert(FIRST, client.empty(FIRST, Tick(20)));
+        for frame in [dead, again] {
+            client.rig.push(frame);
+            if !clumped {
+                client.step();
+            }
+        }
+        client.step_to(24);
+        assert_eq!(client.held().get(&it()), None, "clumped: {clumped}");
+        client.step_to(60);
+        assert_eq!(client.held().get(&it()), None, "clumped: {clumped}");
+    }
+}
+
+/// The region a claim is kept in leaves and returns in one step, whose document has the
+/// entity, so the tombstone is left out. The client had taken the entity out of the region
+/// and back; the server ran the way back with another sample, so the corrected entity is
+/// elsewhere when the region ends, and does not end with it. It ends with its tombstone, or
+/// the replayed step refuses the document for an entity that still lives.
+#[test]
+fn a_kept_claim_ends_though_a_correction_takes_the_entity_out_of_its_region_first() {
+    for clumped in [false, true] {
+        let mut client = kept_in(R);
+        client.step_with(carrying(REGION));
+        client.step_with(carrying(R));
+        assert_eq!(client.rig.world().region_of(it()), Some(R));
+        let mut leave = StagedFrame::new(Tick(19));
+        leave.regions.insert(R, RegionChange::Irrelevant);
+        leave.despawns.insert(it(), left(19));
+        let mut back = StagedFrame::new(Tick(20));
+        client.relevant(&mut back, vec![cooked_row()]);
+        for frame in [leave, back] {
+            client.rig.push(frame);
+            if !clumped {
+                client.step();
+            }
+        }
+        client.step_to(27);
+        let placed = (R, Some(at(7, 7)), Some(Health(7)), None);
+        assert_eq!(client.held().get(&it()), Some(&placed), "clumped: {clumped}");
+        // The sample of 24 is that of 23 again: the entity stays where 23 took it.
+        let mut told = StagedFrame::new(Tick(24));
+        told.substituted.insert(Tick(24));
+        client.rig.push(told);
+        assert_eq!(client.step().resimulated, 28 - 23, "clumped: {clumped}");
+        assert_eq!(client.held().get(&it()), Some(&placed), "clumped: {clumped}");
+        assert!(client.rig.world().region(R).is_some(), "clumped: {clumped}");
+        client.step_to(60);
         assert_eq!(client.held().get(&it()), Some(&placed), "clumped: {clumped}");
     }
 }

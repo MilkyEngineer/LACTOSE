@@ -113,6 +113,11 @@ impl State {
     /// nothing claimed (a claim it left out, an entity the prediction world despawned too
     /// early), and a tombstone ends the claim of one it found a proxy. Else a removal behind
     /// the release would be written over the proxy.
+    ///
+    /// A tombstone of an entity the map knows that the hook told no fact of is one its step
+    /// left out: what the server ended stood in the ticks before the step all the same, and
+    /// may be kept there. It is a fact as one of a `raised` entity is: what the step's own slot
+    /// holds, if anything, is of the document a later frame of the step brought.
     fn resolve(&mut self, frame: &StagedFrame, facts: Vec<Fact>) -> Vec<Resolved> {
         let known = &mut self.known;
         let released = |key| {
@@ -130,7 +135,7 @@ impl State {
                 components: spawn.components.clone(),
             })
             .collect();
-        let resolved = unseen
+        let mut resolved: Vec<Resolved> = unseen
             .into_iter()
             .chain(facts)
             .filter_map(|fact| {
@@ -139,8 +144,12 @@ impl State {
                 Some(resolved)
             })
             .collect();
-        for key in frame.despawns.keys() {
-            known.remove(key);
+        for &key in frame.despawns.keys() {
+            // One the hook told a fact of was learned above, and is known no longer.
+            if known.remove(&key).is_some() {
+                let fact = Fact::Destroyed { key, claimed: true, raised: true };
+                resolved.push(Resolved { fact, region: None });
+            }
         }
         resolved
     }
@@ -316,34 +325,30 @@ impl State {
             }
         }
         debug_assert_eq!(
-            self.still_claims(tick, applied),
+            self.still_claims(tick),
             None,
             "what is kept of an entity the server no longer has claimed ends with its end"
         );
     }
 
     /// An entity whose kept facts break their rule (`README.md`, "Reconciliation"), if any,
-    /// after a frame compared at `tick` and popped at `applied` was classified: the server's
-    /// frames have it claimed no longer, yet the newest fact kept of it at `tick` or later is
-    /// no release or tombstone, nor did a later step end the region that fact names. A rollback
-    /// of a later call would write the fact, and nothing would end what it states.
-    fn still_claims(&self, tick: Tick, applied: Tick) -> Option<StableKey> {
-        let mut newest: BTreeMap<StableKey, (Tick, &Resolved)> = BTreeMap::new();
+    /// after a frame compared at `tick` was classified: the server's frames have it claimed no
+    /// longer, yet the newest fact kept of it at `tick` or later is no release or tombstone. A
+    /// rollback of a later call would write the fact, and nothing would end what it states.
+    fn still_claims(&self, tick: Tick) -> Option<StableKey> {
+        let mut newest: BTreeMap<StableKey, (Tick, &Fact)> = BTreeMap::new();
         for (&at, kept) in self.kept.iter().filter(|&(&at, _)| !before(at, tick)) {
             for resolved in kept {
-                let entry = newest.entry(resolved.fact.key()).or_insert((at, resolved));
+                let entry = newest.entry(resolved.fact.key()).or_insert((at, &resolved.fact));
                 if !before(at, entry.0) {
-                    *entry = (at, resolved);
+                    *entry = (at, &resolved.fact);
                 }
             }
         }
-        let ended = |at, resolved: &Resolved| match &resolved.fact {
-            Fact::Released { .. } | Fact::Destroyed { .. } => true,
-            _ => resolved.region.is_some_and(|region| self.ring.ended_since(at, applied, region)),
-        };
+        let ends = |fact: &Fact| matches!(fact, Fact::Released { .. } | Fact::Destroyed { .. });
         newest
             .into_iter()
-            .find(|&(key, (at, resolved))| !self.known.contains_key(&key) && !ended(at, resolved))
+            .find(|&(key, (_, fact))| !self.known.contains_key(&key) && !ends(fact))
             .map(|(key, _)| key)
     }
 
