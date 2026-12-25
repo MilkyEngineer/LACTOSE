@@ -2,7 +2,7 @@
 //!
 //! Run with `cargo test -p lactose-net-host --features loom --release`. Every model calls
 //! the functions the buffer ships, `seqlock::Slot`'s `reset`, `push` and `read`, over loom's
-//! atomics, at a ring of two states of two words rather than the buffer's eight of eight:
+//! atomics, at a ring of two states of two words rather than the buffer's eight of nine:
 //! the functions are the same, and loom branches on every word a read loads. Every model
 //! lists the slot's contents after each of its writes, and every read must equal one of them,
 //! no older than the reader's previous read. No two states the writer pushes share a word, so

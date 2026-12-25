@@ -1,5 +1,7 @@
 //! The interpolation buffer (README, "The interpolation buffer"): the sampling cases,
-//! bracketed, held at either end and around a teleport, missing; the ring's keep-newest
+//! bracketed, held at either end and around a teleport, missing; the phase, blended
+//! forward between two states of the same thing and not at all across a change of what
+//! it is of; the ring's keep-newest
 //! rule, independent of arrival order; slot allocation and staleness; and a stress test of
 //! the sequence lock, one writer and three readers, in which every sample must be a state
 //! that was pushed, checked by words derived from one counter. `interpolation_alloc.rs`
@@ -15,8 +17,8 @@ use lactose_math::{Quat, Scalar, Vec3};
 use lactose_net_api::InterpolationSlot;
 use lactose_net_host::InterpolationBuffer;
 use lactose_net_host::interpolation::{
-    InterpolationReader, InterpolationWriter, PresentationTime, ReceivedState, RemoteSample,
-    STATES_PER_SLOT, SampleStatus,
+    InterpolationReader, InterpolationWriter, PresentationTime, ReceivedPhase, ReceivedState,
+    RemoteSample, STATES_PER_SLOT, SampleStatus,
 };
 
 fn s(value: f64) -> Scalar {
@@ -29,6 +31,7 @@ fn state(tick: u32, x: f64) -> ReceivedState {
         teleported: Tick(0),
         position: Vec3::new(s(x), s(-x), s(0.5)),
         rotation: Quat::from_rotation_z(s(x / 100.0)),
+        phase: ReceivedPhase::NONE,
     }
 }
 
@@ -37,7 +40,12 @@ fn at(tick: u32, fraction: u16) -> PresentationTime {
 }
 
 fn held(state: &ReceivedState) -> RemoteSample {
-    RemoteSample { status: SampleStatus::Held, position: state.position, rotation: state.rotation }
+    RemoteSample {
+        status: SampleStatus::Held,
+        position: state.position,
+        rotation: state.rotation,
+        phase: state.phase,
+    }
 }
 
 fn buffer(capacity: u32) -> (InterpolationWriter, InterpolationReader) {
@@ -86,6 +94,55 @@ fn outside_the_states_the_sample_holds_the_nearest() {
     assert_eq!(reader.sample(lone, at(2, 0)), held(&states[1]));
     assert_eq!(reader.sample(lone, at(14, 0)), held(&states[1]));
     assert_eq!(reader.sample(lone, at(99, 0)), held(&states[1]));
+}
+
+fn phased(tick: u32, of: u32, phase: u32) -> ReceivedState {
+    ReceivedState { phase: ReceivedPhase { of, phase }, ..state(tick, 0.0) }
+}
+
+#[test]
+fn a_phase_blends_forward_between_two_states_of_the_same_thing() {
+    let (mut writer, reader) = buffer(4);
+    let slot = writer.allocate().unwrap();
+    writer.push(slot, phased(10, 7, 0x1000_0000)).unwrap();
+    writer.push(slot, phased(14, 7, 0x3000_0000)).unwrap();
+    let sample = reader.sample(slot, at(12, 0));
+    assert_eq!(sample.status, SampleStatus::Interpolated);
+    assert_eq!(sample.phase, ReceivedPhase { of: 7, phase: 0x2000_0000 });
+    let part = reader.sample(slot, at(11, 32_768)).phase;
+    assert_eq!(part.phase, 0x1000_0000 + 0x2000_0000 / 8 * 3, "three eighths of the way");
+    let newest = ReceivedPhase { of: 7, phase: 0x3000_0000 };
+    assert_eq!(reader.sample(slot, at(20, 0)).phase, newest, "held with the transform");
+
+    // Across the wrap the advance is forward and less than one cycle.
+    let wrapping = writer.allocate().unwrap();
+    writer.push(wrapping, phased(10, 7, 0xF000_0000)).unwrap();
+    writer.push(wrapping, phased(14, 7, 0x1000_0000)).unwrap();
+    assert_eq!(reader.sample(wrapping, at(11, 0)).phase.phase, 0xF800_0000);
+    assert_eq!(reader.sample(wrapping, at(12, 0)).phase.phase, 0);
+    assert_eq!(reader.sample(wrapping, at(13, 0)).phase.phase, 0x0800_0000);
+}
+
+#[test]
+fn nothing_blends_across_a_change_of_what_a_phase_is_of() {
+    let (mut writer, reader) = buffer(4);
+    let slot = writer.allocate().unwrap();
+    let earlier = ReceivedPhase { of: 7, phase: 0x4000_0000 };
+    let later = ReceivedPhase { of: 8, phase: 0x0100_0000 };
+    writer.push(slot, phased(10, earlier.of, earlier.phase)).unwrap();
+    writer.push(slot, phased(14, later.of, later.phase)).unwrap();
+    for time in [at(10, 0), at(12, 0), at(13, 65_535)] {
+        let sample = reader.sample(slot, time);
+        assert_eq!(sample.status, SampleStatus::Interpolated, "the transform still blends");
+        assert_eq!(sample.phase, earlier, "{time:?}");
+    }
+    assert_eq!(reader.sample(slot, at(14, 0)).phase, later);
+
+    let from = ReceivedPhase { of: 1, phase: 10 };
+    let to = ReceivedPhase { of: 1, phase: 30 };
+    assert_eq!(from.toward(to, 1, 2), ReceivedPhase { of: 1, phase: 20 });
+    assert_eq!(from.toward(to, 0, 0), from, "no span");
+    assert_eq!(from.toward(ReceivedPhase::NONE, 1, 2), from, "an entity with no phase");
 }
 
 #[test]
@@ -215,8 +272,8 @@ fn a_batch_is_the_sample_of_each_slot() {
     assert_eq!(batch[4], RemoteSample::MISSING);
     assert_eq!(reader.retried_reads(), 0, "no write overlapped a read on this thread");
     assert!(
-        reader.bytes() >= 8 * STATES_PER_SLOT * 8 * 8,
-        "eight slots of eight states of eight words"
+        reader.bytes() >= 8 * STATES_PER_SLOT * 9 * 8,
+        "eight slots of eight states of nine words"
     );
 }
 
@@ -234,15 +291,23 @@ fn checked(counter: u64) -> ReceivedState {
         teleported: Tick(0),
         position: Vec3::new(Scalar::from_i64(c), word(7), word(13)),
         rotation: Quat::new(word(17), word(19), word(23), word(29)),
+        phase: ReceivedPhase { of: part(counter, 31), phase: part(counter, 37) },
     }
 }
 
-/// Whether a held sample is exactly one pushed state.
+/// A word of the phase at `counter`.
+fn part(counter: u64, k: u64) -> u32 {
+    u32::try_from(counter.wrapping_mul(k) % 1_000_003).expect("below 2^32")
+}
+
+/// Whether a held sample is exactly one pushed state, its phase word included.
 fn is_pushed(sample: &RemoteSample) -> bool {
     let counter = sample.position.x.to_i64();
     let Ok(counter) = u64::try_from(counter) else { return false };
     let state = checked(counter);
-    sample.position == state.position && sample.rotation == state.rotation
+    sample.position == state.position
+        && sample.rotation == state.rotation
+        && sample.phase == state.phase
 }
 
 /// One writer pushing `pushes` states round four slots, reallocating one every

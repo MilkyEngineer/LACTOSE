@@ -34,7 +34,7 @@
 //! use lactose_math::{Quat, Scalar, Vec3};
 //! use lactose_net_host::InterpolationBuffer;
 //! use lactose_net_host::interpolation::{
-//!     PresentationTime, ReceivedState, RemoteSample, SampleStatus,
+//!     PresentationTime, ReceivedPhase, ReceivedState, RemoteSample, SampleStatus,
 //! };
 //!
 //! // The network thread keeps the writer; the presentation schedule holds a reader and
@@ -44,7 +44,7 @@
 //! for (tick, x) in [(10, 0), (12, 2)] {
 //!     let position = Vec3::new(Scalar::from_i32(x), Scalar::ZERO, Scalar::ZERO);
 //!     let state =
-//!         ReceivedState { tick: Tick(tick), teleported: Tick(0), position, rotation: Quat::IDENTITY };
+//!         ReceivedState { tick: Tick(tick), teleported: Tick(0), position, rotation: Quat::IDENTITY, phase: ReceivedPhase::NONE };
 //!     writer.push(slot, state)?;
 //! }
 //! let mut samples = [RemoteSample::MISSING; 1];
@@ -57,6 +57,7 @@
 #![forbid(unsafe_code)]
 
 pub mod clock;
+pub mod conformance;
 pub mod handshake;
 pub mod interest;
 pub mod interpolation;
@@ -65,6 +66,7 @@ pub mod packet;
 pub mod quant;
 mod seqlock;
 pub mod transport;
+pub mod wire;
 
 #[cfg(all(test, feature = "loom"))]
 mod models;
@@ -90,6 +92,7 @@ const _: () = {
     const fn plain<T: Pod + Send + Sync + 'static>() {}
 
     send_sync::<interest::ClientInterest>();
+    send_sync::<interest::RegionInterest>();
     send_sync::<packet::ConnectionHandles>();
     send_sync::<packet::PacketRing>();
     send_sync::<interpolation::InterpolationBuffer>();
@@ -100,6 +103,8 @@ const _: () = {
     send_sync::<transport::Datagram>();
     send_sync::<transport::TransportEvent>();
     send_sync::<message::JoinAccepted>();
+    send_sync::<message::EndReason>();
+    send_sync::<transport::PlayerKey>();
     send::<dyn transport::Transport>();
 
     plain::<handshake::Handshake>();
@@ -119,4 +124,17 @@ const _: () = {
     assert!(clock::MAX_RATE_ADJUST_THOUSANDTHS == 30);
     assert!(packet::AckField::WINDOW == 32);
     assert!(packet::EntityHandle::NONE.is_none());
+    assert!(wire::MAX_ENTITIES_PER_CLIENT <= packet::EntityHandle::CAPACITY);
+    assert!(
+        wire::FRAGMENT_HEADER_BYTES + wire::FRAGMENT_PAYLOAD_BYTES == transport::MAX_DATAGRAM_BYTES
+    );
+    assert!(wire::HELLO_BYTES >= wire::COOKIE_REPLY_BYTES);
+    assert!(
+        wire::CONNECT_BYTES_MAX <= transport::MAX_DATAGRAM_BYTES + wire::TRANSPORT_HEADROOM_BYTES
+    );
+    assert!(wire::MAX_MESSAGE_BYTES <= wire::MAX_REASSEMBLY_BYTES);
+    assert!(wire::MAX_MESSAGE_BYTES <= wire::MAX_EXPANDED_MESSAGE_BYTES);
+    assert!(wire::MAX_MESSAGES_IN_FLIGHT < 1 << 14);
+    assert!(transport::CONNECTION_TIMEOUT.as_secs() > 5);
+    assert!(wire::PARTIAL_MESSAGE_SECONDS > transport::CONNECTION_TIMEOUT.as_secs());
 };

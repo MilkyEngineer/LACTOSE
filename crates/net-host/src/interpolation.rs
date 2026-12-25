@@ -22,8 +22,49 @@ pub const STATES_PER_SLOT: usize = 8;
 
 /// The words one state occupies: the tick and the teleport tick packed in one, then three
 /// for the position and four for the rotation, each scalar as its canonical bits widened
-/// to 64.
-const STATE_WORDS: usize = 8;
+/// to 64, then the phase and what it is of packed in one.
+const STATE_WORDS: usize = 9;
+
+/// A cyclic phase a received state carries beside its transform, and what it is a phase
+/// of: for an animated entity, how far through its clip it is. This crate names no
+/// component of another crate, so both words are the network thread's to fill from the
+/// entity's rows, by a parameter `lactose-net` is given; an entity with nothing cyclic
+/// carries [`ReceivedPhase::NONE`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct ReceivedPhase {
+    /// What the phase is of, opaque here: two states blend their phases only if these are
+    /// equal. For an animation, a value that changes whenever the clip does.
+    pub of: u32,
+    /// The phase, in 2^32 units a cycle, wrapping.
+    pub phase: u32,
+}
+
+impl ReceivedPhase {
+    /// No phase.
+    pub const NONE: Self = Self { of: 0, phase: 0 };
+
+    /// The phase `elapsed` of the way through `span` from `self` to `later`, both in the
+    /// same unit and `elapsed` below `span`: the advance from one to the other is taken
+    /// forward and as less than one cycle, in integers, so the result depends on no
+    /// float. `self` if the two are not phases of the same thing: nothing blends across a
+    /// change of what is playing.
+    ///
+    /// The limit: two states a whole cycle or more apart blend as if less than one cycle
+    /// had passed, since the phase alone cannot say how many. So a cycle shorter than the
+    /// gap between two states of one entity plays at a wrong rate between them, and an
+    /// entity whose states arrive a second apart (a crowd under milestone 4's budget)
+    /// shows any cycle of a second or less so. Presentation that needs such a cycle right
+    /// advances it by its own clock and takes the received phase as a correction.
+    #[must_use]
+    pub const fn toward(self, later: Self, elapsed: u64, span: u64) -> Self {
+        if self.of != later.of || span == 0 {
+            return self;
+        }
+        let advance = later.phase.wrapping_sub(self.phase) as u128;
+        let part = (advance * elapsed as u128 / span as u128) as u32;
+        Self { of: self.of, phase: self.phase.wrapping_add(part) }
+    }
+}
 
 /// One received state of one remote entity, in world space: the network thread
 /// dequantises the wire position, adds the region origin and hands this to the writer.
@@ -41,6 +82,8 @@ pub struct ReceivedState {
     pub position: Vec3,
     /// The rotation, a unit quaternion.
     pub rotation: Quat,
+    /// The cyclic phase of the same tick, [`ReceivedPhase::NONE`] for an entity with none.
+    pub phase: ReceivedPhase,
 }
 
 /// A point in server time to sample at: a tick and a fraction of the way to the next, in
@@ -77,12 +120,21 @@ pub struct RemoteSample {
     pub position: Vec3,
     /// The rotation; `Quat::IDENTITY` when missing.
     pub rotation: Quat,
+    /// The phase; [`ReceivedPhase::NONE`] when missing. Blended forward between two
+    /// states that are phases of the same thing ([`ReceivedPhase::toward`]); otherwise,
+    /// and wherever the transform is held, the phase of the state held, or of the earlier
+    /// of the two.
+    pub phase: ReceivedPhase,
 }
 
 impl RemoteSample {
     /// The sample of a slot with nothing in it.
-    pub const MISSING: Self =
-        Self { status: SampleStatus::Missing, position: Vec3::ZERO, rotation: Quat::IDENTITY };
+    pub const MISSING: Self = Self {
+        status: SampleStatus::Missing,
+        position: Vec3::ZERO,
+        rotation: Quat::IDENTITY,
+        phase: ReceivedPhase::NONE,
+    };
 }
 
 /// One slot: a sequence lock over the ring of the [`STATES_PER_SLOT`] newest states, every
@@ -96,6 +148,7 @@ const EMPTY_STATE: ReceivedState = ReceivedState {
     teleported: Tick(0),
     position: Vec3::ZERO,
     rotation: Quat::IDENTITY,
+    phase: ReceivedPhase::NONE,
 };
 
 /// A state as the slot's words: word 0's upper half is the tick, which orders the ring.
@@ -111,6 +164,7 @@ fn encode(state: &ReceivedState) -> [u64; STATE_WORDS] {
         widen(r.y.to_canonical_bits()),
         widen(r.z.to_canonical_bits()),
         widen(r.w.to_canonical_bits()),
+        (u64::from(state.phase.of) << 32) | u64::from(state.phase.phase),
     ]
 }
 
@@ -121,6 +175,7 @@ fn decode(words: &[u64; STATE_WORDS]) -> ReceivedState {
         teleported: Tick(words[0] as u32),
         position: Vec3::new(scalar(words[1]), scalar(words[2]), scalar(words[3])),
         rotation: Quat::new(scalar(words[4]), scalar(words[5]), scalar(words[6]), scalar(words[7])),
+        phase: ReceivedPhase { of: (words[8] >> 32) as u32, phase: words[8] as u32 },
     }
 }
 
@@ -269,7 +324,7 @@ impl core::fmt::Debug for InterpolationWriter {
 /// schedule holds one and samples every frame. Cloneable; any number of threads may
 /// sample at once without waiting on one another, and no sample allocates. A sample of a
 /// slot the writer is writing retries until the write ends: a write stores at most the
-/// slot's 64 state words and its count, but a network thread preempted inside one stalls
+/// slot's 72 state words and its count, but a network thread preempted inside one stalls
 /// the samples of that slot for as long as it is preempted.
 #[derive(Clone)]
 pub struct InterpolationReader {
@@ -311,6 +366,7 @@ impl InterpolationReader {
             status: SampleStatus::Held,
             position: state.position,
             rotation: state.rotation,
+            phase: state.phase,
         };
         let (earlier, later) = match later_at {
             None => return held_at(&kept[kept.len() - 1]),
@@ -323,11 +379,15 @@ impl InterpolationReader {
         }
         let elapsed = Scalar::from_u32(at.tick.0.wrapping_sub(earlier.tick.0))
             + Scalar::from_u32(u32::from(at.fraction)) / Scalar::from_u32(1 << 16);
-        let t = elapsed / Scalar::from_u32(later.tick.0.wrapping_sub(earlier.tick.0));
+        let span = later.tick.0.wrapping_sub(earlier.tick.0);
+        let t = elapsed / Scalar::from_u32(span);
+        let elapsed_units =
+            (u64::from(at.tick.0.wrapping_sub(earlier.tick.0)) << 16) | u64::from(at.fraction);
         RemoteSample {
             status: SampleStatus::Interpolated,
             position: earlier.position.lerp(later.position, t),
             rotation: earlier.rotation.nlerp(later.rotation, t),
+            phase: earlier.phase.toward(later.phase, elapsed_units, u64::from(span) << 16),
         }
     }
 

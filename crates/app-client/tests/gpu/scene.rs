@@ -100,8 +100,9 @@ const SETTINGS: [(&str, u32); 2] = [("unlit", 0), ("lit", LIGHTS)];
 /// `field-500k`'s frame through the store, timed. Asserts on counts alone: every region
 /// admitted and nothing left pending, each station's triangles and instances the host's own,
 /// the cull's verdict, a light in some bin of every lit frame and in none of the others, the
-/// same draw at the end of each timed loop, no overflow, no frame without a time, no pipeline
-/// made after the load, and no message.
+/// bins the renderer reports past what one holds the bin table's own, the same draw and the
+/// same report at the end of each timed loop, no overflow, no frame without a time, no
+/// pipeline made after the load, and no message.
 #[test]
 #[ignore = "needs a device: cargo xtask measure scene-500k"]
 fn the_fields_frame_at_each_station() {
@@ -129,9 +130,9 @@ fn the_fields_frame_at_each_station() {
     figure("scene.carried_bytes", rig.renderer.scene_stats().carried);
     let mut drawn = Vec::new();
     for (name, pose) in STATIONS.into_iter().zip(poses) {
-        let counts;
-        (rig, counts) = checked(&executor, rig, &content, &sets[0], name, pose);
-        drawn.push(counts);
+        let (counts, past);
+        (rig, counts, past) = checked(&executor, rig, &content, &sets[0], name, pose);
+        drawn.push((counts, past));
     }
 
     let mut loops = Loops::start(&gpu);
@@ -142,7 +143,7 @@ fn the_fields_frame_at_each_station() {
     }
     let began = Instant::now();
     for (setting, lights) in SETTINGS {
-        for ((name, pose), counts) in STATIONS.into_iter().zip(poses).zip(&drawn) {
+        for ((name, pose), &(counts, past)) in STATIONS.into_iter().zip(poses).zip(&drawn) {
             rig.lights = Some(lights_about(pose.pivot, lights));
             let (sets, mut held) = (Arc::clone(&sets), loops);
             let serial;
@@ -156,7 +157,8 @@ fn the_fields_frame_at_each_station() {
                 (rig, held, serial)
             });
             untimed += report(&format!("{name}.{setting}"), &serial);
-            drew(&mut rig, &format!("{name}.{setting}"), counts);
+            let past = if lights == 0 { 0 } else { past };
+            drew(&mut rig, &format!("{name}.{setting}"), &counts, past);
             let lit = rig.renderer.memory().pool(Pool::Lights).used;
             assert_eq!(lit, u64::from(lights), "{name}.{setting}: the last frame's lights");
         }
@@ -404,8 +406,9 @@ fn arrived(
 
 /// Station `name` drawn with no light and then lit, untimed: the first frame held to the host's
 /// reference and to the field's own count of what the station draws, and the second's largest
-/// bin read. Prints both, and at the first station the plan's memory; returns what the cull
-/// counted, the same in the two frames.
+/// bin read; and each frame's report held to its bin table. Prints both, and at the first
+/// station the plan's memory; returns what the cull counted, the same in the two frames, and the
+/// lit frame's bins past what one holds.
 fn checked(
     executor: &Executor,
     mut rig: Rig,
@@ -413,7 +416,7 @@ fn checked(
     rows: &[InstanceRow],
     name: &str,
     pose: Pose,
-) -> (Rig, CullCounts) {
+) -> (Rig, CullCounts, u32) {
     let written = rows.to_vec();
     rig.lights = Some(Vec::new());
     let (back, unlit) = in_job(executor, move |ctx| {
@@ -446,9 +449,10 @@ fn checked(
         memory(&unlit);
     }
     assert_eq!(bins(&unlit), (0, 0), "{name}: no light is in a bin of an unlit frame");
+    drew(&mut rig, &format!("{name}, checked unlit"), &unlit.counts, 0);
 
     rig.lights = Some(lights_about(pose.pivot, LIGHTS));
-    let (rig, lit) = in_job(executor, move |ctx| {
+    let (mut rig, lit) = in_job(executor, move |ctx| {
         let read = rig.frame(ctx, pose, true).expect("a read");
         (rig, read)
     });
@@ -457,32 +461,34 @@ fn checked(
     assert!(largest > 0, "{name}: a light is in some bin of a lit frame");
     figure(&format!("{name}.largest_bin"), largest);
     figure(&format!("{name}.bins_past_{}", LightBin::LIGHTS), past);
-    (rig, lit.counts)
+    drew(&mut rig, &format!("{name}, checked lit"), &lit.counts, past);
+    (rig, lit.counts, past)
 }
 
-/// Holds the last frame of the loop `name` to `counts`, its station's checked frame's: a loop
-/// whose frames drew something else timed something else. The loop has returned, so each of its
-/// frames has completed and its time is taken: the open that reads the report is in no interval,
-/// and it is the one the next frame would make.
+/// Holds the last frame of `name`, a loop's or a checked one's, to `counts` and to `past`, the
+/// bins past what one holds: a loop whose frames drew something else than its station's checked
+/// frame timed something else. The frames have completed and their times are taken: the open that
+/// reads the report is in no interval, and it is the one the next frame would make.
 ///
 /// The timed frames alternate two sets of the moving rows a centimetre apart, the checked frame
 /// drew the first, and which the last one drew follows from how many the warm-up fitted in: on a
 /// device that draws an instance within a margin in one set alone, this fails in some runs and
 /// passes in others.
-fn drew(rig: &mut Rig, name: &str, counts: &CullCounts) {
+fn drew(rig: &mut Rig, name: &str, counts: &CullCounts, past: u32) {
     rig.open();
     let last = rig.reported.expect("a report");
     assert_eq!(last.frame, rig.culled, "{name}: the report is the last frame's");
     assert_eq!(last.counts, *counts, "{name}: drawn otherwise than the checked frame");
+    assert_eq!(last.bins_overflowed, past, "{name}: the bins reported past what one holds");
 }
 
 /// The most lights a bin of `read`'s table counts, and the bins that count more than one holds.
-fn bins(read: &Read) -> (u32, usize) {
+fn bins(read: &Read) -> (u32, u32) {
     let table = words(read.bins.as_ref().expect("the bin table"));
     let bins = table.as_chunks::<{ LightBin::BYTES as usize / 4 }>().0;
     let counts = bins.iter().map(|bin| bin[0]);
     let past = counts.clone().filter(|&count| count > LightBin::LIGHTS).count();
-    (counts.max().expect("a bin"), past)
+    (counts.max().expect("a bin"), past as u32)
 }
 
 /// The formats and the bytes of a pixel's attachments, and where the plan of `read`'s frame put

@@ -27,7 +27,7 @@ of a manifest it writes under the target directory.
 | `measure` | nothing: it runs the milestone measurements and writes their result files (below) |
 | `slang` | nothing: it installs the pinned Slang release under the target directory and prints its `slangc` (below) |
 | `scene <name> <dir>` | nothing: it writes the sources of the test scene `<name>` under `<dir>` by running `lactose-scene-gen`'s binary, `scene-gen`, through `cargo run`, so the driver links none of the generator (D178; `tools/scene-gen/README.md`) |
-| `gpu [--driver <name>] [--adapter <name>] [--only <metal\|vulkan>] [--gpu-assisted] [--cooked <dir>] [--client]` | the GPU run's rule of decision 5.10 of the milestone 2 plan: the Metal step on macOS and the Vulkan step (below); with no `--driver`, the M1's gate, under MoltenVK and KosmicKrisp; with `--client`, the release client on a window in each step, on the Metal backend in the Metal step and on the Vulkan backend under each driver, plain, lagged, given an adapter no device has, over a cooked scene, and walking over another |
+| `gpu [--driver <name>] [--adapter <name>] [--only <metal\|vulkan>] [--gpu-assisted] [--cooked <dir>] [--client]` | the GPU run's rule of decision 5.10 of the milestone 2 plan: the Metal step on macOS and the Vulkan step (below); with no `--driver`, the M1's gate: the Metal step, and the Vulkan step under KosmicKrisp; with `--client`, the release client on a window in each step, on the Metal backend in the Metal step and on the Vulkan backend under each driver, plain, lagged, given an adapter no device has, over a cooked scene, and walking over another |
 
 Findings are printed to standard output as `path: message`, one per line, and nothing else
 is printed there. The exit status is 0 for none, 1 for findings and 2 when a check could not
@@ -949,18 +949,32 @@ every host the layer's pin names; `--only` runs one of them, and the Metal step 
 another host than macOS exits 2. The Metal step is the same under each driver name, since the
 driver selects a Vulkan loader's environment and the Metal step uses none.
 
-With no `--driver`, on macOS, it is the M1's gate (the owner's ruling of 19 November 2026):
-the Metal step once, then the Vulkan step under MoltenVK, with Metal API and shader
-validation, and under KosmicKrisp, without them, one after the other, and a failure under
-either fails the run. Each catches a missing barrier the other misses: MoltenVK the local
-read's, by its pixels, and KosmicKrisp the one between two dispatches, which Metal's serial
-compute encoder hides under MoltenVK. KosmicKrisp runs without Metal's validation because
-its queue aborts under API validation and its heap's textures are not resident under shader
-validation, defects of that driver. `gpu --gpu-assisted` with no `--driver` runs KosmicKrisp
-alone, since the layer's instrumented shaders fail in MoltenVK's SPIRV-Cross. On another host
-a run names its driver, and on Windows it is `system` alone. `--driver <name>` runs one driver, for
-development, and `--adapter`
-goes with `--driver system` alone, given once and not empty. Before anything runs, the Vulkan
+With no `--driver`, on macOS, it is the M1's gate (the owner's ruling of 24 December 2026,
+D154): the Metal step, then the Vulkan step under KosmicKrisp, and a failure of either fails
+the run. `gpu --gpu-assisted` with no `--driver` runs the same two, the Vulkan step under
+GPU-assisted validation. KosmicKrisp runs without Metal's validation because its queue aborts
+under API validation and its heap's textures are not resident under shader validation, defects
+of that driver. A measurement's drivers are a list of its own, which keeps both
+("Measurements").
+
+MoltenVK is run by hand, `gpu --driver moltenvk --only vulkan`, before the merge of a change to
+any of these, and a failure there holds the merge as the gate's does:
+
+- `lactose-rhi-vulkan`, its swapchain among it;
+- `lactose-render-graph`;
+- a pass or barrier `lactose-renderer` or `lactose-terrain` records.
+
+Each of the two drivers catches a missing barrier the other misses: MoltenVK the local read's,
+by its pixels, and KosmicKrisp the one between two dispatches, which Metal's serial compute
+encoder hides under MoltenVK. MoltenVK also runs under Metal API and shader validation, and it
+runs what KosmicKrisp skips, so the M1's gate runs none of it: the cases of two queues, since
+KosmicKrisp has one for graphics and compute, and the 21 cases of a swapchain on a headless
+surface (`VK_EXT_headless_surface`), 20 of `lactose-rhi-vulkan` and one of
+`lactose-app-client`. The layer's instrumented shaders fail in its SPIRV-Cross, so it is not
+run with `--gpu-assisted`.
+
+On another host a run names its driver, and on Windows it is `system` alone. `--driver <name>`
+runs one driver, and `--adapter` goes with `--driver system` alone, given once and not empty. Before anything runs, the Vulkan
 step's `--adapter <name>` is held to the devices `vulkaninfo` lists under the driver with no
 layer, by the rule a measurement's is held to (`measure::listed_choice`, "Measurements"): a
 name that chooses no device, a part of none's name or of two's that is neither's whole name
@@ -1376,8 +1390,9 @@ macOS image, on the code the first cooked: the same canaries and count on both. 
 `lactose-rhi-metal`'s device tests: the runners' device lacks the Metal 3 family, and the
 second brings no cooked shaders. The `gpu
 (lavapipe)` job runs `gpu --driver lavapipe --only vulkan` on every pull request, and the
-nightly runs `gpu --driver lavapipe --only vulkan --gpu-assisted`. On the M1, `gpu` and
-`gpu --driver kosmickrisp --gpu-assisted` are run by hand: no runner has the M1's drivers.
+nightly runs `gpu --driver lavapipe --only vulkan --gpu-assisted`. On the M1, `gpu`,
+`gpu --driver kosmickrisp --gpu-assisted` and, before a merge "GPU runs" names it for, `gpu
+--driver moltenvk --only vulkan` are run by hand: no runner has the M1's drivers.
 
 Before either, `bash tools/xtask/runner-facts.sh [--metal-optional] <file>` records the
 runner's facts in `<file>` and in the job's summary: its system, and on macOS its Xcode, its
@@ -1438,8 +1453,9 @@ refused: cargo names a workspace's crates by their paths within it and judges th
 sources' times, so the checkout's next build would run the last mutant unrebuilt. An
 `<out dir>` inside the checkout is refused too, since each copy would take it in, unless it is
 under the checkout's `target`, `.scratchpad` or `.claude`. Both refusals ask the file system
-whether two paths are one, so neither a link nor a spelling in another case passes them. Under
-`--gpu-assisted` on macOS the driver must be named. Its files are read and written as UTF-8.
+whether two paths are one, so neither a link nor a spelling in another case passes them. On
+macOS with no `--driver` it runs under KosmicKrisp alone, as the gate does; a mutant that
+MoltenVK alone catches is run with `--driver moltenvk`. Its files are read and written as UTF-8.
 
 ### Fault probe
 

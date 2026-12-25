@@ -13,11 +13,14 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-use lactose_asset_api::AssetSet;
+use lactose_asset_api::{AssetId, AssetSet, AssetVersion, VersionTable};
 use lactose_bundle::{
-    AuthoredGuid, Baseline, BaselineRow, ComponentData, ComponentSchema, cooked_net_id,
+    AuthoredGuid, Baseline, BaselineRow, ComponentData, ComponentSchema, Overlay, Record,
+    cooked_net_id,
 };
-use lactose_core::{ComponentKey, Error, ErrorKind, NetId, PlayerId, Result, StableKey, Tick};
+use lactose_core::{
+    ComponentKey, Error, ErrorKind, NetId, PlayerId, PredictionKey, Result, StableKey, Tick,
+};
 use lactose_ecs::{
     Executor, LayoutConfig, Mut, RegionConfig, RegionId, RegionMode, StructuralChange, World,
     WorldKind, system,
@@ -28,16 +31,19 @@ use lactose_net_api::{
     StagedFrame, StagedInbox, StagedSpawn, StagingFrame, Tombstone, TombstoneCause,
 };
 use lactose_net_host::InterpolationBuffer;
-use lactose_net_host::interest::{ClientInterest, SendBudget};
-use lactose_net_host::interpolation::{InterpolationReader, InterpolationWriter, ReceivedState};
+use lactose_net_host::interest::{ClientInterest, ReadyOutcome, RegionLeft, SendBudget};
+use lactose_net_host::interpolation::{
+    InterpolationReader, InterpolationWriter, ReceivedPhase, ReceivedState,
+};
+use lactose_net_host::message::{ClientReady, MessageSequence};
 use lactose_net_host::packet::{
     AckField, ConnectionHandles, EntityHandle, PacketRecord, PacketSequence,
 };
 use lactose_net_host::transport::ConnectionId;
 use lactose_reflect::{Reflect, Registry, component};
 use lactose_sim::{
-    RegionControl, Registration, Simulation, SimulationBuilder, Stage, StagedState, TickInput,
-    TimeScale, TypeTable,
+    RegionBundle, RegionControl, Registration, Simulation, SimulationBuilder, Stage, StagedState,
+    TickInput, TimeScale, TypeTable,
 };
 
 // ---- The game ----
@@ -180,6 +186,77 @@ pub fn relevance(region: RegionId, baseline: &Baseline) -> RegionRelevance {
     }
 }
 
+/// The message of a region as `world` holds it now, which is its document cut at the
+/// world's tick: the overlay `lactose-persist` would diff against `baseline`, built the
+/// simple way (every baseline row replaced or destroyed, every other row spawned), so a
+/// client's load places exactly what the region held at the cut, with every persistent
+/// component, replicated or not.
+pub fn document(world: &World, region: RegionId, baseline: &Arc<Baseline>) -> RegionRelevance {
+    let rows = world.export_region(region).expect("a loaded region whose entities are bound");
+    let types = types();
+    let registry = types.registry();
+    let components = |row: &lactose_ecs::ExportedRow| {
+        let mut components = row.components.clone();
+        for &key in &row.transient {
+            let size = registry.get(key).expect("registered").layout().size();
+            components.push(ComponentData { component: key, bytes: vec![0; size] });
+        }
+        components
+    };
+    let exported: BTreeMap<NetId, &lactose_ecs::ExportedRow> =
+        rows.rows.iter().map(|row| (row.id, row)).collect();
+    let mut records = Vec::new();
+    let mut cooked_here = BTreeSet::new();
+    for archetype in baseline.archetypes() {
+        for &id in archetype.ids() {
+            cooked_here.insert(id);
+            match exported.get(&id) {
+                None => records.push(Record::Destroy { id }),
+                Some(row) => {
+                    let components = components(row);
+                    for column in archetype.columns() {
+                        if !components.iter().any(|data| data.component == column.component) {
+                            records
+                                .push(Record::RemoveComponent { id, component: column.component });
+                        }
+                    }
+                    for data in components {
+                        records.push(Record::AddComponent { id, data });
+                    }
+                    if row.owner.is_some() {
+                        records.push(Record::OwnershipChange { id, owner: row.owner });
+                    }
+                }
+            }
+        }
+    }
+    for row in &rows.rows {
+        if cooked_here.contains(&row.id) {
+            continue;
+        }
+        let components = components(row);
+        if row.id.is_cooked() {
+            records.push(Record::SpawnFromBaseline { id: row.id, components });
+        } else {
+            records.push(Record::Spawn { id: row.id, components });
+        }
+        if row.owner.is_some() {
+            records.push(Record::OwnershipChange { id: row.id, owner: row.owner });
+        }
+    }
+    let overlay = Overlay::new(baseline.content_hash(), schemas(registry), records)
+        .expect("an overlay of the region's rows");
+    RegionRelevance {
+        region,
+        seed: rows.seed,
+        baseline_hash: baseline.content_hash(),
+        overlay: OverlayPayload::Full(Arc::new(overlay)),
+        resources: rows.resources.clone(),
+        transient_resources: rows.transient_resources.clone(),
+        assets: None,
+    }
+}
+
 // ---- The builds ----
 
 pub fn executor(workers: u32) -> Executor {
@@ -240,43 +317,132 @@ pub fn client_builder(start: Tick, layout: LayoutConfig, hook: ClientHook) -> Si
 /// One frame entry the hook skipped: what, for which key, and the error's kind.
 pub type Skipped = Arc<Mutex<Vec<(&'static str, StableKey, ErrorKind)>>>;
 
-/// `lactose-net`'s hook through the erased writes: spawns (upserts for live keys), moves,
-/// removals, rows, tombstones, in that order, each failing entry logged and skipped.
+/// What the hook notes beside the entries it skipped for an error.
+#[derive(Default, Debug)]
+pub struct HookNotes {
+    /// Each entry the hook left out because a later frame of the same step changes the
+    /// relevance of the region it names or of the region its entity resides in: what it
+    /// was, the key and that region. No error, and no refusal.
+    pub left_out: Vec<(&'static str, StableKey, RegionId)>,
+    /// Each spawn or move the world refused, with the region it named.
+    pub refused_into: Vec<(StableKey, RegionId)>,
+}
+
+pub type Notes = Arc<Mutex<HookNotes>>;
+
+/// The replicated world's hook through the erased writes: spawns (upserts for live keys),
+/// moves, removals, rows, tombstones, in that order, each failing entry logged and
+/// skipped; and the rule of milestone 4 for a step that pops several frames. The step's
+/// sync point has run before the hook: it unloaded every region a frame of the step
+/// takes out and loaded every region a frame of the step brings in whose lookup
+/// answered, each from a document newer than the frames ahead of the one that brought
+/// it. So an entry of a frame is not applied when a later frame of the same step changes
+/// the relevance of the region the entry would put its entity in (a spawn's region, a
+/// move's destination), or of the region its entity resides in when the hook reaches the
+/// entry: the first would raise an entity the newer document does not hold, and the
+/// second would write older state over an entity the newer document placed, or despawn
+/// it.
 #[derive(Default)]
 pub struct ClientHook {
     pub skipped: Skipped,
+    pub notes: Notes,
 }
 
 impl StagedState for ClientHook {
     fn apply(&mut self, world: &mut World, tick: Tick) -> Result<()> {
+        let mut due = Vec::new();
         while let Some(frame) =
             world.service_mut::<StagedInbox>().expect("setup inserted it").pop_through(tick)
         {
-            apply_frame(world, &frame, &self.skipped);
+            due.push(frame);
+        }
+        for (at, frame) in due.iter().enumerate() {
+            let out = Changed::by(&due[at + 1..]);
+            apply_frame(world, frame, &out, &self.skipped, &self.notes);
         }
         Ok(())
     }
 }
 
-fn apply_frame(world: &mut World, frame: &StagedFrame, skipped: &Skipped) {
+/// The regions whose relevance the later frames of one step change. A frame that holds
+/// `Relevant` or `Irrelevant` for a region changes it, and a full frame changes every
+/// region.
+struct Changed {
+    all: bool,
+    regions: BTreeSet<RegionId>,
+}
+
+impl Changed {
+    fn by(later: &[Arc<StagedFrame>]) -> Self {
+        let mut changed = Self { all: false, regions: BTreeSet::new() };
+        for frame in later {
+            changed.all |= frame.full;
+            for (&region, change) in &frame.regions {
+                if matches!(change, RegionChange::Relevant(_) | RegionChange::Irrelevant) {
+                    changed.regions.insert(region);
+                }
+            }
+        }
+        changed
+    }
+
+    fn holds(&self, region: RegionId) -> bool {
+        self.all || self.regions.contains(&region)
+    }
+
+    /// The region that voids an entry for `key`, if one does: the one the entry names,
+    /// `into`, or the one `key` resides in.
+    fn voids(&self, world: &World, key: StableKey, into: Option<RegionId>) -> Option<RegionId> {
+        let resides = world.region_of(key);
+        into.filter(|&region| self.holds(region)).or(resides.filter(|&region| self.holds(region)))
+    }
+}
+
+fn apply_frame(
+    world: &mut World,
+    frame: &StagedFrame,
+    out: &Changed,
+    skipped: &Skipped,
+    notes: &Notes,
+) {
     let skip = |what: &'static str, key: StableKey, error: Error| {
         skipped.lock().expect("never poisoned").push((what, key, error.kind()));
     };
+    let void = |what: &'static str, key: StableKey, region: RegionId| {
+        notes.lock().expect("never poisoned").left_out.push((what, key, region));
+    };
+    let refused = |key: StableKey, region: RegionId| {
+        notes.lock().expect("never poisoned").refused_into.push((key, region));
+    };
     for (&net, spawn) in &frame.spawns {
         let key = spawn.key(net);
+        if let Some(region) = out.voids(world, key, Some(spawn.region)) {
+            void("spawn", key, region);
+            continue;
+        }
         if let Err(error) = apply_spawn(world, key, net, spawn) {
+            refused(key, spawn.region);
             skip("spawn", key, error);
         }
     }
     for (&key, &region) in &frame.moves {
+        if let Some(region) = out.voids(world, key, Some(region)) {
+            void("move", key, region);
+            continue;
+        }
         if world.contains(key)
             && world.region_of(key) != Some(region)
             && let Err(error) = world.move_alone_to_region(key, region)
         {
+            refused(key, region);
             skip("move", key, error);
         }
     }
     for &(key, component) in &frame.removed {
+        if let Some(region) = out.voids(world, key, None) {
+            void("remove", key, region);
+            continue;
+        }
         if world.contains(key)
             && let Err(error) = world.remove_erased(key, component)
         {
@@ -284,6 +450,10 @@ fn apply_frame(world: &mut World, frame: &StagedFrame, skipped: &Skipped) {
         }
     }
     for row in frame.rows() {
+        if let Some(region) = out.voids(world, row.key, None) {
+            void("row", row.key, region);
+            continue;
+        }
         if world.contains(row.key) {
             let data = ComponentData { component: row.component, bytes: row.bytes.to_vec() };
             if let Err(error) = world.insert_erased(row.key, &data) {
@@ -292,6 +462,10 @@ fn apply_frame(world: &mut World, frame: &StagedFrame, skipped: &Skipped) {
         }
     }
     for (&key, tombstone) in &frame.despawns {
+        if let Some(region) = out.voids(world, key, None) {
+            void("tombstone", key, region);
+            continue;
+        }
         // A Left tombstone of an entity its region holds again: the region was loaded
         // after the entity left, or its unload is still to come; either settles it.
         let settled = tombstone.cause == TombstoneCause::Left
@@ -326,39 +500,356 @@ fn apply_spawn(world: &mut World, key: StableKey, net: NetId, spawn: &StagedSpaw
     Ok(())
 }
 
-/// The fold of one due frame into the step's `TickInput`.
-fn fold_frame(
-    input: &mut TickInput,
-    frame: &StagedFrame,
-    loaded: &[RegionId],
-    baselines: &Baselines,
-) -> Result<()> {
-    if let Some(scale) = frame.time_scale {
-        input.time_scale = Some(scale);
+// ---- The client's `app`: the store, the hold of a full frame, the fold ----
+
+/// A frame the network thread hands to `app`, with the stamp of each `Relevant` it holds:
+/// the tick its document was cut at, which `RegionRelevance` gains as a field with
+/// milestone 4's `lactose-net-api` and the model carries beside the frame until then.
+pub struct Handed {
+    pub frame: Arc<StagedFrame>,
+    pub stamps: BTreeMap<RegionId, Tick>,
+}
+
+impl Handed {
+    /// A frame built by hand, each of whose documents is stamped with the frame's tick.
+    pub fn stamped_by_its_tick(frame: StagedFrame) -> Self {
+        let stamps = frame.regions.keys().map(|&region| (region, frame.tick)).collect();
+        Self { frame: Arc::new(frame), stamps }
     }
-    if frame.full {
-        input.loaded.clear();
-        input.assets.clear();
-        input.unloaded.extend(loaded.iter().copied());
-    }
-    for (&region, change) in &frame.regions {
-        match change {
-            RegionChange::Relevant(relevance) => {
-                let baseline = baselines.of(region);
-                if relevance.baseline_hash != baseline.content_hash() {
-                    return Err(Error::new(ErrorKind::NotFound, "the baseline is not stored"));
+}
+
+/// The keys a region's document places: its baseline's rows, less those its overlay
+/// destroys, and the rows its overlay spawns.
+pub fn placed(relevance: &RegionRelevance, baseline: &Baseline) -> BTreeSet<StableKey> {
+    let mut ids: BTreeSet<NetId> = baseline
+        .archetypes()
+        .iter()
+        .flat_map(|archetype| archetype.ids().iter().copied())
+        .collect();
+    if let OverlayPayload::Full(overlay) = &relevance.overlay {
+        for record in overlay.records() {
+            match record {
+                Record::Destroy { id } => {
+                    ids.remove(id);
                 }
-                input.loaded.insert(region, relevance.to_bundle(Arc::clone(baseline), None, None)?);
+                Record::Spawn { id, .. } | Record::SpawnFromBaseline { id, .. } => {
+                    ids.insert(*id);
+                }
+                _ => {}
             }
-            RegionChange::Irrelevant => {
-                input.loaded.remove(&region);
-                input.assets.remove(&region);
-                input.unloaded.insert(region);
-            }
-            RegionChange::Assets(_) => {}
         }
     }
-    Ok(())
+    ids.into_iter().map(StableKey::Net).collect()
+}
+
+/// The client's replicated world and what `app` does around it (milestone 4's plan,
+/// decision 5.2): a store that answers `Pending` for a seeded number of ticks; a full
+/// frame, and every frame behind it, held until each of its regions answers; a `Relevant`
+/// outside a full frame kept until its lookup answers, loaded in the first step after,
+/// and cancelled by a later `Irrelevant` or full frame; a `ClientReady` only for a region
+/// that loaded, echoing its stamp; and one resync for a load the world refused because it
+/// still holds one of the document's entities elsewhere, counted apart by its two orders.
+pub struct ClientApp {
+    pub client: Option<Simulation>,
+    queue: VecDeque<Handed>,
+    /// The stamps of the `Relevant`s of the frames in the inbox, by frame tick.
+    stamps: BTreeMap<(Tick, RegionId), Tick>,
+    /// Each `Relevant` outside a full frame whose lookup has not answered, and its stamp.
+    kept: BTreeMap<RegionId, (RegionRelevance, Tick)>,
+    /// The client tick at which each lookup answers `Ready`, by region and stamp.
+    lookups: BTreeMap<(RegionId, Tick), u32>,
+    /// The stamp each loaded region was loaded from.
+    pub loaded: BTreeMap<RegionId, Tick>,
+    /// The keys a document placed that no frame's spawn has named since.
+    by_document: BTreeSet<StableKey>,
+    /// The fewest and the most ticks the store answers `Pending` for; each lookup's delay
+    /// is seeded between them.
+    pub store_delay: (u32, u32),
+    store: Rng,
+    pub baselines: Baselines,
+    pub skipped: Skipped,
+    pub notes: Notes,
+    noted: usize,
+    /// What the client sends on the reliable channel, oldest first.
+    pub outbox: Vec<Upward>,
+    /// Loads the world refused for another cause than an entity held elsewhere.
+    pub load_failures: usize,
+    /// Loads refused because the client still held one of the document's entities
+    /// elsewhere as another document had placed it: two documents of different stamps
+    /// both place it.
+    pub held_by_document: usize,
+    /// Loads refused because the client still held one of the document's entities
+    /// elsewhere as a frame's spawn had placed it: it moved into the region being sent,
+    /// and its `Left` tombstone was not applied when the load ran.
+    pub held_by_handle: usize,
+    /// Spawns and moves the world refused that named a region whose load was pending.
+    pub pending_refusals: usize,
+    /// Steps that held a full frame back because one of its regions had not answered.
+    pub full_holds: u32,
+    /// Steps at whose start a `Relevant` outside a full frame was still kept.
+    pub kept_steps: u32,
+}
+
+impl ClientApp {
+    pub fn new(baselines: Baselines, seed: u64) -> Self {
+        Self {
+            client: None,
+            queue: VecDeque::new(),
+            stamps: BTreeMap::new(),
+            kept: BTreeMap::new(),
+            lookups: BTreeMap::new(),
+            loaded: BTreeMap::new(),
+            by_document: BTreeSet::new(),
+            store_delay: (0, 0),
+            store: Rng::new(seed ^ 0x5707e),
+            baselines,
+            skipped: Skipped::default(),
+            notes: Notes::default(),
+            noted: 0,
+            outbox: Vec::new(),
+            load_failures: 0,
+            held_by_document: 0,
+            held_by_handle: 0,
+            pending_refusals: 0,
+            full_holds: 0,
+            kept_steps: 0,
+        }
+    }
+
+    /// Builds the world at `start`, where the join's full frame is due first.
+    pub fn build(&mut self, start: Tick, layout: LayoutConfig) {
+        let hook =
+            ClientHook { skipped: Arc::clone(&self.skipped), notes: Arc::clone(&self.notes) };
+        self.client = Some(client_builder(start, layout, hook).build().expect("the client builds"));
+    }
+
+    pub fn world(&self) -> &World {
+        self.client.as_ref().expect("built, and present between steps").world()
+    }
+
+    /// Takes a frame from the network thread.
+    pub fn hand(&mut self, handed: Handed) {
+        self.queue.push_back(handed);
+    }
+
+    /// Whether the store answers `Ready` at `tick` for the document of `region` stamped
+    /// `stamp`; the first question fixes when it will.
+    fn answers(&mut self, region: RegionId, stamp: Tick, tick: u32) -> bool {
+        let (least, most) = self.store_delay;
+        let store = &mut self.store;
+        let ready = *self.lookups.entry((region, stamp)).or_insert_with(|| {
+            let spread = u64::from(most.saturating_sub(least)) + 1;
+            tick + least + u32::try_from(store.below(spread)).expect("small")
+        });
+        ready <= tick
+    }
+
+    fn bundle(&self, region: RegionId, relevance: &RegionRelevance) -> Result<RegionBundle> {
+        let baseline = self.baselines.of(region);
+        if relevance.baseline_hash != baseline.content_hash() {
+            return Err(Error::new(ErrorKind::NotFound, "the baseline is not stored"));
+        }
+        relevance.to_bundle(Arc::clone(baseline), None, None)
+    }
+
+    /// One step per tick up to `through`.
+    pub fn step(&mut self, executor: &Executor, through: u32) {
+        let Some(mut client) = self.client.take() else { return };
+        while client.tick().0 < through {
+            let next = client.tick().0 + 1;
+            // A full frame waits, with every frame behind it, until each of its regions
+            // has answered; nothing of it is applied before.
+            while let Some(front) = self.queue.front() {
+                if front.frame.full {
+                    let asked: Vec<RegionId> = front.frame.regions.keys().copied().collect();
+                    let stamp = front.frame.tick;
+                    let mut answered = true;
+                    for region in asked {
+                        answered &= self.answers(region, stamp, next);
+                    }
+                    if !answered {
+                        self.full_holds += 1;
+                        break;
+                    }
+                }
+                let handed = self.queue.pop_front().expect("peeked");
+                for (&region, &stamp) in &handed.stamps {
+                    self.stamps.insert((handed.frame.tick, region), stamp);
+                }
+                let inbox = client.world_mut().service_mut::<StagedInbox>().expect("setup");
+                assert!(inbox.push(handed.frame), "the receiver rules keep the inbox rule");
+            }
+            self.kept_steps += u32::from(!self.kept.is_empty());
+
+            // The fold of the frames due in this step.
+            let present: Vec<RegionId> = client.world().regions().collect();
+            let mut input = TickInput::default();
+            let mut asked: BTreeMap<RegionId, (RegionRelevance, Tick)> = BTreeMap::new();
+            let due: Vec<Arc<StagedFrame>> = {
+                let inbox = client.world().service::<StagedInbox>().expect("setup");
+                inbox.due(Tick(next)).cloned().collect()
+            };
+            for frame in &due {
+                if let Some(scale) = frame.time_scale {
+                    input.time_scale = Some(scale);
+                }
+                if frame.full {
+                    asked.clear();
+                    self.kept.clear();
+                    input.assets.clear();
+                    input.unloaded.extend(present.iter().copied());
+                    self.loaded.clear();
+                }
+                for (&region, change) in &frame.regions {
+                    match change {
+                        RegionChange::Relevant(relevance) => {
+                            let stamp = self
+                                .stamps
+                                .remove(&(frame.tick, region))
+                                .expect("every Relevant is handed over with its stamp");
+                            if frame.full {
+                                asked.insert(region, (relevance.clone(), stamp));
+                            } else {
+                                self.kept.insert(region, (relevance.clone(), stamp));
+                            }
+                        }
+                        RegionChange::Irrelevant => {
+                            asked.remove(&region);
+                            self.kept.remove(&region);
+                            self.loaded.remove(&region);
+                            input.assets.remove(&region);
+                            input.unloaded.insert(region);
+                        }
+                        RegionChange::Assets(_) => {}
+                    }
+                }
+            }
+            let kept: Vec<(RegionId, Tick)> =
+                self.kept.iter().map(|(&region, &(_, stamp))| (region, stamp)).collect();
+            for (region, stamp) in kept {
+                if self.answers(region, stamp, next) {
+                    let (relevance, stamp) = self.kept.remove(&region).expect("listed");
+                    asked.insert(region, (relevance, stamp));
+                }
+            }
+
+            // What each load would meet, read before the step: an entity of its document
+            // that the world holds in another region the step does not unload, or that
+            // another document of this step places.
+            let mut meets: BTreeMap<RegionId, bool> = BTreeMap::new();
+            let mut placing: BTreeMap<StableKey, RegionId> = BTreeMap::new();
+            for (&region, (relevance, _)) in &asked {
+                let world = client.world();
+                let mut clash = None;
+                for key in placed(relevance, self.baselines.of(region)) {
+                    let held = world
+                        .region_of(key)
+                        .filter(|at| *at != region && !input.unloaded.contains(at));
+                    if held.is_some() {
+                        let by_handle = !self.by_document.contains(&key);
+                        clash = Some(clash.unwrap_or(false) || by_handle);
+                    } else if placing.get(&key).is_some_and(|&at| at != region) {
+                        clash = Some(clash.unwrap_or(false));
+                    }
+                }
+                match clash {
+                    Some(by_handle) => {
+                        meets.insert(region, by_handle);
+                    }
+                    None => {
+                        for key in placed(relevance, self.baselines.of(region)) {
+                            placing.insert(key, region);
+                        }
+                    }
+                }
+                input.loaded.insert(region, self.bundle(region, relevance).expect("the fold"));
+            }
+            let full = due.iter().any(|frame| frame.full);
+
+            client = executor.block_on(client.step(executor, input)).expect("a client step");
+
+            let mut refused = BTreeSet::new();
+            for failure in client.lifecycle_mut().take_load_failures() {
+                refused.insert(failure.region);
+                match meets.get(&failure.region) {
+                    // No fault of the region's: one resync, and nothing counted against it.
+                    Some(true) => {
+                        self.held_by_handle += 1;
+                        self.outbox.push(Upward::Resync);
+                    }
+                    Some(false) => {
+                        self.held_by_document += 1;
+                        self.outbox.push(Upward::Resync);
+                    }
+                    None => {
+                        println!("a load refused at {next}: {failure:?}");
+                        self.load_failures += 1;
+                    }
+                }
+            }
+            if full {
+                self.by_document.clear();
+            }
+            for (region, (relevance, stamp)) in asked {
+                if !refused.contains(&region) {
+                    assert!(client.world().regions().any(|loaded| loaded == region));
+                    self.by_document.extend(placed(&relevance, self.baselines.of(region)));
+                    self.loaded.insert(region, stamp);
+                    self.outbox.push(Upward::Ready(ClientReady { region, tick: stamp }));
+                }
+            }
+            for frame in &due {
+                for (&net, spawn) in &frame.spawns {
+                    self.by_document.remove(&spawn.key(net));
+                }
+            }
+            let notes = self.notes.lock().expect("never poisoned");
+            for &(_, region) in &notes.refused_into[self.noted..] {
+                self.pending_refusals += usize::from(self.kept.contains_key(&region));
+            }
+            self.noted = notes.refused_into.len();
+        }
+        self.client = Some(client);
+    }
+}
+
+/// A client's replicated world with no network: frames built by hand, handed to its `app`
+/// and folded by its steps, to show what one step does with the frames due in it. Its
+/// store answers at once.
+pub struct LoneClient {
+    pub app: ClientApp,
+}
+
+impl LoneClient {
+    /// A world at `start` with nothing loaded.
+    pub fn new(start: Tick) -> Self {
+        let mut app = ClientApp::new(Baselines::default(), 0);
+        app.build(start, LayoutConfig::default());
+        Self { app }
+    }
+
+    pub fn world(&self) -> &World {
+        self.app.world()
+    }
+
+    /// Hands `frame` over, as the network thread does with a frame it staged.
+    pub fn push(&mut self, frame: StagedFrame) {
+        self.app.hand(Handed::stamped_by_its_tick(frame));
+    }
+
+    pub fn step_to(&mut self, executor: &Executor, through: u32) {
+        self.app.step(executor, through);
+    }
+
+    /// Cooks `baseline` for `region`, before any frame names the region.
+    pub fn cook(&mut self, region: RegionId, baseline: Baseline) {
+        self.app.baselines.cooked.insert(region, Arc::new(baseline));
+    }
+
+    /// What the hook left out for a region a later frame of its step changed.
+    pub fn left_out(&self) -> Vec<(&'static str, StableKey, RegionId)> {
+        self.app.notes.lock().expect("never poisoned").left_out.clone()
+    }
 }
 
 // ---- Rows, as a world holds them ----
@@ -489,15 +980,25 @@ impl<T> Reliable<T> {
 
 // ---- The wire ----
 
-/// An entity sent whole: its handle and key, its region, whether the receiving player has
-/// it claimed, and every replicated component.
+/// An entity sent whole: its handle, the `NetId` the server bound to it, the predicted
+/// spawn it came from if it came from one, whoever the player was, its region, whether
+/// the receiving player has it claimed, and every replicated component.
 #[derive(Clone, Debug)]
 pub struct WireSpawn {
     pub handle: EntityHandle,
-    pub key: StableKey,
+    pub net: NetId,
+    pub origin: Option<PredictionKey>,
     pub region: RegionId,
     pub claimed: bool,
     pub components: Vec<ComponentData>,
+}
+
+impl WireSpawn {
+    /// The entity's key, which its rows, moves and tombstones are staged under: its
+    /// origin if it has one, else its `NetId`.
+    pub fn key(&self) -> StableKey {
+        self.origin.map_or(StableKey::Net(self.net), StableKey::Predicted)
+    }
 }
 
 /// One row by handle.
@@ -515,23 +1016,31 @@ pub struct WireRow {
 pub struct Packet {
     pub sequence: PacketSequence,
     pub tick: Tick,
+    /// How many full frames the server had cut for the connection when it packed this,
+    /// modulo 256: the table its handles belong to.
+    pub epoch: u8,
     pub spawns: Vec<WireSpawn>,
     pub moves: Vec<(EntityHandle, RegionId)>,
     pub removed: Vec<(EntityHandle, ComponentKey)>,
     pub rows: Vec<WireRow>,
     pub tombstones: Vec<(EntityHandle, Tombstone)>,
+    /// Tombstones that name the key: for an entity nothing of which is acknowledged under
+    /// its present handle, so the client may hold no handle for it.
+    pub key_tombstones: Vec<(StableKey, Tombstone)>,
 }
 
 impl Packet {
-    pub fn new(sequence: PacketSequence, tick: Tick) -> Self {
+    pub fn new(sequence: PacketSequence, tick: Tick, epoch: u8) -> Self {
         Self {
             sequence,
             tick,
+            epoch,
             spawns: Vec::new(),
             moves: Vec::new(),
             removed: Vec::new(),
             rows: Vec::new(),
             tombstones: Vec::new(),
+            key_tombstones: Vec::new(),
         }
     }
 }
@@ -539,18 +1048,46 @@ impl Packet {
 /// A message on the reliable channel to the client.
 #[derive(Clone, Debug)]
 pub enum Control {
-    /// A region entering or leaving the client's set, stamped with the server tick it
-    /// applies from; `id` is what the delivery acknowledgement names.
-    Region { id: u64, tick: Tick, region: RegionId, change: RegionChange },
-    /// The full relevance-set snapshot of a join or a resync.
-    Full { tick: Tick, regions: Vec<(RegionId, RegionRelevance)>, spawns: Vec<WireSpawn> },
+    /// A region entering or leaving the client's set. `tick` is its stamp: for a
+    /// `Relevant`, the tick its document was cut at; `id` is what the channel's report of
+    /// its delivery names.
+    Region { id: MessageSequence, tick: Tick, region: RegionId, change: RegionChange },
+    /// The full relevance-set snapshot of a join, a resync or a gather that started over,
+    /// every document cut at `tick`; `epoch` is the count the state datagrams packed from
+    /// it carry.
+    Full {
+        tick: Tick,
+        epoch: u8,
+        regions: Vec<(RegionId, RegionRelevance)>,
+        spawns: Vec<WireSpawn>,
+    },
 }
 
-/// A message on the reliable channel to the server.
+impl Control {
+    /// The regions whose documents the message carries, each with the table its document
+    /// states.
+    fn documents(&self) -> Vec<(RegionId, VersionTable)> {
+        let table = |document: &RegionRelevance| document.assets.clone().unwrap_or_default();
+        match self {
+            Self::Region { region, change: RegionChange::Relevant(document), .. } => {
+                vec![(*region, table(document))]
+            }
+            Self::Region { .. } => Vec::new(),
+            Self::Full { regions, .. } => {
+                regions.iter().map(|(region, document)| (*region, table(document))).collect()
+            }
+        }
+    }
+}
+
+/// What reaches the server on the reliable channel, or from it.
 #[derive(Clone, Copy, Debug)]
 pub enum Upward {
-    /// The reliable channel delivered the region change `id`.
-    Delivered(u64),
+    /// The channel's report: the client's receiver took the region change `id`, and every
+    /// message before it.
+    Delivered(MessageSequence),
+    /// The client loaded a region from the document of that stamp.
+    Ready(ClientReady),
     /// The client asks for a full frame.
     Resync,
 }
@@ -561,6 +1098,9 @@ pub enum Upward {
 #[derive(Clone, Debug)]
 pub struct MirrorEntity {
     pub region: RegionId,
+    /// The tick of the gathered frame that put the entity in `region`: its spawn's, or its
+    /// last move's. A document of the region cut at or after it placed the entity.
+    pub since: Tick,
     /// Each replicated row: the tick it last changed by, and its bytes.
     pub rows: BTreeMap<ComponentKey, (Tick, Vec<u8>)>,
     /// Each replicated component removed since it last had a row, with the tick.
@@ -568,27 +1108,40 @@ pub struct MirrorEntity {
 }
 
 impl MirrorEntity {
-    fn new(region: RegionId) -> Self {
-        Self { region, rows: BTreeMap::new(), removed: BTreeMap::new() }
+    fn new(region: RegionId, since: Tick) -> Self {
+        Self { region, since, rows: BTreeMap::new(), removed: BTreeMap::new() }
     }
 }
 
-/// `lactose-net`'s packer for one client: the mirror, the client's interest, the regions
-/// relevant to it and those it may name, and the claims.
+/// `lactose-net`'s packer for one client: the mirror, the client's interest with its
+/// regions and their sets of departures, and the claims.
 pub struct ServerModel {
     pub mirror: BTreeMap<StableKey, MirrorEntity>,
     pub interest: ClientInterest,
-    /// The regions relevant to the client.
+    /// The regions relevant to the client, which `interest.regions` holds too from the
+    /// join on.
     pub relevant: BTreeSet<RegionId>,
-    /// The relevant regions whose relevance the reliable channel delivered: the packer
-    /// names an entity of a region only once the region is here.
-    pub named: BTreeSet<RegionId>,
-    /// The relevance message each relevant, unnamed region waits on.
-    pending: BTreeMap<RegionId, u64>,
-    next_message: u64,
+    next_message: MessageSequence,
     pub claimed: BTreeSet<StableKey>,
+    /// The `NetId` the server bound to each predicted spawn, as the gather is to state it.
+    pub binds: BTreeMap<PredictionKey, NetId>,
     sequence: PacketSequence,
     pub joined: bool,
+    /// Set by a gather that started over under a joined client: the mirror was replaced
+    /// under whatever the interest names, so nothing is packed until the client's full
+    /// frame is cut.
+    pub void: bool,
+    /// The share of the entities owed that one packet carries, in hundredths, drawn for
+    /// each: a budget smaller than what is owed.
+    pub starve: Option<(Rng, u64)>,
+    /// The most entities the packer names to the client, in place of
+    /// `MAX_ENTITIES_PER_CLIENT`, which no run reaches: one more is held in
+    /// `interest.unnamed`, as `ClientInterest::enter` holds it at the real cap.
+    pub cap: usize,
+    /// Unset, the rule: a key held unnamed whose region leaves the client's relevance is
+    /// given to `ClientInterest::leave`. Set, the key is dropped from the set, as the
+    /// sentence the second review of the facade found wrong had it.
+    pub drops_unnamed: bool,
     baselines: Baselines,
 }
 
@@ -598,14 +1151,23 @@ impl ServerModel {
             mirror: BTreeMap::new(),
             interest: ClientInterest::new(PlayerId(1), ConnectionId(1), SendBudget::default()),
             relevant: relevant.iter().copied().collect(),
-            named: BTreeSet::new(),
-            pending: BTreeMap::new(),
-            next_message: 0,
+            // Close to the wrap, so every run crosses it.
+            next_message: MessageSequence(u16::MAX - 20),
             claimed: BTreeSet::new(),
+            binds: BTreeMap::new(),
             sequence: PacketSequence(u16::MAX - 500),
             joined: false,
+            void: false,
+            starve: None,
+            cap: usize::MAX,
+            drops_unnamed: false,
             baselines,
         }
+    }
+
+    /// Whether the packer may name the entities of `region` to the client.
+    pub fn opened(&self, region: RegionId) -> bool {
+        self.interest.regions.is_open(region)
     }
 
     /// Whether the client's set holds `key`: relevant and not leaving, or re-entering.
@@ -623,6 +1185,9 @@ impl ServerModel {
     /// The invariant the owed tombstone keeps (`README.md`, "Moves"): an owed `Left`
     /// tombstone names the region the server has the entity in.
     fn assert_owed_tombstones_follow(&self) {
+        if self.void {
+            return;
+        }
         for (key, entity) in &self.interest.entities {
             if let Some(owed) = entity.tombstone
                 && owed.cause == TombstoneCause::Left
@@ -633,13 +1198,69 @@ impl ServerModel {
         }
     }
 
+    /// What the sets of departures keep: an entity of a set is held under no handle the
+    /// packer would send state by, so nothing of it is named while the set stands; and
+    /// the client's interest holds the same regions as the script asked for.
+    fn assert_sets_are_silent(&self) {
+        for set in self.interest.regions.sets() {
+            for key in &set.keys {
+                let silent = self
+                    .interest
+                    .entities
+                    .get(key)
+                    .is_none_or(|entity| entity.tombstone.is_some() && !entity.reentering);
+                assert!(
+                    silent,
+                    "{key:?} of {set:?} is held: {:?}",
+                    self.interest.entities.get(key)
+                );
+            }
+        }
+        if self.joined {
+            let regions: BTreeSet<RegionId> =
+                self.interest.regions.iter().map(|(region, _)| region).collect();
+            assert_eq!(regions, self.relevant);
+        }
+    }
+
+    /// Whether the model's cap refuses `key` a handle.
+    fn refuses(&self, key: StableKey) -> bool {
+        !self.interest.entities.contains_key(&key) && self.interest.entities.len() >= self.cap
+    }
+
     fn enter(&mut self, key: StableKey) {
+        if self.refuses(key) {
+            self.interest.unnamed.insert(key);
+            return;
+        }
         self.interest.enter(key).expect("far fewer entities than handles");
         self.interest.set_claimed(key, self.claimed.contains(&key));
     }
 
     fn leave(&mut self, key: StableKey, region: RegionId, tick: Tick, cause: TombstoneCause) {
-        self.interest.leave(key, Tombstone { region, tick, cause });
+        let tombstone = Tombstone { region, tick, cause };
+        self.interest.leave(key, tombstone).expect("far fewer entities than handles");
+    }
+
+    /// The name of the next message on the reliable channel.
+    fn next_id(&mut self) -> MessageSequence {
+        let id = self.next_message;
+        self.next_message = id.next();
+        id
+    }
+
+    /// Sends an entity of a set that ended what became of it.
+    fn settle(&mut self, key: StableKey, from: RegionId, tick: Tick) {
+        let resides = self.mirror.get(&key).map(|entity| entity.region);
+        let enters = resides.is_some_and(|region| self.opened(region));
+        if enters && self.refuses(key) && !self.interest.regions.withholds(key) {
+            self.interest.unnamed.insert(key);
+            return;
+        }
+        self.interest.settle(key, resides, from, tick).expect("far fewer entities than handles");
+        if self.holds(key) {
+            self.interest.set_claimed(key, self.claimed.contains(&key));
+        }
     }
 
     /// Absorbs one gathered frame into the mirror and, once the client has joined, into
@@ -647,36 +1268,51 @@ impl ServerModel {
     pub fn absorb(&mut self, gathered: &StagingFrame) {
         let tick = gathered.tick;
         if gathered.full {
-            assert!(!self.joined, "the model joins after the first gather");
+            // The mirror is replaced under whatever the interest names: a joined client
+            // is owed a full frame, and is named nothing until it is cut.
+            self.void = self.joined;
             self.mirror.clear();
         }
         for entry in gathered.structural() {
             match entry.change {
                 StructuralChange::Spawned { key, region } => {
-                    self.mirror.insert(key, MirrorEntity::new(region));
-                    if self.named.contains(&region) {
+                    self.mirror.insert(key, MirrorEntity::new(region, tick));
+                    if self.opened(region) {
                         self.enter(key);
                     }
                 }
                 StructuralChange::Despawned { key, region } => {
-                    self.mirror.remove(&key);
+                    if let Some(entity) = self.mirror.remove(&key) {
+                        self.interest.regions.departed(key, entity.region, entity.since);
+                    }
+                    // Owed whether or not a set holds the entity: the packer names nothing
+                    // of an entity a set holds, and the tombstone is there when it ends.
                     self.leave(key, region, tick, TombstoneCause::Destroyed);
                 }
                 StructuralChange::Moved { key, to, .. } => {
                     if let Some(entity) = self.mirror.get_mut(&key) {
+                        let (from, since) = (entity.region, entity.since);
                         entity.region = to;
+                        entity.since = tick;
+                        self.interest.regions.departed(key, from, since);
                     }
-                    let named = self.named.contains(&to);
-                    if self.owes_tombstone(key) {
+                    let open = self.opened(to);
+                    if self.interest.regions.withholds(key) {
+                        // Nothing of it is named while a set holds it, and it enters
+                        // nowhere; a tombstone it owes still follows it.
+                        if self.owes_tombstone(key) {
+                            self.leave(key, to, tick, TombstoneCause::Left);
+                        }
+                    } else if self.owes_tombstone(key) {
                         // The owed tombstone follows the entity on every move, held
                         // (re-entering) or not, which the client's hook may have kept where
-                        // the owed one names (review r2, N1; review r3, N5); it enters a
-                        // named region once the tombstone is acknowledged.
+                        // the owed one names (review r2, N1; review r3, N5); it enters an
+                        // open region once the tombstone is acknowledged.
                         self.leave(key, to, tick, TombstoneCause::Left);
-                        if named {
+                        if open {
                             self.enter(key);
                         }
-                    } else if self.holds(key) && named {
+                    } else if self.holds(key) && open {
                         // An entity the client may fail to move (its old region unloading
                         // in the same step) arrives whole beside its move.
                         self.interest.resend_whole(key);
@@ -684,8 +1320,12 @@ impl ServerModel {
                         // Named by the region it went to, which the client does not hold
                         // it in.
                         self.leave(key, to, tick, TombstoneCause::Left);
-                    } else if named {
+                    } else if open {
                         self.enter(key);
+                    } else if self.interest.unnamed.contains(&key) {
+                        // The client may hold the copy a document placed, in whichever
+                        // region; nothing else would take it back.
+                        self.leave(key, to, tick, TombstoneCause::Left);
                     }
                 }
                 StructuralChange::Removed { key, component } => {
@@ -700,44 +1340,69 @@ impl ServerModel {
         }
         for row in gathered.rows() {
             let entity =
-                self.mirror.entry(row.key).or_insert_with(|| MirrorEntity::new(row.region));
+                self.mirror.entry(row.key).or_insert_with(|| MirrorEntity::new(row.region, tick));
             entity.region = row.region;
             entity.rows.insert(row.component, (tick, row.bytes.to_vec()));
             entity.removed.remove(&row.component);
         }
     }
 
-    /// Makes `region` relevant or not from `tick`, telling the client on `control` once
-    /// it has joined.
-    fn set_relevant(&mut self, region: RegionId, relevant: bool, tick: Tick) -> Option<Control> {
-        if relevant == self.relevant.contains(&region) {
+    /// Makes `region` relevant, with the document cut at `tick`, or not relevant, from
+    /// `tick`; called once the gather of `tick` is absorbed and before the next is. Tells
+    /// the client on `control` once it has joined.
+    fn set_relevant(
+        &mut self,
+        region: RegionId,
+        document: Option<RegionRelevance>,
+        tick: Tick,
+    ) -> Option<Control> {
+        if document.is_some() == self.relevant.contains(&region) {
             return None;
         }
-        let id = self.next_message;
-        self.next_message += 1;
-        let change = if relevant {
-            self.relevant.insert(region);
-            self.pending.insert(region, id);
-            RegionChange::Relevant(relevance(region, self.baselines.of(region)))
-        } else {
-            self.relevant.remove(&region);
-            self.pending.remove(&region);
-            if self.named.remove(&region) {
-                let leaving: Vec<StableKey> = self
-                    .mirror
-                    .iter()
-                    .filter(|(_, entity)| entity.region == region)
-                    .map(|(&key, _)| key)
-                    .collect();
-                for key in leaving {
-                    if self.holds(key) {
-                        self.leave(key, region, tick, TombstoneCause::Left);
-                    }
-                }
+        if !self.joined {
+            // Before the join the set only says which regions the full frame will hold.
+            if document.is_some() {
+                self.relevant.insert(region);
+            } else {
+                self.relevant.remove(&region);
             }
-            RegionChange::Irrelevant
+            return None;
+        }
+        let id = self.next_id();
+        let change = match document {
+            Some(document) => {
+                self.relevant.insert(region);
+                assert!(self.interest.regions.send(region, tick));
+                RegionChange::Relevant(document)
+            }
+            None => {
+                self.relevant.remove(&region);
+                match self.interest.regions.leave(region, id) {
+                    RegionLeft::Open => {
+                        let leaving: Vec<StableKey> = self
+                            .mirror
+                            .iter()
+                            .filter(|(_, entity)| entity.region == region)
+                            .map(|(&key, _)| key)
+                            .collect();
+                        for key in leaving {
+                            let unnamed = self.interest.unnamed.contains(&key);
+                            if unnamed && self.drops_unnamed {
+                                self.interest.unnamed.remove(&key);
+                            } else if self.holds(key) || unnamed {
+                                self.leave(key, region, tick, TombstoneCause::Left);
+                            }
+                        }
+                    }
+                    // The packer named none of its entities, and the client's unload takes
+                    // what its load placed; its set stands until the leave is delivered.
+                    RegionLeft::Unopened => {}
+                    RegionLeft::NotRelevant => unreachable!("the model's sets agree"),
+                }
+                RegionChange::Irrelevant
+            }
         };
-        self.joined.then_some(Control::Region { id, tick, region, change })
+        Some(Control::Region { id, tick, region, change })
     }
 
     fn set_claimed(&mut self, key: StableKey, claimed: bool) {
@@ -749,54 +1414,66 @@ impl ServerModel {
         self.interest.set_claimed(key, claimed);
     }
 
-    /// The reliable channel delivered message `id`: a region waiting on it is named, and
-    /// its entities enter.
-    fn delivered(&mut self, id: u64) {
-        let Some(region) =
-            self.pending.iter().find(|&(_, &pending)| pending == id).map(|(&region, _)| region)
-        else {
-            return;
-        };
-        self.pending.remove(&region);
-        self.named.insert(region);
-        let entering: Vec<StableKey> = self
-            .mirror
-            .iter()
-            .filter(|(_, entity)| entity.region == region)
-            .map(|(&key, _)| key)
-            .collect();
-        for key in entering {
-            self.enter(key);
+    /// The reliable channel reports message `id` delivered: if it is the leave of a region
+    /// that left unopened, its set of departures ends and each of its entities is sent
+    /// what became of it.
+    fn delivered(&mut self, id: MessageSequence, tick: Tick) {
+        if let Some((region, keys)) = self.interest.regions.delivered(id) {
+            for key in keys {
+                self.settle(key, region, tick);
+            }
         }
     }
 
-    /// A join or a resync at `tick`: every relevant region is named at once, every entity
-    /// residing in one enters, the interest starts over, and the full frame names them.
-    fn resync(&mut self, tick: Tick) -> Control {
-        self.named.clone_from(&self.relevant);
-        self.pending.clear();
-        let entering: Vec<StableKey> = self
+    /// The client's acknowledgement: a region it answers under its current stamp opens,
+    /// its residents enter, and each entity of its set is sent what became of it.
+    fn ready(&mut self, ready: ClientReady, tick: Tick) {
+        if let ReadyOutcome::Opened(keys) = self.interest.regions.acknowledge(ready) {
+            let residents: Vec<StableKey> = self
+                .mirror
+                .iter()
+                .filter(|(_, entity)| entity.region == ready.region)
+                .map(|(&key, _)| key)
+                .collect();
+            for key in residents {
+                if !self.interest.regions.withholds(key) {
+                    self.enter(key);
+                }
+            }
+            for key in keys {
+                self.settle(key, ready.region, tick);
+            }
+        }
+    }
+
+    /// The cut of a full frame at `tick`, for a join, a resync or a gather that started
+    /// over: the interest is replaced by the frame's regions and the entities residing in
+    /// them, in one call, and the frame names exactly those. `documents` holds each
+    /// relevant region's document, cut at `tick`.
+    fn resync(&mut self, tick: Tick, documents: BTreeMap<RegionId, RegionRelevance>) -> Control {
+        let entering: Vec<(StableKey, bool)> = self
             .mirror
             .iter()
-            .filter(|(_, entity)| self.named.contains(&entity.region))
-            .map(|(&key, _)| key)
+            .filter(|(_, entity)| self.relevant.contains(&entity.region))
+            .map(|(&key, _)| (key, self.claimed.contains(&key)))
             .collect();
-        for key in entering {
-            self.enter(key);
-        }
-        self.interest.resync(tick);
+        let named = entering.len().min(self.cap);
+        let past: Vec<StableKey> = entering[named..].iter().map(|&(key, _)| key).collect();
+        let entering = entering.into_iter().take(named);
+        self.interest.resync(tick, self.relevant.iter().copied(), entering);
+        self.interest.unnamed.extend(past);
         self.joined = true;
-        let regions = self
-            .relevant
-            .iter()
-            .map(|&region| (region, relevance(region, self.baselines.of(region))));
-        let spawns = self
+        self.void = false;
+        assert_eq!(documents.keys().copied().collect::<BTreeSet<_>>(), self.relevant);
+        let mut spawns: Vec<WireSpawn> = self
             .interest
             .entities
             .iter()
             .map(|(&key, entity)| self.wire_spawn(key, entity.handle, entity.claimed))
             .collect();
-        Control::Full { tick, regions: regions.collect(), spawns }
+        spawns.sort_by_key(|spawn| spawn.handle.index);
+        let epoch = self.interest.epoch;
+        Control::Full { tick, epoch, regions: documents.into_iter().collect(), spawns }
     }
 
     fn wire_spawn(&self, key: StableKey, handle: EntityHandle, claimed: bool) -> WireSpawn {
@@ -806,21 +1483,53 @@ impl ServerModel {
             .iter()
             .map(|(&component, (_, bytes))| ComponentData { component, bytes: bytes.clone() })
             .collect();
-        WireSpawn { handle, key, region: entity.region, claimed, components }
+        let (net, origin) = match key {
+            StableKey::Net(net) => (net, None),
+            StableKey::Predicted(origin) => (self.binds[&origin], Some(origin)),
+            StableKey::Placeholder(_) => unreachable!("a placeholder never leaves its world"),
+        };
+        WireSpawn { handle, net, origin, region: entity.region, claimed, components }
     }
 
-    /// The packet for `tick`: a tombstone for every entity owed one; every entity nothing
-    /// of which is acknowledged whole, as a spawn beside a move to its region and a removal
-    /// of every component the mirror records as removed; every
-    /// claimed entity as an exact row of each of its components; every other entity as
-    /// the rows changed and the components removed since its acknowledged tick.
-    pub fn pack(&mut self, tick: Tick) -> Packet {
-        let mut packet = Packet::new(self.sequence, tick);
+    /// The packet for `tick`. Nothing of an entity a set of departures holds. For every
+    /// other entity of the client's interest: a tombstone if one is owed, by key while
+    /// nothing sent under its handle is acknowledged; else, while nothing of it is
+    /// acknowledged whole, a spawn beside a move to its region and a removal of every
+    /// component the mirror records as removed; else, for a claimed entity, an exact row of
+    /// each of its components; else the rows changed and the components removed since its
+    /// acknowledged tick. `None` while the mirror was replaced under the interest and the
+    /// client's full frame is not cut.
+    pub fn pack(&mut self, tick: Tick) -> Option<Packet> {
+        if self.void {
+            return None;
+        }
+        self.assert_sets_are_silent();
+        // What the cap held unnamed enters as handles come free, in ascending key order.
+        let waiting: Vec<StableKey> = self.interest.unnamed.iter().copied().collect();
+        for key in waiting {
+            let open = self.mirror.get(&key).is_some_and(|entity| self.opened(entity.region));
+            if open && !self.interest.regions.withholds(key) {
+                self.enter(key);
+            }
+        }
+        let mut packet = Packet::new(self.sequence, tick, self.interest.epoch);
         let mut record = PacketRecord { sequence: self.sequence, tick, ..PacketRecord::default() };
         for (&key, entity) in &self.interest.entities {
+            if self.interest.regions.withholds(key) {
+                continue;
+            }
+            if let Some((rng, percent)) = &mut self.starve
+                && !rng.chance(*percent)
+            {
+                continue;
+            }
             let handle = entity.handle;
             if let Some(tombstone) = entity.tombstone {
-                packet.tombstones.push((handle, tombstone));
+                if entity.tombstone_by_key() {
+                    packet.key_tombstones.push((key, tombstone));
+                } else {
+                    packet.tombstones.push((handle, tombstone));
+                }
                 record.tombstones.push((handle, tombstone));
                 continue;
             }
@@ -865,7 +1574,7 @@ impl ServerModel {
         }
         self.interest.sent(record);
         self.sequence = self.sequence.next();
-        packet
+        Some(packet)
     }
 }
 
@@ -883,6 +1592,17 @@ pub struct ReceiverStats {
     /// changes of one region; the packet that met them was dropped.
     pub split: u32,
     pub unknown_tombstones: u32,
+    /// Tombstones staged by key.
+    pub key_tombstones: u32,
+    /// Datagrams dropped for the epoch of another full frame than the last staged.
+    pub other_epoch: u32,
+    /// Full frames staged while none was awaited.
+    pub unasked_full: u32,
+    /// Tables staged for a region the client was not sent, which its world drops.
+    pub tables_dropped: u32,
+    /// State datagrams that arrived while a full frame was awaited. Each is dropped, and
+    /// each is one the client's clock observes: all it has to go by until the frame.
+    pub heard_awaiting: u32,
 }
 
 /// `lactose-net`'s receiver for one connection on the network thread.
@@ -898,12 +1618,24 @@ pub struct ReceiverModel {
     pub reader: InterpolationReader,
     newest: Option<Tick>,
     pub awaiting_full: bool,
+    /// The epoch of the last full frame staged.
+    pub epoch: Option<u8>,
+    /// Whether a state datagram of another epoch is dropped: the rule, which a test
+    /// unsets to show the run that needs it.
+    pub keeps_epochs: bool,
+    /// The asset table of each region the staged frames have sent, as the last of them
+    /// left it: what the client's world holds once it has folded them, a table for a
+    /// region it was not sent being dropped there.
+    pub tables: BTreeMap<RegionId, VersionTable>,
     /// Region changes that arrived and are not yet in a staged frame, in arrival order.
     pending: VecDeque<(Tick, RegionId, RegionChange)>,
     sizes: BTreeMap<ComponentKey, usize>,
     ack: Option<AckField>,
     /// The frames staged and not yet handed to `app`.
     pub staged: Vec<StagedFrame>,
+    /// The stamp of each `Relevant` a staged frame holds, by the frame's tick and the
+    /// region, until the frame is handed over.
+    pub stamps: BTreeMap<(Tick, RegionId), Tick>,
     pub stats: ReceiverStats,
 }
 
@@ -918,10 +1650,14 @@ impl ReceiverModel {
             reader,
             newest: None,
             awaiting_full: true,
+            epoch: None,
+            keeps_epochs: true,
+            tables: BTreeMap::new(),
             pending: VecDeque::new(),
             sizes,
             ack: None,
             staged: Vec::new(),
+            stamps: BTreeMap::new(),
             stats: ReceiverStats::default(),
         }
     }
@@ -946,9 +1682,13 @@ impl ReceiverModel {
                 self.pending.push_back((tick, region, change));
                 Some(Upward::Delivered(id))
             }
-            Control::Full { tick, regions, spawns } => {
-                assert!(self.awaiting_full, "a full frame answers a request or a join");
+            Control::Full { tick, epoch, regions, spawns } => {
+                // Staged whether or not it was asked for: it replaces what the client
+                // holds, and from now a state datagram must carry its epoch.
+                self.stats.unasked_full += u32::from(!self.awaiting_full);
                 self.awaiting_full = false;
+                self.epoch = Some(epoch);
+                self.tables.clear();
                 self.handles.clear();
                 self.released.clear();
                 for (_, slot) in std::mem::take(&mut self.slots) {
@@ -956,10 +1696,12 @@ impl ReceiverModel {
                 }
                 let mut frame = StagedFrame::resync(tick);
                 for (region, message) in regions {
+                    self.stamps.insert((tick, region), tick);
                     frame.regions.insert(region, RegionChange::Relevant(message));
                 }
+                self.note_tables(&frame.regions);
                 for spawn in &spawns {
-                    self.handles.insert(spawn.handle, spawn.key).expect("fresh handles");
+                    self.handles.insert(spawn.handle, spawn.key()).expect("fresh handles");
                     self.stage_spawn(&mut frame, spawn);
                 }
                 frame.time_scale = Some(TimeScale::REAL_TIME);
@@ -974,9 +1716,27 @@ impl ReceiverModel {
         }
     }
 
-    /// The client asks for a full frame: nothing is staged until it arrives.
+    /// The client asks for a full frame: nothing is staged until one arrives.
     pub fn request_full(&mut self) {
         self.awaiting_full = true;
+    }
+
+    /// What the region changes of a staged frame leave of each region's table.
+    fn note_tables(&mut self, regions: &BTreeMap<RegionId, RegionChange>) {
+        for (&region, change) in regions {
+            match change {
+                RegionChange::Relevant(document) => {
+                    self.tables.insert(region, document.assets.clone().unwrap_or_default());
+                }
+                RegionChange::Irrelevant => {
+                    self.tables.remove(&region);
+                }
+                RegionChange::Assets(table) => match self.tables.get_mut(&region) {
+                    Some(held) => *held = table.clone(),
+                    None => self.stats.tables_dropped += 1,
+                },
+            }
+        }
     }
 
     fn resolve(handles: &ConnectionHandles, handle: EntityHandle) -> Result<StableKey> {
@@ -996,7 +1756,7 @@ impl ReceiverModel {
     fn validate(&self, packet: &Packet) -> Result<ConnectionHandles> {
         let mut handles = self.handles.clone();
         for spawn in &packet.spawns {
-            handles.insert(spawn.handle, spawn.key)?;
+            handles.insert(spawn.handle, spawn.key())?;
             for data in &spawn.components {
                 self.check_length(data.component, &data.bytes)?;
             }
@@ -1016,6 +1776,12 @@ impl ReceiverModel {
 
     /// A datagram: staged whole as one frame, or dropped whole and not acknowledged.
     pub fn packet(&mut self, packet: &Packet) {
+        self.stats.heard_awaiting += u32::from(self.awaiting_full);
+        if self.keeps_epochs && self.epoch != Some(packet.epoch) {
+            // Its handles are another table's.
+            self.stats.other_epoch += 1;
+            return;
+        }
         let after_newest = self.newest.is_none_or(|newest| packet.tick.0 > newest.0);
         if self.awaiting_full || !after_newest {
             self.stats.late += 1;
@@ -1034,10 +1800,14 @@ impl ReceiverModel {
                 break;
             }
             regions.insert(*region, change.clone());
+            if matches!(change, RegionChange::Relevant(_)) {
+                self.stamps.insert((packet.tick, *region), *stamp);
+            }
         }
         if split {
             let mut frame = StagedFrame::new(packet.tick);
             self.pending.drain(..regions.len());
+            self.note_tables(&regions);
             frame.regions = regions;
             self.newest = Some(packet.tick);
             self.staged.push(frame);
@@ -1050,6 +1820,7 @@ impl ReceiverModel {
         };
         let mut frame = StagedFrame::new(packet.tick);
         self.pending.drain(..regions.len());
+        self.note_tables(&regions);
         frame.regions = regions;
         for spawn in &packet.spawns {
             // The server reassigns a slot only once the tombstone it owed is acknowledged.
@@ -1092,6 +1863,33 @@ impl ReceiverModel {
                 self.writer.release(slot).expect("held");
             }
         }
+        for &(key, tombstone) in &packet.key_tombstones {
+            // What the same tombstone would do under the handle the mirror holds for the
+            // key, or under the one a staged Left tombstone released for it; with neither,
+            // the tables are as they were. It is staged in every case, a resend too: the
+            // hook's rule for a Left tombstone settles an entity a load has placed since.
+            let held = handles.handle_of(key);
+            let released = self
+                .released
+                .iter()
+                .find(|&(_, &(named, _))| named == key)
+                .map(|(&handle, _)| handle);
+            if let Some(handle) = held {
+                handles.release(handle);
+            }
+            if let Some(handle) = held.or(released) {
+                if tombstone.cause == TombstoneCause::Left {
+                    self.released.insert(handle, (key, tombstone));
+                } else {
+                    self.released.remove(&handle);
+                }
+            }
+            frame.despawns.insert(key, tombstone);
+            if let Some(slot) = self.slots.remove(&key) {
+                self.writer.release(slot).expect("held");
+            }
+            self.stats.key_tombstones += 1;
+        }
         self.handles = handles;
         self.newest = Some(packet.tick);
         self.ack = Some(AckField::received(self.ack, packet.sequence));
@@ -1102,29 +1900,30 @@ impl ReceiverModel {
     /// Stages a spawn with its interpolation slot: none for a claimed entity, whose slot is
     /// released, else the slot it holds or a new one.
     fn stage_spawn(&mut self, frame: &mut StagedFrame, spawn: &WireSpawn) {
+        let key = spawn.key();
         let slot = if spawn.claimed {
-            if let Some(slot) = self.slots.remove(&spawn.key) {
+            if let Some(slot) = self.slots.remove(&key) {
                 self.writer.release(slot).expect("held");
             }
             None
         } else {
-            let slot = match self.slots.get(&spawn.key) {
+            let slot = match self.slots.get(&key) {
                 Some(&slot) => slot,
                 None => self.writer.allocate().expect("far fewer entities than slots"),
             };
-            self.slots.insert(spawn.key, slot);
+            self.slots.insert(key, slot);
             if let Some(position) = spawn.components.iter().find(|c| c.component == Position::KEY) {
                 self.writer.push(slot, state(frame.tick, &position.bytes)).expect("held");
             }
             Some(slot)
         };
         let staged = StagedSpawn {
-            origin: None,
+            origin: spawn.origin,
             region: spawn.region,
             slot,
             components: spawn.components.clone(),
         };
-        frame.spawns.insert(net_of(spawn.key), staged);
+        frame.spawns.insert(spawn.net, staged);
     }
 }
 
@@ -1138,6 +1937,7 @@ fn state(tick: Tick, bytes: &[u8]) -> ReceivedState {
         teleported: Tick(0),
         position: Vec3::new(word(0), word(4), Scalar::ZERO),
         rotation: Quat::IDENTITY,
+        phase: ReceivedPhase::NONE,
     }
 }
 
@@ -1150,6 +1950,74 @@ pub enum Change {
     Claimed(StableKey, bool),
     /// The client asks for a full frame.
     Resync,
+    /// The server's gather starts over, as after a whole-world load: its next frame is
+    /// full, the packer's mirror is replaced, and the client is owed a full frame it did
+    /// not ask for.
+    FullGather,
+    /// The region's asset table is replaced.
+    Assets(RegionId),
+}
+
+/// The rules of the packer and of the client's network half that a test may unset, to
+/// show the run each is for.
+#[derive(Clone, Copy, Debug)]
+pub struct Rules {
+    /// A document is queued only if the interest still holds its region, unopened, under
+    /// the stamp it was cut at, and a full frame only if no later one was cut for the
+    /// connection; any other is dropped and counted.
+    pub drop_stale_documents: bool,
+    /// The client's network half drops a request for a full frame while one is awaited.
+    pub one_request_awaited: bool,
+    /// A table replaced after a region's cut is queued behind the region's `Relevant`,
+    /// and one replaced after a full frame's cut behind that frame.
+    pub changes_wait: bool,
+    /// A request waits for `spacing` ticks after the cut of the last frame the client
+    /// asked for. Unset, after the cut of the connection's last frame of any kind, an
+    /// admission's and a gather's included.
+    pub asked_frames_alone_are_spaced: bool,
+    /// A connection whose request waits is sent its state datagrams until the frame's
+    /// cut. Unset, it is sent none from the request's arrival.
+    pub sent_until_the_cut: bool,
+    /// The request that frames dropped unread cause is sent at the network half's first
+    /// pass after the session reads again, and only if a full frame is still awaited.
+    /// Unset, at the drop.
+    pub asks_once_read: bool,
+    /// The request owed for frames dropped unread goes only if a full frame is still
+    /// awaited when the session reads again. Unset, it goes whatever was staged since.
+    pub asks_only_if_awaited: bool,
+    /// A gather's frame goes at once though a request of the connection waits out its
+    /// spacing, and so answers it. Unset, the gather's frame waits with the request.
+    pub a_gather_answers_at_once: bool,
+    /// A gather's frame that answered a request is none the client asked for: the next
+    /// request is spaced from the last frame that was. Unset, it counts as asked for.
+    pub a_gathers_frame_does_not_count: bool,
+}
+
+impl Rules {
+    pub const ALL: Self = Self {
+        drop_stale_documents: true,
+        one_request_awaited: true,
+        changes_wait: true,
+        asked_frames_alone_are_spaced: true,
+        sent_until_the_cut: true,
+        asks_once_read: true,
+        asks_only_if_awaited: true,
+        a_gather_answers_at_once: true,
+        a_gathers_frame_does_not_count: true,
+    };
+}
+
+/// What the harness keeps of a region sent to the client and not open, from the server's
+/// world alone and not from the packer's mirror: who resided in it at the cut, and who of
+/// them has left it since. It stands until the client's acknowledgement of that stamp
+/// arrives, or the report of its leave's delivery, or a full frame.
+#[derive(Debug)]
+struct Watch {
+    region: RegionId,
+    stamp: Tick,
+    cut: BTreeSet<StableKey>,
+    gone: BTreeSet<StableKey>,
+    leave: Option<MessageSequence>,
 }
 
 /// One server, one client, and the network between, stepped one server tick at a time.
@@ -1157,7 +2025,7 @@ pub struct Replication {
     pub server: Option<Simulation>,
     pub model: ServerModel,
     pub receiver: ReceiverModel,
-    pub client: Option<Simulation>,
+    pub app: ClientApp,
     pub skipped: Skipped,
     layout: LayoutConfig,
     baselines: Baselines,
@@ -1170,28 +2038,104 @@ pub struct Replication {
     changes: Vec<Change>,
     /// While set, staged frames wait on the network thread instead of reaching `app`.
     pub hold: bool,
+    /// While set, every datagram of the client's is lost: the server learns of nothing it
+    /// sent by datagram, while the reliable channel still carries both ways.
+    pub acks_lost: bool,
     held: Vec<StagedFrame>,
+    /// The most frames that wait unread while `hold` is set, as `lactose-net`'s
+    /// `MAX_FRAMES_UNREAD`: at one more, every frame that waits is dropped and the
+    /// receiver awaits a full frame. No run sets one but those that hold a window.
+    pub unread_cap: usize,
+    /// How many frames were dropped unread.
+    pub overrun: u32,
+    /// Whether frames were dropped unread and the request for them has not been sent.
+    owes_request: bool,
     /// How many ticks the client's replicated world runs behind the server.
     pub lag: u32,
-    /// Every frame handed to `app`, with the tick of the step that folded it.
+    /// Every frame handed to `app`.
     pub frames: Vec<Arc<StagedFrame>>,
     /// The replicated components of every claimed entity, by server tick.
     history: BTreeMap<Tick, BTreeMap<StableKey, BTreeSet<ComponentKey>>>,
     /// How many (frame, entity) pairs of exact rows were checked against `history`.
     pub whole_checks: u32,
-    /// How many region loads the client's world refused.
-    pub load_failures: usize,
+    watches: Vec<Watch>,
+    /// How many packets were checked against a region sent and not open.
+    pub unopened_checks: u32,
+    /// How many entities left a region between its document and its opening or the
+    /// delivery of its leave, as the server's world showed it.
+    pub departures_watched: u32,
+    /// How many acknowledgements the server received that echoed no current stamp.
+    pub stale_acknowledgements: u32,
+    pub rules: Rules,
+    /// The version of each region's asset table on the server, from zero.
+    tables: BTreeMap<RegionId, u64>,
+    /// The documents cut and not yet handed to the packer, each with the tick it arrives
+    /// at, in the order of their cuts.
+    late: Vec<(u32, Control)>,
+    /// How many ticks a document takes from its cut to the packer, least and most: the
+    /// background work that diffs it.
+    pub doc_delay: (u32, u32),
+    /// How many ticks a full frame that is wanted waits for its cut, least and most: a
+    /// place in the join budget.
+    pub cut_delay: (u32, u32),
+    /// When the full frame that is wanted is cut.
+    wanted: Option<u32>,
+    /// Whether the frame that is wanted is one the client asked for: a request made it
+    /// wanted, and no gather has started over since.
+    asked: bool,
+    /// Whether the frame that is wanted waits for the spacing.
+    spaced: bool,
+    /// How many ticks pass between the cuts of two frames the client asks for, as
+    /// `lactose-net`'s `RESYNC_SPACING_TICKS`; the short runs set none.
+    pub spacing: u32,
+    /// The tick of the connection's last cut, and of the last one the client asked for.
+    last_cut: Option<u32>,
+    asked_cut: Option<u32>,
+    /// The tick the client last staged a frame at, and the most ticks it has gone since
+    /// its first without staging one; a test sets the second to zero where it starts to
+    /// measure.
+    last_staged: Option<u32>,
+    pub longest_unstaged: u32,
+    /// The most spawns a full frame's message holds, as the cap of a message's size: one
+    /// that names more is not queued and is cut again.
+    pub frame_cap: usize,
+    /// How many times one full frame is cut again, as `lactose-net`'s
+    /// `MAX_FULL_FRAME_RECUTS`: each time but the last without its farthest region, the
+    /// last time of the player's own region alone.
+    pub max_recuts: u32,
+    /// How many times the frame that is wanted has been cut again, and the regions left
+    /// out of it, which stay out until it is queued and then enter as any region does.
+    recuts: u32,
+    left_out: Vec<RegionId>,
+    /// How many full frames were not queued for their size.
+    pub too_large: u32,
+    /// The regions of each cut, in the order of the cuts.
+    pub cut_regions: Vec<BTreeSet<RegionId>>,
+    /// Set when the player's own region alone did not fit: the connection has ended with
+    /// `JoinEnded`, and nothing more is cut, queued or sent.
+    pub join_ended: bool,
+    /// Whether the next step's gather starts over.
+    regather: bool,
+    /// How many documents arrived stale: after their region left, was cut again or was
+    /// replaced by a full frame, or, a full frame's, after a later one was cut.
+    pub stale_docs: u32,
+    /// How many requests for a full frame the client's network half dropped because one
+    /// was awaited.
+    pub requests_dropped: u32,
+    /// How many full frames were cut.
+    pub cuts: u32,
 }
 
 impl Replication {
     pub fn new(layout: LayoutConfig, entities: u64, relevant: &[RegionId], seed: u64) -> Self {
         let baselines = Baselines::default();
+        let app = ClientApp::new(baselines.clone(), seed);
         Self {
             server: Some(server(layout, entities)),
             model: ServerModel::new(relevant, baselines.clone()),
             receiver: ReceiverModel::new(sizes(types().registry())),
-            client: None,
-            skipped: Skipped::default(),
+            skipped: Arc::clone(&app.skipped),
+            app,
             layout,
             baselines,
             link: LinkConfig::PERFECT,
@@ -1202,12 +2146,43 @@ impl Replication {
             control_up: Reliable::new(),
             changes: Vec::new(),
             hold: false,
+            acks_lost: false,
             held: Vec::new(),
+            unread_cap: usize::MAX,
+            overrun: 0,
+            owes_request: false,
             lag: 2,
             frames: Vec::new(),
             history: BTreeMap::new(),
             whole_checks: 0,
-            load_failures: 0,
+            watches: Vec::new(),
+            unopened_checks: 0,
+            departures_watched: 0,
+            stale_acknowledgements: 0,
+            rules: Rules::ALL,
+            tables: BTreeMap::new(),
+            late: Vec::new(),
+            doc_delay: (0, 0),
+            cut_delay: (0, 0),
+            wanted: None,
+            asked: false,
+            spaced: false,
+            spacing: 0,
+            last_cut: None,
+            asked_cut: None,
+            last_staged: None,
+            longest_unstaged: 0,
+            frame_cap: usize::MAX,
+            max_recuts: 3,
+            recuts: 0,
+            left_out: Vec::new(),
+            too_large: 0,
+            cut_regions: Vec::new(),
+            join_ended: false,
+            regather: false,
+            stale_docs: 0,
+            requests_dropped: 0,
+            cuts: 0,
         }
     }
 
@@ -1216,6 +2191,7 @@ impl Replication {
         assert!(!self.model.joined, "cooked before the join");
         self.baselines.cooked.insert(region, Arc::new(baseline));
         self.model.baselines = self.baselines.clone();
+        self.app.baselines = self.baselines.clone();
     }
 
     pub fn world_mut(&mut self) -> &mut World {
@@ -1227,7 +2203,7 @@ impl Replication {
     }
 
     pub fn client(&self) -> &Simulation {
-        self.client.as_ref().expect("joined")
+        self.app.client.as_ref().expect("joined")
     }
 
     pub fn now(&self) -> u32 {
@@ -1242,11 +2218,211 @@ impl Replication {
         &mut self.rng
     }
 
-    /// One server tick: the step and its gather into the mirror; the script's changes;
-    /// what the server received; the packet; what the client received; its frames handed
-    /// to `app`; the client's replicated world stepped to `lag` ticks behind.
+    /// The document of `region` as the server's world holds it now, with the region's
+    /// table as it now is.
+    fn document(&self, region: RegionId) -> RegionRelevance {
+        let mut document = document(self.server().world(), region, self.baselines.of(region));
+        document.assets = Some(self.table(region));
+        document
+    }
+
+    /// The asset table of `region` on the server: one asset, at the region's version.
+    pub fn table(&self, region: RegionId) -> VersionTable {
+        let version = 1 + self.tables.get(&region).copied().unwrap_or(0);
+        let mut table = VersionTable::new();
+        table
+            .set(AssetId::from_bits(region.0), AssetVersion::from_bits(version).expect("not zero"));
+        table
+    }
+
+    /// A draw between `least` and `most`, which takes nothing from the run's randomness
+    /// when the two are equal, so a run that sets no delay is the run it was.
+    fn between(&mut self, (least, most): (u32, u32)) -> u32 {
+        if most <= least {
+            return least;
+        }
+        least + u32::try_from(self.rng.below(u64::from(most - least) + 1)).expect("small")
+    }
+
+    /// The connection wants a full frame: a join or a gather that started over, or, with
+    /// `asked`, the client's request. It is cut when its place comes. A request waits
+    /// for the spacing and changes nothing for a connection that wants a frame already.
+    /// A join's frame and a gather's are not delayed and do not count for the spacing,
+    /// and a gather's answers a request that waits.
+    fn want_full(&mut self, now: u32, asked: bool) {
+        if asked {
+            if self.wanted.is_none() {
+                let counted = self.rules.asked_frames_alone_are_spaced;
+                let last = if counted { self.asked_cut } else { self.last_cut };
+                let free = last.map_or(0, |cut| cut + self.spacing);
+                let at = now + self.between(self.cut_delay);
+                (self.wanted, self.asked, self.spaced) = (Some(at.max(free)), true, free > at);
+            }
+            return;
+        }
+        if self.wanted.is_none() || (self.spaced && self.rules.a_gather_answers_at_once) {
+            self.wanted = Some(now + self.between(self.cut_delay));
+        }
+        if self.rules.a_gathers_frame_does_not_count {
+            self.asked = false;
+        }
+        self.spaced = false;
+    }
+
+    /// The home region of the model's player: the one no full frame goes out without.
+    pub const OWN: RegionId = REGIONS[0];
+
+    /// A full frame that does not fit its message is not queued. Its request is made
+    /// again without the region farthest from the player's own, here the greatest, and
+    /// the last time allowed with the player's own alone; if that does not fit, the
+    /// connection ends. A region left out stays out until the frame is queued: it leaves
+    /// the model's relevant set at the next cut, whose interest is the first without it.
+    fn cut_again(&mut self, now: u32) {
+        self.too_large += 1;
+        let others: Vec<RegionId> = self
+            .model
+            .relevant
+            .iter()
+            .copied()
+            .filter(|region| *region != Self::OWN && !self.left_out.contains(region))
+            .collect();
+        if others.is_empty() || self.recuts >= self.max_recuts {
+            self.join_ended = true;
+            return;
+        }
+        self.recuts += 1;
+        let last = self.recuts == self.max_recuts;
+        let leaving = if last { others } else { vec![*others.last().expect("not empty")] };
+        self.left_out.extend(leaving);
+        // The connection keeps its place: the cut is asked again at once.
+        self.wanted = Some(now);
+    }
+
+    /// Whether the connection's full frame is cut and its documents not yet with the
+    /// packer: nothing is queued for the connection, and nothing of its relevance
+    /// changes, until the frame is queued.
+    fn awaits_frame(&self) -> bool {
+        let epoch = self.model.interest.epoch;
+        self.late
+            .iter()
+            .any(|(_, late)| matches!(late, Control::Full { epoch: of, .. } if *of == epoch))
+    }
+
+    /// Whether the document of `region` under its current stamp is not yet with the
+    /// packer.
+    fn awaits_document(&self, region: RegionId) -> bool {
+        let Some(state) = self.model.interest.regions.get(region) else { return false };
+        self.late.iter().any(|(_, late)| {
+            matches!(late, Control::Region { region: of, tick, .. }
+                if *of == region && *tick == state.stamp)
+        })
+    }
+
+    /// A message whose documents `app` is still diffing: it reaches the packer when they
+    /// are done.
+    fn await_documents(&mut self, now: u32, control: Control) {
+        let wait = self.between(self.doc_delay);
+        if wait == 0 {
+            self.documents_arrived(now, control);
+        } else {
+            self.late.push((now + wait, control));
+        }
+    }
+
+    /// The documents that reach the packer at `now`, in the order of their cuts.
+    fn documents_due(&mut self, now: u32) {
+        let (due, later): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.late).into_iter().partition(|&(at, _)| at <= now);
+        self.late = later;
+        for (_, control) in due {
+            self.documents_arrived(now, control);
+        }
+    }
+
+    /// The one rule of a document that arrives: it is queued only if the interest still
+    /// holds its region, unopened, under the stamp it was cut at, or, for a full frame,
+    /// only if no later one was cut. What changed in its regions since the cut is queued
+    /// behind it.
+    fn documents_arrived(&mut self, now: u32, control: Control) {
+        let current = match &control {
+            Control::Region { region, tick, .. } => {
+                let state = self.model.interest.regions.get(*region);
+                state.is_some_and(|state| state.stamp == *tick && !state.open)
+            }
+            Control::Full { epoch, .. } => *epoch == self.model.interest.epoch,
+        };
+        if !current {
+            self.stale_docs += 1;
+            if self.rules.drop_stale_documents {
+                return;
+            }
+        }
+        if let Control::Full { spawns, .. } = &control
+            && current
+        {
+            if spawns.len() > self.frame_cap {
+                self.cut_again(now);
+                return;
+            }
+            // Queued: what was left out of it enters as any region does, ahead of what
+            // the script asked meanwhile. The packer decides a region's relevance once a
+            // gathered frame: of the changes of one region that waited, the last stands.
+            // Applied one after another they made a region enter, leave and enter in
+            // one tick, and queued two documents of one stamp.
+            self.recuts = 0;
+            let entering = std::mem::take(&mut self.left_out);
+            let mut changes: Vec<Change> =
+                entering.into_iter().map(|region| Change::Relevant(region, true)).collect();
+            for change in std::mem::take(&mut self.changes) {
+                if let Change::Relevant(region, _) = &change {
+                    let region = *region;
+                    changes.retain(|earlier| {
+                        !matches!(earlier, Change::Relevant(other, _) if *other == region)
+                    });
+                }
+                changes.push(change);
+            }
+            self.changes = changes;
+        }
+        let documents = control.documents();
+        self.control_down.send(now, control, &self.link, &mut self.rng);
+        if self.rules.changes_wait {
+            for (region, stated) in documents {
+                if self.table(region) != stated {
+                    let assets = self.assets(region, Tick(now));
+                    self.control_down.send(now, assets, &self.link, &mut self.rng);
+                }
+            }
+        }
+    }
+
+    /// The message that replaces the client's table of `region` with the server's.
+    fn assets(&mut self, region: RegionId, tick: Tick) -> Control {
+        let change = RegionChange::Assets(self.table(region));
+        Control::Region { id: self.model.next_id(), tick, region, change }
+    }
+
+    fn residents(&self, region: RegionId) -> BTreeSet<StableKey> {
+        let world = self.server().world();
+        self.model
+            .mirror
+            .keys()
+            .copied()
+            .filter(|&key| world.region_of(key) == Some(region))
+            .collect()
+    }
+
+    /// One server tick: the step and its gather into the mirror; the script's changes,
+    /// each new region's document cut now; what the server received; the packet; what
+    /// the client received; its frames handed to `app`; the client's replicated world
+    /// stepped to `lag` ticks behind; what it sends back.
     pub fn tick(&mut self, executor: &Executor) {
         let mut server = self.server.take().expect("present between ticks");
+        if std::mem::take(&mut self.regather) {
+            let gather =
+                server.world_mut().service_mut::<GatherState>().expect("setup inserted it");
+            *gather = GatherState::new();
+        }
         server = executor.block_on(server.step(executor, TickInput::default())).expect("a step");
         server = executor.block_on(server.run_passes(executor)).expect("the passes");
         let gathered =
@@ -1256,40 +2432,128 @@ impl Replication {
         self.model.absorb(&gathered);
         let rows = replicated_rows(server.world());
         self.server = Some(server);
+        let world = self.server.as_ref().expect("just put back").world();
+        for watch in &mut self.watches {
+            for &key in &watch.cut {
+                if world.region_of(key) != Some(watch.region) && watch.gone.insert(key) {
+                    self.departures_watched += 1;
+                }
+            }
+        }
 
-        let mut resync = !self.model.joined;
+        if self.join_ended {
+            return;
+        }
+        if self.model.void || !self.model.joined {
+            self.want_full(now, false);
+        }
+        // Between the cut of the connection's full frame and the queueing of the frame
+        // nothing of its relevance changes: what the script asks waits, through every
+        // cut of a frame that is cut again.
+        let held = self.awaits_frame() || self.recuts > 0;
+        let mut waiting = Vec::new();
         for change in std::mem::take(&mut self.changes) {
             let control = match change {
-                Change::Relevant(region, relevant) => {
-                    self.model.set_relevant(region, relevant, tick)
+                Change::Relevant(..) if held => {
+                    waiting.push(change);
+                    None
+                }
+                Change::Relevant(region, true) => {
+                    let document = self.document(region);
+                    let control = self.model.set_relevant(region, Some(document), tick);
+                    if let Some(control) = control {
+                        let cut = self.residents(region);
+                        let gone = BTreeSet::new();
+                        self.watches.push(Watch { region, stamp: tick, cut, gone, leave: None });
+                        self.await_documents(now, control);
+                    }
+                    None
+                }
+                Change::Relevant(region, false) => {
+                    let control = self.model.set_relevant(region, None, tick);
+                    if let Some(Control::Region { id, .. }) = &control {
+                        for watch in &mut self.watches {
+                            if watch.region == region && watch.leave.is_none() {
+                                watch.leave = Some(*id);
+                            }
+                        }
+                    }
+                    control
                 }
                 Change::Claimed(key, claimed) => {
                     self.model.set_claimed(key, claimed);
                     None
                 }
                 Change::Resync => {
-                    self.receiver.request_full();
-                    self.control_up.send(now, Upward::Resync, &self.link, &mut self.rng);
+                    self.ask_resync(now);
                     None
+                }
+                Change::FullGather => {
+                    self.regather = true;
+                    None
+                }
+                Change::Assets(region) => {
+                    *self.tables.entry(region).or_default() += 1;
+                    // To a client that was sent the region, and behind the region's
+                    // `Relevant` and the connection's full frame if either is not queued.
+                    let sent =
+                        self.model.joined && self.model.interest.regions.get(region).is_some();
+                    let waits = held || self.awaits_document(region);
+                    let queued = sent && !(waits && self.rules.changes_wait);
+                    queued.then(|| self.assets(region, tick))
                 }
             };
             if let Some(control) = control {
                 self.control_down.send(now, control, &self.link, &mut self.rng);
             }
         }
+        waiting.append(&mut self.changes);
+        self.changes = waiting;
         for ack in self.up.due(now) {
             self.model.interest.acknowledge(ack);
         }
         for message in self.control_up.due(now) {
             match message {
-                Upward::Delivered(id) => self.model.delivered(id),
-                Upward::Resync => resync = true,
+                Upward::Delivered(id) => {
+                    self.watches.retain(|watch| watch.leave != Some(id));
+                    self.model.delivered(id, tick);
+                }
+                Upward::Ready(ready) => {
+                    let current = self.model.interest.regions.get(ready.region);
+                    if current.is_none_or(|state| state.stamp != ready.tick) {
+                        self.stale_acknowledgements += 1;
+                    }
+                    self.watches.retain(|watch| {
+                        watch.leave.is_some()
+                            || watch.region != ready.region
+                            || watch.stamp != ready.tick
+                    });
+                    self.model.ready(ready, tick);
+                }
+                Upward::Resync => self.want_full(now, true),
             }
         }
-        if resync {
-            let full = self.model.resync(tick);
-            self.control_down.send(now, full, &self.link, &mut self.rng);
+        if self.wanted.is_some_and(|at| at <= now) {
+            self.wanted = None;
+            self.last_cut = Some(now);
+            // A frame cut again for its size is the frame it was: asked for or not.
+            if self.asked {
+                self.asked_cut = Some(now);
+            }
+            self.spaced = false;
+            for region in &self.left_out {
+                self.model.relevant.remove(region);
+            }
+            self.cut_regions.push(self.model.relevant.clone());
+            let regions: Vec<RegionId> = self.model.relevant.iter().copied().collect();
+            let documents =
+                regions.into_iter().map(|region| (region, self.document(region))).collect();
+            let full = self.model.resync(tick, documents);
+            self.cuts += 1;
+            self.watches.clear();
+            self.await_documents(now, full);
         }
+        self.documents_due(now);
         let mut claimed = BTreeMap::new();
         for ((key, component), _) in rows {
             if self.model.claimed.contains(&key) {
@@ -1298,8 +2562,11 @@ impl Replication {
         }
         self.history.insert(tick, claimed);
         self.model.assert_owed_tombstones_follow();
-        let packet = self.model.pack(tick);
-        self.down.send(now, packet, &self.link, &mut self.rng);
+        let silent = !self.rules.sent_until_the_cut && self.wanted.is_some();
+        if !silent && let Some(packet) = self.model.pack(tick) {
+            self.check_unopened(&packet);
+            self.down.send(now, packet, &self.link, &mut self.rng);
+        }
 
         for control in self.control_down.due(now) {
             if let Some(upward) = self.receiver.control(control) {
@@ -1309,18 +2576,100 @@ impl Replication {
         for packet in self.down.due(now) {
             self.receiver.packet(&packet);
         }
-        if let Some(ack) = self.receiver.ack() {
+        if let Some(ack) = self.receiver.ack()
+            && !self.acks_lost
+        {
             self.up.send(now, ack, &self.link, &mut self.rng);
         }
         let staged = std::mem::take(&mut self.receiver.staged);
         for frame in &staged {
             self.check_whole(frame);
         }
+        if !staged.is_empty() {
+            self.last_staged = Some(now);
+        }
+        if let Some(last) = self.last_staged {
+            self.longest_unstaged = self.longest_unstaged.max(now - last);
+        }
         self.held.extend(staged);
+        if self.hold && self.held.len() > self.unread_cap {
+            // Nobody reads. The frames that wait are dropped, and from here the receiver
+            // awaits a full frame, which replaces what they would have built.
+            self.overrun += u32::try_from(self.held.len()).expect("small");
+            self.held.clear();
+            self.receiver.request_full();
+            if self.rules.asks_once_read {
+                self.owes_request = true;
+            } else {
+                self.control_up.send(now, Upward::Resync, &self.link, &mut self.rng);
+            }
+        }
         if !self.hold {
+            // The session read: the request owed goes now, unless a frame the server
+            // sent unasked has ended the wait meanwhile.
+            let awaited = self.receiver.awaiting_full || !self.rules.asks_only_if_awaited;
+            if std::mem::take(&mut self.owes_request) && awaited {
+                self.control_up.send(now, Upward::Resync, &self.link, &mut self.rng);
+            }
             self.hand_over();
         }
         self.step_client(executor, now.saturating_sub(self.lag));
+    }
+
+    /// Sends `upward` to the server on the reliable channel, as a client that is not this
+    /// model's might.
+    pub fn send_up(&mut self, upward: Upward) {
+        let now = self.now();
+        self.control_up.send(now, upward, &self.link, &mut self.rng);
+    }
+
+    /// The client asks for a full frame, and nothing is staged until one arrives. Its
+    /// network half drops the request while one is awaited.
+    fn ask_resync(&mut self, now: u32) {
+        if self.receiver.awaiting_full && self.rules.one_request_awaited {
+            self.requests_dropped += 1;
+            return;
+        }
+        self.receiver.request_full();
+        self.control_up.send(now, Upward::Resync, &self.link, &mut self.rng);
+    }
+
+    /// The plan's two rules for a region sent and not open, checked against the server's
+    /// world and the harness's own record of who was there at the cut: the packet names no
+    /// entity residing in a region the client has not acknowledged, by a spawn, a move, a
+    /// row or a removal; and it names nothing at all, a tombstone included, of an entity
+    /// that has left such a region since its document, wherever that entity is now.
+    fn check_unopened(&mut self, packet: &Packet) {
+        if self.watches.is_empty() {
+            return;
+        }
+        let world = self.server().world();
+        let handles = &self.model.interest.handles;
+        let of = |handle: EntityHandle| handles.key_of(handle).expect("a handle of the table");
+        let mut stated: BTreeSet<StableKey> = packet.spawns.iter().map(WireSpawn::key).collect();
+        stated.extend(packet.moves.iter().map(|&(handle, _)| of(handle)));
+        stated.extend(packet.removed.iter().map(|&(handle, _)| of(handle)));
+        stated.extend(packet.rows.iter().map(|row| of(row.handle)));
+        let mut named = stated.clone();
+        named.extend(packet.tombstones.iter().map(|&(handle, _)| of(handle)));
+        named.extend(packet.key_tombstones.iter().map(|&(key, _)| key));
+        for watch in &self.watches {
+            if watch.leave.is_none() {
+                for &key in &stated {
+                    assert_ne!(
+                        world.region_of(key),
+                        Some(watch.region),
+                        "{key:?} is named in {:?}, sent at {:?} and not acknowledged",
+                        watch.region,
+                        watch.stamp
+                    );
+                }
+            }
+            for key in &watch.gone {
+                assert!(!named.contains(key), "{key:?} left {watch:?} and is named");
+            }
+        }
+        self.unopened_checks += 1;
     }
 
     /// Every frame holding an exact row of an entity holds one of each replicated
@@ -1337,51 +2686,67 @@ impl Replication {
         }
     }
 
-    /// Hands every held frame to `app`, which pushes it into the client's inbox: the
-    /// first, a full frame, builds the client at its tick.
+    /// Hands every held frame to `app` with the stamps of its documents: the first, a full
+    /// frame, builds the client at its tick.
     fn hand_over(&mut self) {
         for frame in std::mem::take(&mut self.held) {
+            let stamps = frame
+                .regions
+                .iter()
+                .filter(|(_, change)| matches!(change, RegionChange::Relevant(_)))
+                .map(|(&region, _)| {
+                    let stamp = self.receiver.stamps.remove(&(frame.tick, region));
+                    (region, stamp.expect("the receiver kept the stamp of every Relevant"))
+                })
+                .collect();
             let frame = Arc::new(frame);
-            if self.client.is_none() {
+            if self.app.client.is_none() {
                 assert!(frame.full, "the first frame is the join's");
-                let hook = ClientHook { skipped: Arc::clone(&self.skipped) };
-                let builder = client_builder(frame.tick, self.layout, hook);
-                self.client = Some(builder.build().expect("the client builds"));
+                self.app.build(frame.tick, self.layout);
             }
-            let client = self.client.as_mut().expect("built");
-            let inbox = client.world_mut().service_mut::<StagedInbox>().expect("setup");
-            assert!(inbox.push(Arc::clone(&frame)), "the receiver rules keep the inbox rule");
+            self.app.hand(Handed { frame: Arc::clone(&frame), stamps });
             self.frames.push(frame);
         }
     }
 
     /// Steps the client's replicated world to `through`, each step folding the frames
-    /// due at its tick.
+    /// due at its tick, and sends what its `app` answers: an acknowledgement of each
+    /// region it loaded, and a resync request for a load it refused.
     pub fn step_client(&mut self, executor: &Executor, through: u32) {
-        let Some(mut client) = self.client.take() else { return };
-        while client.tick().0 < through {
-            let loaded: Vec<RegionId> = client.world().regions().collect();
-            let next = Tick(client.tick().0 + 1);
-            let mut input = TickInput::default();
-            let inbox = client.world().service::<StagedInbox>().expect("setup");
-            for frame in inbox.due(next) {
-                fold_frame(&mut input, frame, &loaded, &self.baselines).expect("the fold");
+        self.app.step(executor, through);
+        let now = self.now();
+        for upward in std::mem::take(&mut self.app.outbox) {
+            match upward {
+                Upward::Resync => self.ask_resync(now),
+                other => self.control_up.send(now, other, &self.link, &mut self.rng),
             }
-            client = executor.block_on(client.step(executor, input)).expect("a client step");
-            self.load_failures += client.lifecycle_mut().take_load_failures().len();
         }
-        self.client = Some(client);
     }
 
     /// The client's world equals the server's in the relevant regions: the same regions
-    /// loaded, the same replicated rows; the handle mirrors equal; every unclaimed entity
-    /// presented through a slot holding a state, every claimed one through none.
+    /// loaded, each from its current document and acknowledged; the same replicated rows;
+    /// no set of departures standing; the handle mirrors equal; every unclaimed entity
+    /// presented through a slot holding a state, every claimed one through none. No load
+    /// was refused but for an entity the client still held elsewhere, and no spawn or
+    /// move was refused for a region whose load was pending.
     pub fn assert_converged(&self, what: &str) {
         let server = self.server().world();
         let client = self.client().world();
         let relevant = &self.model.relevant;
-        assert_eq!(self.load_failures, 0, "{what}: every region load the frames asked for");
+        assert_eq!(self.app.load_failures, 0, "{what}: every region load the frames asked for");
+        assert_eq!(self.app.pending_refusals, 0, "{what}: nothing named in a pending region");
         assert_eq!(&client.regions().collect::<BTreeSet<_>>(), relevant, "{what}: regions");
+        let regions = &self.model.interest.regions;
+        for &region in relevant {
+            let state = regions.get(region).expect("relevant");
+            assert!(state.open && state.ready, "{what}: {region:?} is {state:?}");
+            assert_eq!(self.app.loaded.get(&region), Some(&state.stamp), "{what}: {region:?}");
+            let table = self.receiver.tables.get(&region);
+            assert_eq!(table, Some(&self.table(region)), "{what}: the table of {region:?}");
+        }
+        assert!(self.late.is_empty() && self.wanted.is_none(), "{what}: documents still awaited");
+        assert!(regions.sets().is_empty(), "{what}: {:?} still stand", regions.sets());
+        assert!(self.watches.is_empty(), "{what}: {:?} still watched", self.watches);
         let expected = rows_in(server, relevant);
         let held = replicated_rows(client);
         if held != expected {
@@ -1481,12 +2846,19 @@ pub fn change_interest(
 /// depart, destroyed or moved to a third or fourth region the packer does not name, where a
 /// tombstone of them would reach the client: always while one is owed, at the window's end,
 /// and rarely else. One moved away often comes back, within a round trip or later
-/// (review r3, N6). The first
-/// departure fixes the region's relevance from then on, since the model's load places a
-/// region's cooked entities whatever the server holds (it has no overlay).
+/// (review r3, N6).
+///
+/// Two gates date from milestone 3, whose rules let a region's load meet a departure
+/// (the gap its README stated): the first departure fixes the region's relevance from
+/// then on, and an entity departs only when its departure reaches the client whatever
+/// the link does. Under milestone 4's rules neither is needed to converge, which the
+/// run with `gated` unset shows; they stay for the run that counts the entities that
+/// came back with their cooked rows, which they make common.
 pub struct CookedChurn {
     pub keys: Vec<StableKey>,
     window: Range<u32>,
+    /// Whether the two gates of milestone 3 apply.
+    pub gated: bool,
     pub frozen: bool,
     pub departures: u32,
     pub returns: u32,
@@ -1523,6 +2895,7 @@ impl CookedChurn {
         Self {
             keys,
             window,
+            gated: true,
             frozen: false,
             departures: 0,
             returns: 0,
@@ -1562,23 +2935,23 @@ impl CookedChurn {
         let forced = (owes || late) && !self.returned.contains(&key);
         if (forced || rng.chance(1))
             && replication.server().world().region_of(key) == Some(Self::REGION)
-            && Self::reaches(replication, key)
+            && (!self.gated || Self::reaches(replication, key))
         {
             // Into a region the packer does not name, so the client holds the entity only
             // in this one, which keeps `assert_cooked_rows` exact.
             let to = REGIONS[2 + usize::from(value % 3 == 2)];
-            let named = replication.model.named.contains(&to);
+            let named = replication.model.opened(to);
             let world = replication.world_mut();
             let destroyed = value.is_multiple_of(3) || named;
             if destroyed { world.despawn(key) } else { world.move_to_region(key, to) }
                 .expect("a live entity departs");
             self.record(replication, key, (!destroyed).then_some(to));
             self.departures += 1;
-            self.frozen = true;
+            self.frozen = self.gated;
         }
         // Back into the region, where the tombstone owed must follow it (review r3, N5).
         let away = replication.server().world().region_of(key).is_some_and(|r| r != Self::REGION);
-        if away && replication.model.named.contains(&Self::REGION) && rng.chance(50) {
+        if away && replication.model.opened(Self::REGION) && rng.chance(50) {
             let world = replication.world_mut();
             world.move_to_region(key, Self::REGION).expect("a live entity moves back");
             self.record(replication, key, Some(Self::REGION));
@@ -1634,10 +3007,7 @@ impl CookedChurn {
     /// Whether a departure of `key` now reaches the client whatever the link does: the
     /// packer names the region, so the region's last load is staged before anything sent
     /// from now on; the client resolves the handle the packer holds the entity under; and
-    /// no full frame is awaited, whose loads the model takes from the cooked baseline
-    /// whatever the server holds. Otherwise it may be the gap the README states (a load
-    /// whose state predates the departure, staged after the tombstone, or a load placing a
-    /// key live elsewhere), or the model's want of an overlay.
+    /// no full frame is awaited.
     fn reaches(replication: &Replication, key: StableKey) -> bool {
         let model = &replication.model;
         let resolves = model
@@ -1645,8 +3015,29 @@ impl CookedChurn {
             .entities
             .get(&key)
             .is_some_and(|entity| replication.receiver.resolves(entity.handle) == Some(key));
-        model.named.contains(&Self::REGION) && resolves && !replication.receiver.awaiting_full
+        model.opened(Self::REGION) && resolves && !replication.receiver.awaiting_full
     }
+}
+
+/// A replication of `entities`, each keyed by its number and spawned in its region,
+/// joined and settled with `relevant` relevant over a perfect link, the client one tick
+/// behind and its store answering at once.
+pub fn settled(entities: &[(u64, RegionId)], relevant: &[RegionId]) -> (Replication, Executor) {
+    let executor = executor(1);
+    let mut replication = Replication::new(LayoutConfig::default(), 0, relevant, 9);
+    replication.lag = 1;
+    for &(n, region) in entities {
+        let at = i32::try_from(n).expect("small");
+        replication
+            .world_mut()
+            .spawn(key(n), region, (Position { x: at, y: 0 }, Health(at)))
+            .expect("a fresh key");
+    }
+    for _ in 0..12 {
+        replication.tick(&executor);
+    }
+    replication.assert_converged("settled");
+    (replication, executor)
 }
 
 /// Stops every mover and lets the link settle, so the client catches up.

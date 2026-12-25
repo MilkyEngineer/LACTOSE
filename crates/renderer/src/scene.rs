@@ -249,6 +249,14 @@ pub struct SceneStats {
     pub triangles_dropped: u64,
     /// The clusters those frames found no entry for.
     pub clusters_dropped: u64,
+    /// The frames whose binning listed more than [`LightBin::LIGHTS`](crate::LightBin::LIGHTS)
+    /// lights in a bin: frames and not bins, so a frame counts once however many of its bins
+    /// did ([`CullReport::bins_overflowed`]). A frame is counted when its report is read, by
+    /// [`Renderer::open`] once its region's point is reached, and none is passed over; the
+    /// frames submitted and not yet read are not counted yet. It is not in `overflow_frames`,
+    /// which is the cull's. Zero on a renderer with no lighting, and always on null, which
+    /// runs no stage.
+    pub bin_overflow_frames: u64,
     /// The lights left out of a frame's set because the set was past
     /// [`GBufferDesc::lights`](crate::GBufferDesc::lights): the sum of
     /// [`LightStats::dropped`](crate::LightStats::dropped) over every call of
@@ -629,10 +637,12 @@ impl Renderer {
         report
     }
 
-    /// The counters of the latest frame whose cull has been read back:
-    /// [`open`](Self::open) reads a region's report once the region's point is reached,
-    /// so the report is of a frame at least one behind the frame being prepared. `None`
-    /// until one has been read, and on a renderer with no cull.
+    /// The counters of the latest frame whose cull has been read back, with the light bins
+    /// that frame overflowed: [`open`](Self::open) reads a region's report once the region's
+    /// point is reached, so the report is of a frame at least one behind the frame being
+    /// prepared. `None` until one has been read, and on a renderer with no cull. Where one
+    /// `open` finds two regions' points reached, the earlier's report is replaced unseen;
+    /// [`scene_stats`](Self::scene_stats) counts what both overflowed.
     #[must_use]
     pub fn cull_report(&self) -> Option<CullReport> {
         self.scene.as_deref()?.cull_report()

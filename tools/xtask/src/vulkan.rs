@@ -194,7 +194,7 @@ impl Driver {
         self == Self::MoltenVk
     }
 
-    /// Whether the gate's GPU-assisted form runs under it: not under MoltenVK, whose
+    /// Whether the Vulkan step's GPU-assisted form runs under it: not under MoltenVK, whose
     /// SPIRV-Cross fails on the layer's instrumented shaders.
     #[must_use]
     pub fn takes_gpu_assisted(self) -> bool {
@@ -202,9 +202,11 @@ impl Driver {
     }
 }
 
-/// The drivers `gpu` gates on with no `--driver`, on macOS, one after the other: each
-/// catches a missing barrier the other misses (the owner's ruling of 19 November 2026).
-pub const MACOS_GATE: [Driver; 2] = [Driver::MoltenVk, Driver::KosmicKrisp];
+/// The drivers `gpu`'s Vulkan step gates on with no `--driver`, on macOS, beside the Metal
+/// step: KosmicKrisp alone (the owner's ruling of 24 December 2026, D154). MoltenVK is run by
+/// name, before a merge that changes what it alone catches (`README.md`, "GPU runs"). The
+/// drivers a measurement runs under are `measure`'s own.
+pub const MACOS_GATE: [Driver; 1] = [Driver::KosmicKrisp];
 
 /// Metal API and shader validation, set as the Metal spike set them: API validation's
 /// assertions abort, its warnings and shader validation's reports go to standard error.
@@ -2693,7 +2695,6 @@ mod tests {
                 .filter(|driver| driver.metal_validation())
                 .collect();
         assert_eq!(under, [Driver::MoltenVk]);
-        assert_eq!(MACOS_GATE, [Driver::MoltenVk, Driver::KosmicKrisp]);
     }
 
     #[test]

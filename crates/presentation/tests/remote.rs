@@ -18,7 +18,7 @@ use lactose_core::{StableKey, Tick};
 use lactose_ecs::WorldKind;
 use lactose_math::{Quat, Scalar, Vec3};
 use lactose_net_api::{InterpolationSlot, RemoteSlot};
-use lactose_net_host::interpolation::{PresentationTime, ReceivedState};
+use lactose_net_host::interpolation::{PresentationTime, ReceivedPhase, ReceivedState};
 use lactose_net_host::{InterpolationBuffer, InterpolationReader, InterpolationWriter};
 use lactose_present_api::{InstanceRow, RenderTransform};
 use lactose_presentation::{PresentView, RemoteView, upload};
@@ -42,7 +42,13 @@ const NO_STATE: u64 = REMOTE + 3;
 
 fn state(tick: u32, x: f64) -> ReceivedState {
     let position = Vec3::new(Scalar::from_f64(x), Scalar::ZERO, Scalar::ZERO);
-    ReceivedState { tick: Tick(tick), teleported: Tick(0), position, rotation: Quat::IDENTITY }
+    ReceivedState {
+        tick: Tick(tick),
+        teleported: Tick(0),
+        position,
+        rotation: Quat::IDENTITY,
+        phase: ReceivedPhase::NONE,
+    }
 }
 
 fn remote() -> Remote {

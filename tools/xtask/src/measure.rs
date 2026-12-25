@@ -1763,7 +1763,7 @@ impl Options {
     fn drivers(&self) -> Vec<vulkan::Driver> {
         match self.driver {
             Some(driver) => vec![driver],
-            None if cfg!(target_os = "macos") => vulkan::MACOS_GATE.to_vec(),
+            None if cfg!(target_os = "macos") => MACOS_DRIVERS.to_vec(),
             None => vec![vulkan::Driver::System],
         }
     }
@@ -1778,7 +1778,7 @@ impl Options {
         }
         let drivers = match self.driver {
             Some(driver) => vec![driver],
-            None if mac => vulkan::MACOS_GATE.to_vec(),
+            None if mac => MACOS_DRIVERS.to_vec(),
             None => vec![vulkan::Driver::System],
         };
         let metal = mac && self.driver.is_none() && self.adapter.is_none();
@@ -1796,6 +1796,11 @@ impl Options {
         command
     }
 }
+
+/// The Vulkan drivers a measurement on a device runs under on macOS with no `--driver`, one
+/// after the other, each with files named for it. Not the gate's list, `vulkan::MACOS_GATE`:
+/// MoltenVK left the gate and stays measured (D154, 24 December 2026).
+const MACOS_DRIVERS: [vulkan::Driver; 2] = [vulkan::Driver::MoltenVk, vulkan::Driver::KosmicKrisp];
 
 /// What a measurement on a device runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4690,12 +4695,24 @@ mod tests {
         let text = markdown(&header, &[], "");
         assert!(text.starts_with("# tick-100k under kosmickrisp, apple-m1, 2026-11-15\n"));
         assert_eq!(header_stem(&sample_header()), "tick-100k-apple-m1-2026-11-15-short");
-        let both = parse(&["gpu-cost"]).unwrap().drivers();
-        let host: &[vulkan::Driver] =
-            if cfg!(target_os = "macos") { &vulkan::MACOS_GATE } else { &[vulkan::Driver::System] };
-        assert_eq!(both, host);
         let one = parse(&["gpu-cost", "--driver", "kosmickrisp"]).unwrap().drivers();
         assert_eq!(one, [vulkan::Driver::KosmicKrisp]);
+    }
+
+    /// On the Mac a measurement keeps both Vulkan drivers, whatever the gate runs under: a
+    /// file for each, and one for Metal where the measurement runs there.
+    #[test]
+    fn a_measurement_with_no_driver_runs_under_both_of_the_macs() {
+        use vulkan::Driver::{KosmicKrisp, MoltenVk, System};
+        let host: &[vulkan::Driver] =
+            if cfg!(target_os = "macos") { &[MoltenVk, KosmicKrisp] } else { &[System] };
+        for name in ["gpu-cost", "rhi-conformance"] {
+            assert_eq!(parse(&[name]).unwrap().drivers(), host, "{name}");
+        }
+        assert_eq!(
+            parse(&["surface-dispatch"]).unwrap().backends(true),
+            [Backend::Metal, Backend::Vulkan(MoltenVk), Backend::Vulkan(KosmicKrisp)]
+        );
     }
 
     /// `gpu-cost`'s salted source: every pipeline's pair of entries named once, each folding

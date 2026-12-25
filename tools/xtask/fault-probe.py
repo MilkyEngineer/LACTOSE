@@ -16,7 +16,7 @@ patch whose text is not in the copy exactly once removes the copy and exits 2.
 
 The run's validators are set here: on the Vulkan backend the layer's core, synchronisation and
 thread-safety validation, as `cargo xtask gpu` sets them, and Metal's API and shader validation
-on the Metal backend and under a Vulkan driver whose manifest names MoltenVK, as the gate runs
+on the Metal backend and under a Vulkan driver whose manifest names MoltenVK, as `gpu` runs
 them; under another driver Metal's are cleared. The driver and the layer are the caller's: on
 the Vulkan backend `VK_DRIVER_FILES` names the driver, and the layer is found as the loader
 finds it (`VK_IMPLICIT_LAYER_PATH`, as `cargo xtask gpu` loads it), so a hand run sets them as

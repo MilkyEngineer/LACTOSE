@@ -30,6 +30,10 @@
 use crate::packed::packed;
 use crate::protocol;
 
+mod departure;
+mod solver;
+mod terrain;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU32;
 use std::ops::Range;
@@ -67,7 +71,7 @@ use lactose_net_host::packet::{
     AckField, ConnectionHandles, EntityHandle, PacketRecord, PacketSequence,
 };
 use lactose_net_host::transport::{
-    ConnectionId, Datagram, LinkStats, MAX_DATAGRAM_BYTES, Transport, TransportEvent,
+    ConnectionId, Datagram, LinkStats, MAX_DATAGRAM_BYTES, PlayerKey, Transport, TransportEvent,
 };
 use lactose_net_host::{ClockEstimate, InterpolationBuffer};
 use lactose_physics_api::{
@@ -167,6 +171,18 @@ fn steer(
         hop.set_if_neq(Hop(HOP_IDLE));
         return;
     }
+    walk(*dt, input, body, hop, transform, velocity);
+}
+
+/// One tick of the character by its input, wherever it stands.
+fn walk(
+    dt: TickDelta,
+    input: &PlayerInput,
+    body: &RigidBody,
+    mut hop: Mut<Hop>,
+    mut transform: Mut<Transform>,
+    mut velocity: Mut<Velocity>,
+) {
     let axis = Scalar::from_i32(i32::from(AXIS_SCALE));
     let turn = Scalar::from_i32(i32::from(input.movement.x)) / axis * Scalar::TWO;
     let forward = Scalar::from_i32(i32::from(input.movement.y)) / axis * Scalar::from_i32(4);
@@ -447,8 +463,9 @@ impl SessionApplier for Arena {
     }
 }
 
-/// The four scenes, the measurement's claim on approach, and the slot's thrown scene among
-/// proxies.
+/// The four scenes, the measurement's claim on approach, the slot's thrown scene among
+/// proxies, and two scenes of the probes alone: a second throw while the first set is up,
+/// and the dynamic capsule round the terrain's outer cells.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Scene {
     Capsule,
@@ -457,6 +474,8 @@ enum Scene {
     Claim,
     Approach,
     Proxies,
+    Overlapping,
+    Traversal,
 }
 
 impl Scene {
@@ -468,12 +487,14 @@ impl Scene {
             Self::Claim => "claim in contact",
             Self::Approach => "claim on approach",
             Self::Proxies => "fifty thrown bodies among proxies",
+            Self::Overlapping => "fifty thrown bodies over fifty",
+            Self::Traversal => "dynamic capsule on terrain",
         }
     }
 
     fn game(self) -> &'static Game {
         match self {
-            Self::Capsule | Self::Thrown => &DYNAMIC,
+            Self::Capsule | Self::Thrown | Self::Overlapping | Self::Traversal => &DYNAMIC,
             Self::Kinematic => &KINEMATIC,
             Self::Claim => &CRATES,
             Self::Approach => &APPROACH,
@@ -483,14 +504,20 @@ impl Scene {
 
     /// The scripted sample of `tick`. The walk: idle, ahead, a turn right, a turn left,
     /// back, idle; the claim scenes walk ahead into the crates and stop; the thrown scenes
-    /// hold `Throw` over phases 60 to 89 beside the walk.
+    /// hold `Throw` over phases 60 to 89 beside the walk, and the overlapping one over 160
+    /// to 189 too, its player standing until then so that the second set lands on the first.
     fn input(self, tick: Tick) -> PlayerInput {
+        if self == Self::Traversal {
+            return terrain::input(tick);
+        }
         let phase = tick.0 % CYCLE;
         let stick = |turn: f64, forward: f64| Axis2 {
             x: (turn * f64::from(AXIS_SCALE)) as i16,
             y: (forward * f64::from(AXIS_SCALE)) as i16,
         };
-        let movement = if matches!(self, Self::Claim | Self::Approach) {
+        let movement = if self == Self::Overlapping && phase <= 160 {
+            Axis2::ZERO
+        } else if matches!(self, Self::Claim | Self::Approach) {
             if (30..200).contains(&phase) { stick(0.0, 0.5) } else { Axis2::ZERO }
         } else {
             match phase {
@@ -502,15 +529,20 @@ impl Scene {
             }
         };
         let mut input = PlayerInput { movement, ..PlayerInput::IDLE };
-        if matches!(self, Self::Thrown | Self::Proxies) {
+        let throws: &[u32] = match self {
+            Self::Thrown | Self::Proxies => &[60],
+            Self::Overlapping => &[60, 160],
+            _ => &[],
+        };
+        for &start in throws {
             let throw = Actions::EMPTY.with(Action::Throw);
-            if (60..90).contains(&phase) {
+            if (start..start + 30).contains(&phase) {
                 input.held = throw;
             }
-            if phase == 60 {
+            if phase == start {
                 input.pressed = throw;
             }
-            if phase == 90 {
+            if phase == start + 30 {
                 input.released = throw;
             }
         }
@@ -521,7 +553,7 @@ impl Scene {
     /// from the second loses the client's datagrams over the frames that carry the press,
     /// and every fourth from the third cuts both directions for forty frames around it.
     fn faults(self) -> Faults {
-        Faults { thrown: self == Self::Thrown }
+        Faults { thrown: self == Self::Thrown, ..Faults::NONE }
     }
 }
 
@@ -605,10 +637,12 @@ enum Side {
 #[derive(Clone, Copy, Debug)]
 struct Faults {
     thrown: bool,
+    /// Whether the link loses no message at all, which a probe alone asks for.
+    lossless: bool,
 }
 
 impl Faults {
-    const NONE: Self = Self { thrown: false };
+    const NONE: Self = Self { thrown: false, lossless: false };
 
     /// The window `frame` lies in for datagrams leaving `from`, if any.
     fn window(self, from: Side, frame: u32) -> Option<Range<u32>> {
@@ -680,7 +714,10 @@ impl Link {
                 return;
             }
             at = window.end + DELAY;
-        } else if !control && self.draw(DRAW_LOSS, from, message, 0) % 1000 < LOSS_PERMILLE {
+        } else if !control
+            && !self.faults.lossless
+            && self.draw(DRAW_LOSS, from, message, 0) % 1000 < LOSS_PERMILLE
+        {
             self.dropped += 1;
             return;
         }
@@ -735,7 +772,7 @@ impl Transport for Throwaway {
         Ok(())
     }
 
-    fn poll(&mut self, events: &mut Vec<TransportEvent>) {
+    fn poll(&mut self, _now: Instant, events: &mut Vec<TransportEvent>) {
         if !self.connected {
             self.connected = true;
             events.push(TransportEvent::Connected(CONNECTION));
@@ -751,6 +788,10 @@ impl Transport for Throwaway {
 
     fn stats(&self, connection: ConnectionId) -> Option<LinkStats> {
         (connection == CONNECTION).then_some(self.stats)
+    }
+
+    fn player_key(&self, _: ConnectionId) -> Option<PlayerKey> {
+        None
     }
 
     fn disconnect(&mut self, _: ConnectionId) {}
@@ -797,9 +838,13 @@ type Fragments = (u8, BTreeMap<u8, Vec<u8>>);
 
 /// What one poll delivered, reassembled: each message whose fragments all arrived, in the
 /// order its first fragment did. Fragments of one message share a delivery frame.
-fn receive(transport: &mut dyn Transport, events: &mut Vec<TransportEvent>) -> Vec<(u8, Vec<u8>)> {
+fn receive(
+    transport: &mut dyn Transport,
+    now: Instant,
+    events: &mut Vec<TransportEvent>,
+) -> Vec<(u8, Vec<u8>)> {
     events.clear();
-    transport.poll(events);
+    transport.poll(now, events);
     let mut partial: BTreeMap<(u8, u16), Fragments> = BTreeMap::new();
     let mut order = Vec::new();
     for event in events.drain(..) {
@@ -1397,7 +1442,7 @@ impl Packer {
                 StructuralChange::Despawned { key, region } => {
                     self.mirror.remove(&key);
                     let cause = TombstoneCause::Destroyed;
-                    self.interest.leave(key, Tombstone { region, tick, cause });
+                    self.interest.leave(key, Tombstone { region, tick, cause })?;
                 }
                 StructuralChange::Removed { key, component } => {
                     if let Some(entity) = self.mirror.get_mut(&key)
@@ -1443,15 +1488,16 @@ impl Packer {
         Ok(WireSpawn { handle, key, net: net_of(world, key)?, claimed, components })
     }
 
-    /// A join or a resync at `tick`: every mirrored entity enters, the interest starts
-    /// over, and the full frame names each one whole. What was owed is superseded.
+    /// A join or a resync at `tick`: the interest is replaced by the one region and every
+    /// mirrored entity, each with its claim, and the full frame names each one whole. What
+    /// was owed is superseded.
     fn resync(&mut self, tick: Tick, world: &World) -> Result<Vec<WireSpawn>> {
-        let keys: Vec<StableKey> = self.mirror.keys().copied().collect();
-        for key in keys {
-            self.interest.enter(key)?;
-        }
-        self.sync_claims(world);
-        self.interest.resync(tick);
+        let claimed = |key: StableKey| {
+            world.get::<ClaimedBy>(key).is_some_and(|claim| claim.player == PLAYER)
+        };
+        let named: Vec<(StableKey, bool)> =
+            self.mirror.keys().map(|&key| (key, claimed(key))).collect();
+        self.interest.resync(tick, [REGION], named);
         self.joined = true;
         self.owed.clear();
         self.carried.clear();
@@ -1975,6 +2021,25 @@ struct Plan {
     flip: Option<(Side, u32)>,
     /// The tick after which the stream hash so far is kept.
     prefix: Option<u32>,
+    /// What only the probes change (`departure`).
+    probe: Probe,
+}
+
+/// What a probe changes of a run; [`Probe::NONE`], which every recorded scene and every
+/// measurement of one runs with, changes nothing.
+#[derive(Clone, Copy, Debug)]
+struct Probe {
+    /// The game run in place of the scene's.
+    game: Option<&'static Game>,
+    /// Whether the link loses nothing, by chance or by the scene's faults.
+    lossless: bool,
+    /// The tick of the full frame the client joins on. Before a later one than the first
+    /// the server applies the scene's script itself, until the client's own samples arrive.
+    join: u32,
+}
+
+impl Probe {
+    const NONE: Self = Self { game: None, lossless: false, join: 1 };
 }
 
 impl Plan {
@@ -1986,6 +2051,19 @@ impl Plan {
             link_seed: LINK_SEED,
             flip: None,
             prefix: None,
+            probe: Probe::NONE,
+        }
+    }
+
+    fn game(self) -> &'static Game {
+        self.probe.game.unwrap_or(self.scene.game())
+    }
+
+    fn faults(self) -> Faults {
+        if self.probe.lossless {
+            Faults { lossless: true, ..Faults::NONE }
+        } else {
+            self.scene.faults()
         }
     }
 }
@@ -2146,7 +2224,7 @@ fn run(
     observe: &mut Observe<'_>,
 ) -> Result<Outcome> {
     let cooked = Arc::new(InMemory::new()?);
-    let game = plan.scene.game();
+    let game = plan.game();
     let store = packed([(REGION.0, 0, 0, &*cooked.baseline)], |id, version| {
         UntypedHandle::new(id, version, Blob)
     });
@@ -2157,7 +2235,7 @@ fn run(
     server.resync(base);
     let mut server = Some(server);
 
-    let link = Arc::new(Mutex::new(Link::new(plan.link_seed, plan.scene.faults())));
+    let link = Arc::new(Mutex::new(Link::new(plan.link_seed, plan.faults())));
     let mut server_end = Throwaway::new(Arc::clone(&link), Side::Server);
     let mut client_side = Throwaway::new(Arc::clone(&link), Side::Client);
     let (mut to_client, mut to_server) = (Messenger::default(), Messenger::default());
@@ -2175,7 +2253,7 @@ fn run(
 
         // The server's half: what arrived, the frame, the update.
         let current = server.take().expect("held between frames");
-        for (kind, body) in receive(&mut server_end, &mut events) {
+        for (kind, body) in receive(&mut server_end, base, &mut events) {
             match kind {
                 INPUT => {
                     let packet = InputPacket::decode(&body)?;
@@ -2204,6 +2282,10 @@ fn run(
                         owed.push(tick);
                     }
                     input.inputs.insert(PLAYER, sample);
+                } else if plan.probe.join > 1 {
+                    let sample = plan.scene.input(tick).to_sample_bytes().to_vec();
+                    let sample = PlayerSample { input_tick: tick, substituted: false, sample };
+                    input.inputs.insert(PLAYER, sample);
                 }
                 Some(input)
             };
@@ -2224,8 +2306,8 @@ fn run(
         outcome.server_frozen_ticks += u32::from(frozen);
         packer.sync_claims(world);
         let tick = current.tick();
-        if n == 1 || resync_requested {
-            let join = if n == 1 {
+        if n == plan.probe.join || resync_requested {
+            let join = if n == plan.probe.join {
                 Some(player_entity(world, PLAYER).ok_or_else(|| invalid("the join did not run"))?)
             } else {
                 None
@@ -2245,7 +2327,7 @@ fn run(
             outcome.full_bytes.push(body.len());
             to_client.send(&mut server_end, FULL, &body)?;
             resync_requested = false;
-        } else if n % SEND_INTERVAL == 0 {
+        } else if n > plan.probe.join && n % SEND_INTERVAL == 0 {
             let mut delta = packer.pack(world, tick, inputs.echo.take(), inputs.consumed)?;
             outcome.whole_checks += packer.check_whole(&delta, world)?;
             if plan.flip == Some((Side::Server, n))
@@ -2257,7 +2339,7 @@ fn run(
             outcome.delta_bytes.push(body.len());
             to_client.send(&mut server_end, DELTA, &body)?;
         }
-        if n % 60 == 0 {
+        if n > plan.probe.join && n % 60 == 0 {
             packer.check_mirror(world)?;
             outcome.mirror_checks += 1;
         }
@@ -2300,14 +2382,14 @@ fn run(
             {
                 end.estimator.sent.clear();
             }
-            for (kind, body) in receive(&mut client_side, &mut events) {
+            for (kind, body) in receive(&mut client_side, base, &mut events) {
                 match kind {
                     FULL => {
                         let full = Full::decode(&body)?;
                         if end.is_none() {
                             let entity =
                                 full.join.ok_or_else(|| invalid("a resync before the join"))?;
-                            let accepted = JoinAccepted { player: PLAYER, tick: full.tick };
+                            let accepted = JoinAccepted { player: PLAYER, tick: full.tick, entity };
                             let shared = store.cooked.clone();
                             let config = world_config(layout);
                             let mut client = build_client(
@@ -2546,8 +2628,8 @@ fn client_frame(
 fn planned_substitution(plan: Plan, tick: Tick) -> bool {
     let t = tick.0;
     let stall = plan.clock == ClockScript::Drifting && (STALL.start..STALL.end + 40).contains(&t);
-    let faulted = (t.saturating_sub(24)..=t)
-        .any(|frame| plan.scene.faults().window(Side::Client, frame).is_some());
+    let faulted =
+        (t.saturating_sub(24)..=t).any(|frame| plan.faults().window(Side::Client, frame).is_some());
     stall || faulted
 }
 

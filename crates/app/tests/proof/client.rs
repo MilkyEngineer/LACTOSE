@@ -47,8 +47,8 @@ fn paced(server: u32, lead: u32, rate: u32, snap: bool) -> ClockEstimate {
 /// A client of the proof's game joined at tick zero with `lead`, its pacer as built:
 /// owing its first tick at once.
 fn built(executor: &Executor, content: &Arc<Content>, lead: u32) -> Client {
-    let accepted = JoinAccepted { player: PlayerId(1), tick: Tick(0) };
     let entity = StableKey::Net(NetId::runtime(NonZeroU64::MIN).expect("a runtime id"));
+    let accepted = JoinAccepted { player: PlayerId(1), tick: Tick(0), entity };
     let cooked = content.cooked.clone();
     build_client(executor, &GAME, WorldConfig::headless(), accepted, entity, lead, cooked)
         .expect("the client builds")
@@ -504,8 +504,8 @@ fn a_frame_older_than_the_ring_targets_its_tick_plus_the_lead_when_that_is_later
 fn a_prediction_world_under_anchored_regions_is_refused() {
     let executor = executor(2);
     let content = Content::new();
-    let accepted = JoinAccepted { player: PlayerId(1), tick: Tick(0) };
     let entity = StableKey::Net(NetId::runtime(NonZeroU64::MIN).expect("a runtime id"));
+    let accepted = JoinAccepted { player: PlayerId(1), tick: Tick(0), entity };
     let cooked = content.cooked.clone();
     let error = build_client(&executor, &GAME, anchored([100]), accepted, entity, LEAD, cooked)
         .err()
@@ -608,7 +608,7 @@ fn joined(body: Body, frozen: bool, frames: u32) -> Joined {
     let components = replicated(server.simulation().world(), entity);
     full.spawns.insert(net, StagedSpawn { origin: None, region: REGION, slot: None, components });
 
-    let accepted = JoinAccepted { player: PLAYER, tick: join };
+    let accepted = JoinAccepted { player: PLAYER, tick: join, entity };
     let cooked = content.cooked.clone();
     let mut client =
         build_client(&executor, &GAME, WorldConfig::headless(), accepted, entity, LEAD, cooked)

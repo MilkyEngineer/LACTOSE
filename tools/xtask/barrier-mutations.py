@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The renderer's barrier mutations (docs/verification.md, the rows of the barrier between
-dispatches, the scatter-to-vertex barrier and the barrier across frames), and the thirteen of
-the cull chain's sixteen hazards (crates/renderer/README.md, "The cull chain's hazards"), and
+dispatches, the scatter-to-vertex barrier and the barrier across frames), and the fifteen of
+the cull chain's eighteen hazards (crates/renderer/README.md, "The cull chain's hazards"), and
 the lighting's (the same README, "The G-buffer's concurrency" and "The G-buffer's calls").
 
 Every dependency between the scatter and the draw passes through device addresses, which the
@@ -49,8 +49,10 @@ first frame, the only one that vacates; rows 6 and 8 are one, the
 arguments' transition to `Indirect`. A transition that other rows share its two states with
 is dropped for the buffers the row names alone, which the mutant tells by the label the
 renderer made each with: the patch keeps each buffer's label in `lactose-rhi-vulkan`'s
-object. The README's last column says which can fail: a run marked review or null there is
-recorded and its survival shows nothing.
+object. Rows 17 and 18, the binning's, drop the whole call the row's transition is in, since
+another import's transition from `Undefined` in that call hides the row's alone. The README's
+last column says which can fail: a run marked review or null there is recorded and its
+survival shows nothing.
 
 Usage, from anywhere, under the GPU lock the host uses:
 
@@ -59,14 +61,14 @@ Usage, from anywhere, under the GPU lock the host uses:
 
 with `<out dir>` a directory outside the checkout (or under its `target` or `.scratchpad`),
 made if it is not there, and the gpu arguments what `cargo xtask gpu` takes, such as
-`--driver system --adapter "<the GPU's name>"`; with none on macOS the gate runs MoltenVK and
-KosmicKrisp both, and under `--gpu-assisted` the driver must be named. `--run` runs the named
-runs and their controls alone, in the order below. It writes each run's log,
-`<out>/<run>.log`, and the verdicts as lines of tab-separated values to standard output and to
-`<out>/barrier-mutations.tsv`: the run, its control, the driver, the gate's exit status, the
-verdict and what the report says of it. It exits 1 where a control failed or a mutant was
-killed, not bitten, not judged or not run, 2 where a patch does not apply, and 0 otherwise: a mutant
-missed is the record, not a failure of the script.
+`--driver system --adapter "<the GPU's name>"`; with none on macOS the gate runs KosmicKrisp
+alone. A mutant that MoltenVK alone catches, `lighting-local-read`, is run with `--driver
+moltenvk`. `--run` runs the named runs and their controls alone, in the order below. It
+writes each run's log, `<out>/<run>.log`, and the verdicts as lines of tab-separated values to
+standard output and to `<out>/barrier-mutations.tsv`: the run, its control, the driver, the
+gate's exit status, the verdict and what the report says of it. It exits 1 where a control
+failed or a mutant was killed, not bitten, not judged or not run, 2 where a patch does not
+apply, and 0 otherwise: a mutant missed is the record, not a failure of the script.
 """
 
 import glob
@@ -221,6 +223,21 @@ def drop_buffer(source, destination, labels=None):
     return (KEEP_LABEL if labels is not None else []) + [drop]
 
 
+def drop_call(source, destination):
+    """The patch that drops each call of buffer transitions that holds one from `source` to
+    `destination`, the call's other buffers' with it."""
+    old = """        let mut changes = Vec::with_capacity(transitions.len());
+        for (at, transition) in transitions.iter().enumerate() {
+            let Some(object) = self.buffer(transition.buffer) else { return };
+"""
+    return (ENCODER, old, f"""        if transitions.iter().any(|t| {{
+            t.from.state == BufferState::{source} && t.to.state == BufferState::{destination}
+        }}) {{
+            {MARK}            return;
+        }}
+{old}""")
+
+
 # A texture's closing transition in the arrivals pass.
 DROP_TEXTURE_CLOSE = (ENCODER, """            let Some(object) = self.image(transition.image) else { return };
 """, """            let Some(object) = self.image(transition.image) else { return };
@@ -308,6 +325,7 @@ WORLD = "device::a_world_stepped_and_extracted_renders_as_the_reference"
 GIVEN = "device::slots_freed_by_one_run_and_given_by_the_next_hold_the_new_instances"
 MOVED = "device::a_held_frame_draws_its_own_records_though_the_next_frame_moves_them"
 LIT = "device::lighting::the_lit_image_of_16_lights_is_the_reference_s"
+REPORTED = "device::lighting::each_frame_reports_its_own_bins_past_31_lights"
 # A renderer with scene stages, whose first frame vacates every line: `GIVEN`'s has none.
 VACATED = "device::scene::a_scenes_first_frame_places_after_vacating_every_line"
 
@@ -323,7 +341,8 @@ RUNS = [
     # The lag is the gate the test holds frame 1 behind, so the checkout unpatched is its
     # control.
     ("across-frames", [DROP_READ_TO_WRITE], MOVED, "control-unpatched", True),
-    # The cull chain's hazards: thirteen builds. A lagged row's control is its lag alone.
+    # The cull chain's hazards: fifteen builds, the last two, the binning's, after the
+    # lighting's. A lagged row's control is its lag alone.
     ("control-lag-reset", [LAG_RESET], None, None, False),
     ("control-lag-cull", [LAG_CULL], None, None, False),
     ("control-lag-vacate", [LAG_VACATE], None, None, False),
@@ -375,6 +394,15 @@ RUNS = [
      LIT, "control-unpatched", True),
     ("lighting-lights", drop_buffer("Undefined", "ShaderRead", ["cheddar::lights"]), LIT,
      "control-unpatched", True),
+    # The binning's adds to the cull's counters. Row 17 cannot fail: the compaction, which
+    # reads the counters just before, reads other words of them than the binning adds to, and
+    # row 1's barrier, which this run leaves, has the reset's zero before the reads and writes
+    # of every later dispatch. The compaction's transition would not do for the zero: it makes
+    # a write visible to reads alone.
+    ("hazard-17", [drop_call("ShaderRead", "ShaderWrite"), LAG_BIN, LAG_BIN_END], REPORTED,
+     "control-lag-bin", True),
+    ("hazard-18", [drop_call("ShaderWrite", "CopySource"), LAG_BIN, LAG_BIN_END], REPORTED,
+     "control-lag-bin", False),
 ]
 
 
@@ -485,12 +513,7 @@ def drivers(gpu_args):
     if sys.platform != "darwin":
         sys.exit("barrier-mutations: on this host the gate takes a driver: pass "
                  "`-- --driver system`")
-    if "--gpu-assisted" in gpu_args:
-        # The gate's GPU-assisted form leaves MoltenVK out, and the absence of its report
-        # would read as a control's failure.
-        sys.exit("barrier-mutations: under `--gpu-assisted` on macOS name the driver: pass "
-                 "`-- --gpu-assisted --driver kosmickrisp`")
-    return ["moltenvk", "kosmickrisp"]
+    return ["kosmickrisp"]
 
 
 def entry(report, test):

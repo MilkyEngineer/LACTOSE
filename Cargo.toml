@@ -30,6 +30,7 @@ lactose-physics-rapier = { path = "crates/physics-rapier" }
 lactose-anim = { path = "crates/anim" }
 lactose-predict = { path = "crates/predict" }
 lactose-input = { path = "crates/input" }
+lactose-net = { path = "crates/net" }
 lactose-net-api = { path = "crates/net-api" }
 lactose-net-host = { path = "crates/net-host" }
 lactose-io = { path = "crates/io" }
@@ -66,6 +67,12 @@ crossbeam-deque = "0.8"
 # Pinned exactly: the main thread's queue, on which `lactose-rhi-vulkan` takes the layer it made
 # for an AppKit view out of the view once the surface is destroyed.
 dispatch = "=0.2.0"
+# The operating system's source of randomness, for `lactose-net`'s cookie key, tokens, nonces
+# and player keys (milestone 4, decision 5.8).
+getrandom = { version = "0.4", default-features = false }
+# Pinned exactly: the MAC of `lactose-net`'s cookie, on the `digest` 0.10 that `sha2` 0.10
+# stands on. 0.13 asks for `digest` 0.11, a second copy of the tree (milestone 4, decision 5.8).
+hmac = { version = "=0.12.1", default-features = false }
 libc = "0.2"
 # Pinned exactly: libm releases swap in different algorithms, so a bump is a determinism change
 # that must regenerate and re-review crates/math/tests/golden/vectors.txt. Features are named

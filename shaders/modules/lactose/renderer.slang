@@ -138,11 +138,13 @@ public struct ViewData
 
 // The words of `CullCounts`, which the stages reach as an array of `uint` so that each add is
 // to one word through the pushed address: `reserved` (0), `unplaced` (16), `entries` (32),
-// `instances` (33).
+// `instances` (33); and the binning's, the bins that overflowed (34). The cull's reset zeroes
+// them all.
 public static const uint COUNTS_RESERVED = 0;
 public static const uint COUNTS_UNPLACED = 16;
 public static const uint COUNTS_ENTRIES = 32;
 public static const uint COUNTS_INSTANCES = 33;
+public static const uint COUNTS_BINS_OVERFLOWED = 34;
 // `CullCounts::BYTES` in words.
 public static const uint COUNTS_WORDS = 36;
 // `Pipeline::COUNT`.
