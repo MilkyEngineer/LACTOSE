@@ -139,25 +139,30 @@ async fn server_net_lane<T: Transport>(
 
 const TRY_PRIORITY: LoadPriority = LoadPriority(u8::MAX);
 
-/// A region's try, as `Client` takes one for each `Relevant` it is pushed: a hold on the
-/// set of the one baseline asset and a hold on the table the document names, from one
-/// background task. A new try takes its holds before the old one's are released, and its
-/// lookup is `Pending` through a retry, never the failure before the try.
+/// A document try, as `Client` begins one for a `Relevant` it is pushed (`README.md`, "The
+/// session", *A region's content*): from one background task, a hold on the set of the one
+/// baseline asset and, where the document carries a table, a hold on that table. Its
+/// lookup is `Pending` through a retry, never the failure before the try. A try that is
+/// over is released by a rule of its own (row 17 of the table) and never by the try that
+/// took its place: `over` stands for one that rule has found.
 fn try_lane(
     store: &dyn AssetResidency,
     baseline: &AssetSet,
-    table: &VersionTable,
-    before: Option<(HoldId, HoldId)>,
-) -> Result<(HoldId, HoldId)> {
-    let held = (store.hold(baseline, TRY_PRIORITY), store.hold_table(table, TRY_PRIORITY));
-    if let Some((old_baseline, old_table)) = before {
-        store.release(old_baseline)?;
-        store.release(old_table)?;
-    }
-    let ready = matches!(
-        (store.pinned(held.0), store.pinned(held.1)),
-        (Some(Readiness::Ready(_)), Some(Readiness::Ready(_)))
+    table: Option<&VersionTable>,
+    over: Option<(HoldId, Option<HoldId>)>,
+) -> Result<(HoldId, Option<HoldId>)> {
+    let held = (
+        store.hold(baseline, TRY_PRIORITY),
+        table.map(|table| store.hold_table(table, TRY_PRIORITY)),
     );
+    let ready = matches!(store.pinned(held.0), Some(Readiness::Ready(_)))
+        && held.1.is_none_or(|table| matches!(store.pinned(table), Some(Readiness::Ready(_))));
+    if let Some((old_baseline, old_table)) = over {
+        store.release(old_baseline)?;
+        if let Some(old_table) = old_table {
+            store.release(old_table)?;
+        }
+    }
     Ok(held)
 }
 

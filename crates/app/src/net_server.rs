@@ -51,8 +51,10 @@ use crate::stream::{StreamRefusal, Streamer};
 ///
 /// Four ticks are 66.7 ms, which is longer than the one region's diff on record (59.1 ms
 /// for 100,000 entities in the dev profile, `docs/verification.md`, the binds row), so a
-/// recorded frame seldom waits, and it is a tenth of the forty-two ticks a join's frame
-/// is in flight at the join budget.
+/// recorded frame that is due one document seldom waits for it, and it is a tenth of the
+/// forty-two ticks a join's frame is in flight at the join budget. A join's documents are
+/// made one after another by one task, so the frame that is due them waits for the last:
+/// the delay buys a recorded run no time there, and what the run sends is the same.
 pub const DOCUMENT_DELAY_TICKS: u32 = 4;
 
 /// When a server with clients runs what it does off the tick.
@@ -209,8 +211,9 @@ impl NetServer {
     /// Ends the session and hands the server back, for its journal's stop and its
     /// shutdown. `ServerSession::shutdown` ends every connection with `EndReason::Left`
     /// and closes the end; the packer's task is taken back from its job, if it is out,
-    /// and dropped with the session half; every document still in the making is awaited
-    /// and dropped. No `Leave` enters a frame: the world keeps its players' rows, as a
+    /// and dropped with the session half; the task that makes documents is awaited where
+    /// it is out, and what it made is dropped with what waited for it. No `Leave` enters a
+    /// frame: the world keeps its players' rows, as a
     /// world that stops does. The caller goes on pumping the network half until it is
     /// `closed`, which sends the ends.
     pub fn stop(self, executor: &Executor) -> NetStop<'_> {
@@ -256,7 +259,9 @@ pub struct NetOutput {
 /// session closed (`ServerSession::closed`) after its first step's poll: the network half
 /// was dropped or closed, which only the caller does while the server runs. That frame
 /// ran no tick and the events its poll read entered none; the caller ends as after any
-/// `Stop`, with [`NetServer::stop`].
+/// `Stop`, with [`NetServer::stop`]. A session is also closed once the packer's task is
+/// dropped, so a frame looks at the packer's job before it polls, and one whose job came
+/// back `Cancelled` is the first case and never this one.
 pub struct NetServerError {
     /// What failed.
     pub error: Error,

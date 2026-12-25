@@ -36,23 +36,25 @@ use crate::client::Client;
 /// once.
 pub const HOLD_LIMIT: Duration = Duration::from_secs(5);
 
-/// How a region's load failed on a client: the four ways of `README.md`, "The session",
-/// *A region that fails*.
+/// How a region's load failed on a client: the four failures of `README.md`, "The
+/// session", *A region's content* (row 14 of its table).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum RegionFault {
     /// The store's lookup of its baseline, or of an entry of its table, answered
     /// `Failed`.
     Lookup,
     /// A lookup had not answered when the hold reached [`HOLD_LIMIT`]. No proof of a
-    /// damaged file: the region asks once more when its lookup answers `Ready`.
+    /// damaged file: the loads go on, and a region this fault put out asks for one more
+    /// full frame when its content answers `Ready`.
     Limit,
     /// Its bundle could not be built from the message (`RegionRelevance::to_bundle`).
     Bundle,
     /// The sync point of one of the two worlds refused its bundle, for whatever cause:
     /// every refusal is counted. One made because the world held an entity of the bundle
-    /// in another region is a region's first failure and never its second, and the full
-    /// frame it asks for cannot meet that cause (`README.md`, "The session", *Every
-    /// refusal counts*).
+    /// in another region can only be of a `Relevant` outside a full frame. It is a
+    /// region's first failure, which the full frame it asks for cannot meet again, but in
+    /// one corner: a region with one failure counted that a full frame did not name
+    /// (`README.md`, "The session", *Every refusal counts*).
     Refused,
 }
 
@@ -76,10 +78,12 @@ impl Client {
 
     /// The regions this client plays without, each with its second failure: no
     /// `ClientReady` is sent for one, and the server holds the player at its border. An
-    /// entry leaves when its region leaves the client's relevance, and when a region out
-    /// by the limit has its count set back to one, which is when its content answers
-    /// `Ready` and the client asks for the one more full frame that tries it: from then
-    /// it is a region with one failure, in or out by what that frame does.
+    /// entry leaves in three places (`README.md`, "The session", *A region's content*,
+    /// rows 6, 1 and 7): at an `Irrelevant` of its region, which clears the count; at a
+    /// full frame that does not name its region; and when a region out by the limit has
+    /// its content answer `Ready` and the client asks for the one more full frame that
+    /// tries it. After the last two it is a region with one failure, in or out by what
+    /// its next try does.
     #[must_use]
     pub fn out(&self) -> &BTreeMap<RegionId, RegionFault> {
         todo!()
@@ -126,8 +130,10 @@ impl Client {
     /// at the next frame, the clock estimate is dropped and the record of what was
     /// reported is cleared. The regions the worlds hold stay loaded until the join's
     /// full frame replaces them, as at a resync. The count of a region's failures and
-    /// [`out`](Self::out) are kept: a count is cleared by a load in both worlds or by
-    /// the region's leaving relevance, and by nothing else.
+    /// [`out`](Self::out) are kept: a count is cleared by the acknowledgement of a load
+    /// in both worlds or by an `Irrelevant`, and by nothing else. The join's full frame
+    /// is read as any full frame is: a region with a count that it does not name is left
+    /// at one failure, whatever the count was.
     ///
     /// [`stopped`](Self::stopped) is cleared and [`own_region`](Self::own_region) is
     /// `None` again until the join's full frame is pushed. If that frame spawns the

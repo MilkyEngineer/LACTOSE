@@ -39,9 +39,11 @@ use crate::world::WorldConfig;
 /// overlays alive. The step that would make one more than this wait fails the journal
 /// instead ([`JournalState::Failed`] with `ResourceExhausted`, through `Source::Journal`):
 /// what the writer holds is never more than the segment in flight, this many waiting and
-/// the frames in hand, which are fewer than sixty. A disk that takes ten seconds over one
-/// replace has failed for this purpose: that is as long as the transport lets a client
-/// that fell silent stay (`lactose_net_host::transport::CONNECTION_TIMEOUT`).
+/// the frames in hand, which are fewer than sixty. Ten segments are ten seconds of ticks,
+/// as long as the transport lets a client that fell silent stay
+/// (`lactose_net_host::transport::CONNECTION_TIMEOUT`), and the eleventh is full eleven
+/// seconds after the segment in flight was handed over with none waiting: a disk that
+/// takes that long over one replace has failed for this purpose.
 /// [`Server::stop_journal`] is under no such bound: it adds nothing and writes what waits.
 pub const MAX_WAITING_SEGMENTS: usize = 10;
 
@@ -145,7 +147,9 @@ impl Server {
     /// [`JournalState::Stopped`], or to the state the journal was in if it was not
     /// writing. A failed write is the policy's, as in a step, and the state is `Failed`.
     /// It has no bound in time: over a disk that never answers it never resolves, and a
-    /// binary that must exit bounds it itself.
+    /// binary that must exit bounds it itself. The future owns the server, so giving up on
+    /// it drops the server, and a binary past its bound exits the process without
+    /// `Io::shutdown`, which waits for the IO pool's thread, stuck in the same replace.
     ///
     /// [`Server::shutdown`] does not call it. It drops the writer's task with what waited:
     /// an encoding that had not begun never runs and one under way may not reach its
