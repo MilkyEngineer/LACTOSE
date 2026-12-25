@@ -9,6 +9,7 @@
 mod common;
 
 mod channel;
+mod clumps;
 mod consumers;
 mod departures;
 mod failures;
