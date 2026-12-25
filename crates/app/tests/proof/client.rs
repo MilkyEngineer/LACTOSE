@@ -127,6 +127,8 @@ fn unresolvable(content: &Content, region: u64) -> RegionChange {
     assert!(matches!(store.newest(id), Readiness::Failed(_)), "the store has no such baseline");
     RegionChange::Relevant(RegionRelevance {
         region: RegionId(region),
+        stamp: Tick(0),
+        mode: RegionMode::Simulated,
         seed: region,
         baseline_hash,
         overlay: OverlayPayload::Cooked,
@@ -693,21 +695,17 @@ fn a_predicted_body_lands_as_the_servers_does_and_the_frames_after_correct_nothi
     assert_eq!(run.resyncs, 0);
 }
 
-/// Pins today's behaviour, a cost stated in the README: `RegionChange` carries no mode,
-/// so a region the server holds `Frozen` with its table published is folded `Simulated`,
-/// the client's kernel advances the counter the server's does not, and nearly every
-/// frame's rows correct it. The harness sends the claimed entity's rows every step, as
-/// `lactose-net-host`'s whole-send rule does. A mode variant is a `lactose-net-api` change;
-/// when it lands, this test asserts the region folds `Frozen` and the frames correct
-/// nothing.
+/// A region the server holds `Frozen` with its table published: the document says so, the
+/// fold loads it `Frozen`, no kernel of the client runs where none of the server's did, and
+/// the claimed entity's rows, sent every step as `lactose-net-host`'s whole-send rule does,
+/// correct nothing.
 #[test]
-fn a_region_the_server_holds_frozen_is_simulated_and_corrected_at_every_frame_today() {
+fn a_region_the_server_holds_frozen_folds_frozen_and_no_frame_corrects_it() {
     let run = joined(Body::None, true, 60);
-    assert_eq!(run.mode, Some(RegionMode::Simulated));
+    assert_eq!(run.mode, Some(RegionMode::Frozen));
     let ((_, server_count, _), (_, client_count, _)) = (run.server, run.client);
-    assert!(client_count > server_count, "the client's kernel ran where the server's did not");
-    assert!(run.corrected.len() >= 55, "a correction at nearly every frame: {:?}", run.corrected);
-    assert!(run.corrected.iter().all(|&(at, restored)| at == restored));
+    assert_eq!(client_count, server_count, "neither world's kernel ran over the region");
+    assert_eq!(run.corrected, []);
     assert_eq!(run.resyncs, 0);
 }
 
@@ -785,6 +783,96 @@ fn a_mode_the_fold_drops_with_its_table_does_not_outlive_it() {
     assert_eq!(full, (Some(RegionMode::Frozen), false), "a full frame drops both");
     let dropped = folded(vec![assets(), RegionChange::Irrelevant, relevant()], false);
     assert_eq!(dropped, (Some(RegionMode::Frozen), false), "so does `Irrelevant`");
+}
+
+/// `RegionChange::Mode` in the frames of one step: it enters behind the document of a region
+/// that left and returned; it is dropped for a region that is not loaded, so a later
+/// document's own mode stands; and what clears the region clears it, a full frame or an
+/// `Irrelevant`. It simulates nothing before the table is published.
+#[test]
+fn a_mode_folds_behind_its_regions_document_and_goes_with_the_region() {
+    let executor = executor(2);
+    let message = relevance(&executor, &Content::new(), &[1]).remove(0);
+    executor.shutdown();
+    let (simulated, frozen) = (RegionMode::Simulated, RegionMode::Frozen);
+    let relevant = |mode| RegionChange::Relevant(RegionRelevance { mode, ..message.clone() });
+    let mode = RegionChange::Mode;
+
+    assert_eq!(folded(vec![relevant(simulated)], false), (Some(simulated), true));
+    assert_eq!(folded(vec![relevant(frozen)], false), (Some(frozen), true));
+    let applied = folded(
+        vec![relevant(simulated), RegionChange::Irrelevant, relevant(simulated), mode(frozen)],
+        false,
+    );
+    assert_eq!(applied, (Some(frozen), true), "behind the document it follows");
+    assert_eq!(folded(vec![mode(simulated)], false), (None, false));
+    let dropped = folded(vec![mode(simulated), relevant(frozen)], false);
+    assert_eq!(dropped, (Some(frozen), true), "of a region not loaded");
+    let left = folded(
+        vec![relevant(simulated), RegionChange::Irrelevant, mode(simulated), relevant(frozen)],
+        false,
+    );
+    assert_eq!(left, (Some(frozen), true), "of a region that left in the step");
+    let cleared = folded(vec![relevant(simulated), mode(frozen), relevant(simulated)], true);
+    assert_eq!(cleared, (Some(simulated), true), "a later full frame clears it");
+    let unpublished = RegionChange::Relevant(RegionRelevance { assets: None, ..message.clone() });
+    let held = folded(vec![unpublished, mode(frozen), mode(simulated)], false);
+    assert_eq!(held, (Some(frozen), false), "its table is not published");
+}
+
+/// Modes and tables of a loaded region, a step each: the region simulates exactly where the
+/// server's last mode is `Simulated` and its table is published, in whichever order the two
+/// come, and through frames folded again while a pause keeps them queued.
+#[test]
+fn a_loaded_region_simulates_where_the_server_does_and_its_table_is_published() {
+    let executor = executor(2);
+    let content = Content::new();
+    let clock = Clock::new();
+    let mut message = relevance(&executor, &content, &[1]).remove(0);
+    let published = message.assets.take().expect("the server's region has its table");
+    message.mode = RegionMode::Frozen;
+    let mut client = client(&executor, &content, clock);
+    let mut full = StagedFrame::resync(Tick(client.tick().0 + 1));
+    full.regions.insert(RegionId(1), RegionChange::Relevant(message));
+    push(&mut client, full);
+    let (mut client, _) = frame(&executor, client, clock, 1, &mut sampled);
+    let (simulated, frozen) = (RegionMode::Simulated, RegionMode::Frozen);
+    assert_eq!(world(&client).region_mode(RegionId(1)), Some(frozen));
+    for (periods, change, expected) in [
+        (2, RegionChange::Assets(published), frozen),
+        (3, RegionChange::Mode(simulated), simulated),
+        (4, RegionChange::Mode(frozen), frozen),
+        (5, RegionChange::Mode(simulated), simulated),
+    ] {
+        let mut staged = StagedFrame::new(Tick(client.tick().0 + 1));
+        staged.regions.insert(RegionId(1), change);
+        push(&mut client, staged);
+        let out;
+        (client, out) = frame(&executor, client, clock, periods, &mut sampled);
+        assert_eq!((out.ticks, out.resync), (1, None));
+        assert_eq!(world(&client).region_mode(RegionId(1)), Some(expected), "step {periods}");
+    }
+    // A mode and a pause in one frame: folded at every frame until the unpause pops it.
+    let (mut client, _) = frame(&executor, client, clock, 6, &mut sampled);
+    let next = client.tick().0 + 1;
+    let mut paused = StagedFrame::new(Tick(next - 1));
+    paused.time_scale = Some(TimeScale::PAUSED);
+    paused.regions.insert(RegionId(1), RegionChange::Mode(frozen));
+    push(&mut client, paused);
+    for periods in 7..10 {
+        let out;
+        (client, out) = frame(&executor, client, clock, periods, &mut sampled);
+        assert_eq!(out.ticks, 0);
+        assert_eq!(world(&client).region_mode(RegionId(1)), Some(simulated), "not stepped");
+    }
+    let mut unpaused = StagedFrame::new(Tick(next));
+    unpaused.time_scale = Some(TimeScale::REAL_TIME);
+    push(&mut client, unpaused);
+    let (client, out) = frame(&executor, client, clock, 10, &mut sampled);
+    assert_eq!(out.ticks, 1);
+    assert_eq!(world(&client).region_mode(RegionId(1)), Some(frozen));
+    client.shutdown();
+    executor.shutdown();
 }
 
 // ---- The resync hint: the newest frame accepted ----

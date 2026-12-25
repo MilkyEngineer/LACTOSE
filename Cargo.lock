@@ -1029,6 +1029,7 @@ dependencies = [
  "lactose-reflect",
  "lactose-sim",
  "lactose-task",
+ "tracing",
 ]
 
 [[package]]
@@ -1044,10 +1045,12 @@ dependencies = [
  "lactose-math",
  "lactose-net-api",
  "lactose-physics-api",
+ "lactose-predict",
  "lactose-reflect",
  "lactose-sim",
  "lactose-task",
  "loom",
+ "tracing",
 ]
 
 [[package]]

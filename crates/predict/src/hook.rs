@@ -9,7 +9,9 @@ use std::sync::Arc;
 use lactose_bundle::ComponentData;
 use lactose_core::{ComponentKey, Error, ErrorKind, NetId, PredictionKey, Result, StableKey, Tick};
 use lactose_ecs::{ClaimedBy, RegionId, World};
-use lactose_net_api::{StagedFrame, StagedInbox, StagedSpawn, Tombstone, TombstoneCause};
+use lactose_net_api::{
+    StagedFrame, StagedInbox, StagedSpawn, StepChanges, Tombstone, TombstoneCause,
+};
 use lactose_reflect::{Reflect, TypeRole};
 use lactose_sim::{StagedState, StreamingAnchor};
 
@@ -28,9 +30,10 @@ use crate::staged_region::{place_residence, placed, placement_data};
 /// frame due at the tick from the world's `StagedInbox` (`pop_through(tick)`); in a
 /// re-simulated tick it applies the frames the ring's slot holds for the tick instead and
 /// pops nothing. It writes the tick it ran at into the record, which is how a step knows
-/// it ran. For each frame, oldest first, it applies what the README states under "The
-/// hook": binds, the spawns of proxies as upserts, the proxies' rows as this tick's
-/// position, moves, removals and tombstones, each proxy's
+/// it ran. An entry that a later frame of the tick unmakes ([`StepChanges`]) it leaves
+/// out: it writes nothing and records no fact. For each frame, oldest first, it applies
+/// what the README states under "The hook": binds, the spawns of proxies as upserts, the
+/// proxies' rows as this tick's position, moves, removals and tombstones, each proxy's
 /// [`StagedRegion`](crate::StagedRegion) spawned with it and rewritten after its upsert,
 /// move and release with where the entry left it; a full frame whole, as a rebuild. What a
 /// delta
@@ -73,10 +76,23 @@ impl StagedState for PredictionHook {
         keep_local(world, local, replaying);
         let mut facts = Vec::with_capacity(frames.len());
         let mut unechoed = 0;
-        for frame in &frames {
-            facts.push(apply_frame(world, local, frame, replaying, &mut unechoed));
+        let mut step = Step {
+            changes: StepChanges::of(&frames),
+            at: 0,
+            replaying,
+            unmade_claims: BTreeSet::new(),
+            destroyed: BTreeSet::new(),
+        };
+        for (at, frame) in frames.iter().enumerate() {
+            step.at = at;
+            facts.push(apply_frame(world, local, frame, &mut step, &mut unechoed));
         }
         keep_local(world, local, replaying);
+        for fact in facts.iter_mut().flatten() {
+            if let Fact::Destroyed { key, raised, .. } = fact {
+                *raised = world.contains(*key) && !claimed_by(world, local, *key);
+            }
+        }
         let entry = record(world)?;
         if !replaying {
             entry.unechoed += unechoed;
@@ -88,6 +104,71 @@ impl StagedState for PredictionHook {
         }
         entry.stepped = frames;
         Ok(())
+    }
+}
+
+/// The tick's frames as the one being applied sees them.
+struct Step {
+    changes: StepChanges,
+    /// The place of the frame being applied.
+    at: usize,
+    replaying: bool,
+    /// The entities whose last claim was left out, whose exact rows are then no defect of
+    /// the sender.
+    unmade_claims: BTreeSet<StableKey>,
+    /// The entities a frame of the tick destroyed as facts, so still live and claimed: one a
+    /// later frame releases is another of that key, and takes nothing of the old one.
+    destroyed: BTreeSet<StableKey>,
+}
+
+impl Step {
+    /// Whether the entry of `key` that would put it in `into`, if in a region at all, is one
+    /// a later frame of the tick unmakes ([`StepChanges::left_out`]).
+    ///
+    /// Such an entry is no fact either. A fact is compared, or kept, at a tick whose slot
+    /// may already hold the region as the newer document placed it, and would write the
+    /// older state over it there; the ticks it could have corrected end with the region.
+    fn leaves_out(
+        &self,
+        what: &str,
+        world: &World,
+        key: StableKey,
+        into: Option<RegionId>,
+    ) -> bool {
+        let region = self.changes.left_out(self.at, world, key, into);
+        if let Some(region) = region {
+            tracing::debug!(
+                target: "predict",
+                ?key,
+                ?region,
+                "{what} left out: a later frame of the tick changes the region"
+            );
+        }
+        region.is_some()
+    }
+
+    /// [`leaves_out`](Self::leaves_out) for a spawn. A left-out spawn binds nothing unless
+    /// the entity is live, which is the server's echo of the player's own spawn: without the
+    /// bind the hook would despawn it as one the server never echoed.
+    fn leaves_out_spawn(
+        &mut self,
+        world: &mut World,
+        key: StableKey,
+        net: NetId,
+        spawn: &StagedSpawn,
+    ) -> bool {
+        if !self.leaves_out("a spawn", world, key, Some(spawn.region)) {
+            // What this frame says of the claim stands for the frames after it.
+            self.unmade_claims.remove(&key);
+            return false;
+        }
+        if world.contains(key) {
+            bind(world, spawn.origin, net, self.replaying);
+        }
+        if spawn.slot.is_none() {
+            self.unmade_claims.insert(key);
+        }
+        true
     }
 }
 
@@ -276,23 +357,22 @@ fn spawn_proxy(
     }
 }
 
-/// Applies one frame as the README states under "The hook", and returns its facts;
-/// `replaying` in a re-simulated tick.
+/// Applies one frame as the README states under "The hook", and returns its facts.
 fn apply_frame(
     world: &mut World,
     local: LocalPlayer,
     frame: &StagedFrame,
-    replaying: bool,
+    step: &mut Step,
     unechoed: &mut u64,
 ) -> Vec<Fact> {
     let mut facts = Vec::new();
     if frame.full {
-        rebuild(world, local, frame, replaying);
+        rebuild(world, local, frame, step);
     } else {
-        apply_delta(world, local, frame, replaying, &mut facts);
+        apply_delta(world, local, frame, step, &mut facts);
     }
     if let Some(acked) = frame.acked_input {
-        *unechoed += despawn_unechoed(world, local, acked, replaying);
+        *unechoed += despawn_unechoed(world, local, acked, step.replaying);
     }
     facts
 }
@@ -300,9 +380,13 @@ fn apply_frame(
 /// A full frame, whole: every spawn an upsert or a spawn with its claim set or removed, a
 /// claimed one with the transient components the frame states of it; then moves, removals,
 /// every row and tombstones. Every move and despawn is of the one entity named.
-fn rebuild(world: &mut World, local: LocalPlayer, frame: &StagedFrame, replaying: bool) {
+fn rebuild(world: &mut World, local: LocalPlayer, frame: &StagedFrame, step: &mut Step) {
+    let replaying = step.replaying;
     for (&net, spawn) in &frame.spawns {
         let key = spawn.key(net);
+        if step.leaves_out_spawn(world, key, net, spawn) {
+            continue;
+        }
         let live = world.contains(key);
         let claimed = spawn.slot.is_none();
         let transient = if claimed { statement(world, frame, key, replaying) } else { None };
@@ -345,7 +429,7 @@ fn rebuild(world: &mut World, local: LocalPlayer, frame: &StagedFrame, replaying
         }
     }
     for (&key, &region) in &frame.moves {
-        if !world.contains(key) {
+        if !world.contains(key) || step.leaves_out("a move", world, key, Some(region)) {
             continue;
         }
         if world.region_of(key) != Some(region)
@@ -359,13 +443,14 @@ fn rebuild(world: &mut World, local: LocalPlayer, frame: &StagedFrame, replaying
     }
     for &(key, component) in &frame.removed {
         if world.contains(key)
+            && !step.leaves_out("a removal", world, key, None)
             && let Err(error) = world.remove_erased(key, component)
         {
             refused("a removal", key, &error, replaying);
         }
     }
     for row in frame.rows() {
-        if world.contains(row.key) {
+        if world.contains(row.key) && !step.leaves_out("a row", world, row.key, None) {
             let data = ComponentData { component: row.component, bytes: row.bytes.to_vec() };
             if replicated(world, row.key, &data, replaying)
                 && let Err(error) = world.insert_erased(row.key, &data)
@@ -376,6 +461,7 @@ fn rebuild(world: &mut World, local: LocalPlayer, frame: &StagedFrame, replaying
     }
     for &key in frame.despawns.keys() {
         if world.contains(key)
+            && !step.leaves_out("a tombstone", world, key, None)
             && let Err(error) = world.despawn_alone(key)
         {
             refused("a tombstone", key, &error, replaying);
@@ -390,17 +476,22 @@ fn rebuild(world: &mut World, local: LocalPlayer, frame: &StagedFrame, replaying
 /// wrote it at the frame's tick (or the tick it was popped at, for a fact kept there),
 /// which a later fact may have changed since (a tombstone). A
 /// move, removal, row or tombstone of an entity that is not live is a fact too, which the
-/// reconciliation keeps only for an entity it knows the server claimed.
+/// reconciliation keeps only for an entity it knows the server claimed. An entry a later
+/// frame of the tick unmakes is neither written nor a fact.
 fn apply_delta(
     world: &mut World,
     local: LocalPlayer,
     frame: &StagedFrame,
-    replaying: bool,
+    step: &mut Step,
     facts: &mut Vec<Fact>,
 ) {
+    let replaying = step.replaying;
     for (&net, spawn) in &frame.spawns {
-        bind(world, spawn.origin, net, replaying);
         let key = spawn.key(net);
+        if step.leaves_out_spawn(world, key, net, spawn) {
+            continue;
+        }
+        bind(world, spawn.origin, net, replaying);
         match spawn.slot {
             None => {
                 let components = spawn.components.clone();
@@ -416,7 +507,17 @@ fn apply_delta(
             Some(_) if claimed_by(world, local, key) => {
                 let components = spawn.components.clone();
                 facts.push(Fact::Released { key, region: spawn.region, components });
-                if !replaying {
+                if replaying {
+                    continue;
+                }
+                if step.destroyed.remove(&key) {
+                    match world.despawn_alone(key) {
+                        Ok(()) => {
+                            spawn_proxy(world, key, spawn.region, &spawn.components, replaying);
+                        }
+                        Err(error) => refused("a tombstone", key, &error, replaying),
+                    }
+                } else {
                     match world.remove::<ClaimedBy>(key) {
                         Ok(_) => {
                             upsert(world, key, spawn.region, &spawn.components, replaying);
@@ -433,6 +534,9 @@ fn apply_delta(
         }
     }
     for (&key, &region) in &frame.moves {
+        if step.leaves_out("a move", world, key, Some(region)) {
+            continue;
+        }
         let claimed = claimed_by(world, local, key);
         if claimed || !world.contains(key) {
             facts.push(Fact::Moved { key, region, claimed });
@@ -446,6 +550,9 @@ fn apply_delta(
         placed_by_frame(world, key, replaying);
     }
     for &(key, component) in &frame.removed {
+        if step.leaves_out("a removal", world, key, None) {
+            continue;
+        }
         let claimed = claimed_by(world, local, key);
         if claimed || !world.contains(key) {
             let region = world.region_of(key);
@@ -455,6 +562,9 @@ fn apply_delta(
         }
     }
     for row in frame.rows() {
+        if step.leaves_out("a row", world, row.key, None) {
+            continue;
+        }
         let live = world.contains(row.key);
         let claimed = claimed_by(world, local, row.key);
         match (live, claimed, row.exact) {
@@ -488,6 +598,7 @@ fn apply_delta(
                 }
             }
             (true, _, _) if replaying => {}
+            (true, false, true) if step.unmade_claims.contains(&row.key) => {}
             (true, _, _) => tracing::warn!(
                 target: "predict",
                 key = ?row.key,
@@ -499,8 +610,14 @@ fn apply_delta(
         }
     }
     for (&key, tombstone) in &frame.despawns {
-        if claimed_by(world, local, key) || !world.contains(key) {
-            facts.push(Fact::Destroyed { key });
+        if step.leaves_out("a tombstone", world, key, None) {
+            continue;
+        }
+        let claimed = claimed_by(world, local, key);
+        if claimed || !world.contains(key) {
+            step.destroyed.insert(key);
+            // Raised or not, the step's end says.
+            facts.push(Fact::Destroyed { key, claimed, raised: false });
         } else if !settled_by_its_region(world, key, tombstone)
             && let Err(error) = world.despawn_alone(key)
         {

@@ -356,7 +356,7 @@ impl Reached {
         self.key_tombstones += replication.receiver.stats.key_tombstones;
         self.refused_by_document += replication.app.held_by_document;
         self.refused_by_handle += replication.app.held_by_handle;
-        self.left_out += replication.app.notes.lock().unwrap().left_out.len();
+        self.left_out += replication.app.reports.notes.lock().unwrap().left_out.len();
         self.stale_acknowledgements += replication.stale_acknowledgements;
         self.refused += replication.skipped.lock().unwrap().len();
     }

@@ -143,10 +143,11 @@ fn the_records_carry_the_diff_and_the_resources_canonical() {
     }
 
     // The relevance message: the same resources, the overlay in full.
-    let message = records.to_relevance(None);
+    let message = records.to_relevance(Tick(9), RegionMode::Frozen, None);
     assert_eq!(message.resources, records.resources);
     assert_eq!(message.transient_resources, records.transient_resources);
     assert_eq!((message.region, message.seed), (A, seed_of(A)));
+    assert_eq!((message.stamp, message.mode), (Tick(9), RegionMode::Frozen));
     assert_eq!(message.baseline_hash, records.baseline_hash);
     match message.overlay {
         OverlayPayload::Full(sent) => assert!(Arc::ptr_eq(&sent, overlay)),
@@ -173,7 +174,7 @@ fn the_cooked_state_is_no_overlay_and_a_cooked_message() {
     let records = RegionRecords::from_export(&export, &baseline_a(), &table).unwrap();
     assert!(records.overlay.is_none());
     assert_eq!(records.resource_schemas, vec![table.schema(Weather::KEY).unwrap().clone()]);
-    let message = records.to_relevance(None);
+    let message = records.to_relevance(Tick(9), RegionMode::Frozen, None);
     assert!(matches!(message.overlay, OverlayPayload::Cooked));
     assert_eq!(message.resources, vec![data(Weather(1))]);
 }

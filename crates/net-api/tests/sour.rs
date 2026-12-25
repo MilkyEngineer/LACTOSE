@@ -3,15 +3,18 @@
 //! three ticks a frame, with entities cooked into a region's baseline and one spawned under
 //! a predicted key and bound; the gather's frame goes through a stand-in packer into a
 //! client's inbox, every fifth frame left untaken so the next gather merges into it, while
-//! a region turns irrelevant and relevant again and the client claims and releases an
-//! entity. The client, stepped to the server's tick through the README's fold and hook,
-//! must then hold exactly the server's replicated rows in its relevant regions, and every
-//! path of the hook (spawn, upsert, bind, slot set and removed, move, removal, row,
-//! tombstone) must have run. After every frame it records the server's tick with a hash
-//! of the server world, the gathered frame if taken, and the client world. It builds
-//! from the runner's session through the glue `lactose-sim`'s README shows (the protocol
-//! module by `#[path]`, the executor from `lactose-task`); outside the runner the session
-//! is production and nothing is recorded.
+//! a region turns irrelevant and relevant again and the server gives the client a claim,
+//! writes it over another player's and withdraws it. The packer learns of the claims and the
+//! bind from the gathered frames alone. The client, stepped to the server's tick through the
+//! README's fold and hook, must then hold exactly the server's replicated rows in its relevant
+//! regions, and every path of the hook (spawn, upsert, bind, slot set and removed, move,
+//! removal, row, tombstone) must have run. The gather writes nothing to the world (D152): the
+//! server's hash and each region's are the same before the passes, after them and after passes
+//! that follow no tick. After every frame it records the server's tick with a hash of the
+//! server world, the gathered frame if taken, and the client world. It builds from the runner's
+//! session through the glue `lactose-sim`'s README shows (the protocol module by `#[path]`, the
+//! executor from `lactose-task`); outside the runner the session is production and nothing is
+//! recorded.
 
 #![forbid(unsafe_code)]
 
@@ -33,7 +36,7 @@ use lactose_bundle::{Baseline, BaselineRow};
 use lactose_core::{
     ComponentKey, Error, ErrorKind, NetId, PlayerId, PredictionKey, Result, StableKey, Tick, xxh64,
 };
-use lactose_ecs::{Executor, LayoutConfig, RegionId, World};
+use lactose_ecs::{ClaimedBy, Executor, LayoutConfig, RegionId, World};
 use lactose_net_api::{RemoteSlot, StagedInbox};
 use lactose_reflect::Reflect;
 use lactose_sim::harness::{ChunkCapacity, layout_mode, layout_mode_of};
@@ -131,7 +134,9 @@ const REGIONS: [RegionId; 2] = [REGION, OTHER_REGION];
 const COOKED: u64 = 4;
 /// The frame at which the server spawns an entity under a predicted key and binds it.
 const PREDICTED_AT: u32 = 6;
-/// The frames from which the client claims [`claimed`], and releases it.
+/// The frames from which another player holds [`claimed`], the client holds it instead, and
+/// nobody does.
+const CLAIM_BY_ANOTHER: u32 = 5;
 const CLAIM: u32 = 8;
 const RELEASE: u32 = 30;
 /// The frames from which `OTHER_REGION` is irrelevant to the client, and relevant again.
@@ -238,6 +243,13 @@ fn script(world: &mut World, index: u32) -> Result<()> {
     if index == PREDICTED_AT + 14 {
         world.insert(StableKey::Predicted(predicted()), Position { x: 8, y: 8 })?;
     }
+    match index {
+        // Written over the claim before it, which neither the log nor a stamp shows.
+        CLAIM_BY_ANOTHER => world.insert(claimed(), ClaimedBy { player: PlayerId(2) })?,
+        CLAIM => world.insert(claimed(), ClaimedBy { player: PLAYER })?,
+        RELEASE => drop(world.remove::<ClaimedBy>(claimed())?),
+        _ => {}
+    }
     if index == 25 {
         // A structural change the gather has not read, with the log trimmed past it: the
         // next gather is a full pass and the client is resynced from a full frame.
@@ -246,6 +258,13 @@ fn script(world: &mut World, index: u32) -> Result<()> {
         world.trim_structural_log(cursor);
     }
     Ok(())
+}
+
+/// The world's hash and each region's.
+fn world_hashes(server: &Simulation) -> Result<(u64, BTreeMap<RegionId, u64>)> {
+    let world = server.world();
+    let regions = world.regions().map(|region| Ok((region, server.world_hash(region)?)));
+    Ok((server.hash()?, regions.collect::<Result<_>>()?))
 }
 
 /// The replicated rows of `world` that reside in `regions`.
@@ -282,10 +301,12 @@ fn replicate(
         for _ in 0..=index % 3 {
             server = executor.block_on(server.step(executor, TickInput::default()))?;
         }
-        server = executor.block_on(server.run_passes(executor))?;
+        let ticked = world_hashes(&server)?;
+        for _ in 0..2 {
+            server = executor.block_on(server.run_passes(executor))?;
+            assert_eq!(world_hashes(&server)?, ticked, "frame {index}: the passes left the hash");
+        }
         match index {
-            CLAIM => packer.set_claimed(claimed(), true),
-            RELEASE => packer.set_claimed(claimed(), false),
             UNLOAD => packer.set_relevant(OTHER_REGION, false),
             RELOAD => packer.set_relevant(OTHER_REGION, true),
             _ => {}
@@ -297,7 +318,7 @@ fn replicate(
         } else {
             let gathered = take(&mut server);
             fulls += usize::from(gathered.full);
-            let staged = packer.pack(&gathered, server.world());
+            let staged = packer.pack(&gathered);
             let mut current = match client.take() {
                 Some(client) => client,
                 // Built at the tick of the first full frame, as `JoinAccepted` says.
@@ -326,6 +347,9 @@ fn replicate(
                     for &key in column.keys() {
                         let slot = world.get::<RemoteSlot>(key);
                         assert_eq!(slot.is_none(), packer.claimed(key), "frame {index}");
+                        let claim = server.world().get::<ClaimedBy>(key);
+                        let holds = claim.is_some_and(|claim| claim.player == PLAYER);
+                        assert_eq!(packer.claimed(key), holds, "frame {index}");
                     }
                 }
                 if world.contains(StableKey::Predicted(predicted())) {

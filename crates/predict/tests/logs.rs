@@ -16,7 +16,7 @@ use common::*;
 use lactose_core::Tick;
 use lactose_ecs::{LayoutConfig, RegionId};
 use lactose_input::PlayerInput;
-use lactose_net_api::StagedFrame;
+use lactose_net_api::{RegionChange, StagedFrame};
 use lactose_reflect::Reflect;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Metadata, Subscriber, span};
@@ -137,6 +137,40 @@ fn a_spawn_writes_replicated_components_alone() {
     assert_eq!(skipped_in_replays().len(), 2, "{:?}", skipped_in_replays());
 }
 
+/// Two facts of a region the step that pops them does not hold: a move into one no slot ever
+/// held, and the rows of an entity whose region their own slot held, which was loaded again
+/// after it and is gone. Each warns once, in words that are true of it.
+#[test]
+fn rows_of_a_region_loaded_again_and_gone_warn_that_it_is_gone() {
+    tracing::subscriber::set_global_default(Warnings).expect("the only subscriber");
+    let mut rig = Rig::joined();
+    rig.step_to(17, walking);
+    // The cart moves into the other region at 16, which the client loads again at 19 and
+    // loses at 20.
+    let mut frame = StagedFrame::new(Tick(16));
+    frame.moves.insert(cart(), OTHER_REGION);
+    rig.push(frame);
+    rig.step(walking(18));
+    rig.reconcile();
+    step_regions(&mut rig, walking(19), &[OTHER_REGION], &[OTHER_REGION]);
+    step_regions(&mut rig, walking(20), &[OTHER_REGION], &[]);
+    assert_eq!(warned(), Vec::<String>::new());
+    let mut frame = StagedFrame::new(Tick(17));
+    exact(&mut frame, cart(), &at(50, 0));
+    exact(&mut frame, cart(), &Health(10));
+    frame.moves.insert(me(), RegionId(5));
+    rig.push(frame);
+    rig.step(walking(21));
+    rig.reconcile();
+    let warned = warned();
+    let words = ["neither its slot nor the popped tick holds", "gone by the popped tick"];
+    assert_eq!(warned.len(), words.len(), "{warned:?}");
+    for (message, words) in warned.iter().zip(words) {
+        assert!(message.contains(words), "{message}");
+    }
+    assert!(!rig.world().contains(cart()));
+}
+
 /// A statement of the claimed cart naming a persistent and a replicated component beside a
 /// transient unreplicated one: each of the two warns once, and the stated one is applied
 /// (`tests/corrections.rs` holds that the other two are not).
@@ -156,4 +190,56 @@ fn a_statement_key_that_is_not_a_transient_unreplicated_component_warns() {
     let warned = warned();
     assert_eq!(warned.len(), 2, "{warned:?}");
     assert!(warned.iter().all(|message| message.contains("a statement names a key")));
+}
+
+/// One step pops a claim of the proxy into a region a later frame of the step takes out, and
+/// an exact row of it between the two. The row meets an entity that is not claimed, because
+/// the claim was left out: no defect, and no warning. The frame that takes the region out
+/// claims the entity where it stands, and the next releases it, so an exact row after that is
+/// a defect again.
+#[test]
+fn an_exact_row_behind_a_claim_the_step_left_out_does_not_warn() {
+    tracing::subscriber::set_global_default(Warnings).expect("the only subscriber");
+    let other = RegionId(5);
+    let mut rig = Rig::joined();
+    rig.step_to(20, walking);
+    let whole = || vec![data(at(-50, 0))];
+    let mut claim = StagedFrame::new(Tick(14));
+    claim.spawns.insert(net(3), claimed(other, whole()));
+    let mut row = StagedFrame::new(Tick(15));
+    exact(&mut row, proxy(), &at(-49, 0));
+    let mut leave = StagedFrame::new(Tick(16));
+    leave.regions.insert(other, RegionChange::Irrelevant);
+    leave.spawns.insert(net(3), claimed(REGION, whole()));
+    let mut release = StagedFrame::new(Tick(17));
+    release.spawns.insert(net(3), remote(REGION, 0, whole()));
+    for frame in [claim, row, leave, release] {
+        rig.push(frame);
+    }
+    rig.step(walking(21));
+    assert_eq!(warned(), Vec::<String>::new());
+    rig.reconcile();
+
+    // The same again, with an exact row behind the release.
+    let mut frames = Vec::new();
+    let mut claim = StagedFrame::new(Tick(18));
+    claim.spawns.insert(net(3), claimed(other, whole()));
+    frames.push(claim);
+    let mut leave = StagedFrame::new(Tick(19));
+    leave.regions.insert(other, RegionChange::Irrelevant);
+    leave.spawns.insert(net(3), claimed(REGION, whole()));
+    frames.push(leave);
+    let mut release = StagedFrame::new(Tick(20));
+    release.spawns.insert(net(3), remote(REGION, 0, whole()));
+    frames.push(release);
+    let mut defect = StagedFrame::new(Tick(21));
+    exact(&mut defect, proxy(), &at(-48, 0));
+    frames.push(defect);
+    for frame in frames {
+        rig.push(frame);
+    }
+    rig.step(walking(22));
+    let warned = warned();
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains("an exact row of an unclaimed entity"), "{warned:?}");
 }

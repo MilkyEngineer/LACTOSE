@@ -21,4 +21,5 @@ mod recorded;
 mod regions;
 mod resync;
 mod ring;
+mod steps;
 mod substitution;

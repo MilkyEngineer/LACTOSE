@@ -75,9 +75,8 @@ changeable item is the private trait behind `NetworkHalf`.
 `client-worlds` reads a `Relevant`'s stamp from `RegionRelevance::stamp` and a stamped
 failure from `StagedFrame::failures`, and the packer reads who has claimed what from
 `StagingFrame::claims` and the `NetId` bound to each predicted spawn from
-`StagingFrame::binds`, all of which lane `net-api-m4` adds to `lactose-net-api` (D200; its
-README states each). No signature here changes when they land: the bodies read and fill
-them. So `net-pack` builds on `net-api-m4`, as `net-client` does.
+`StagingFrame::binds` (`crates/net-api/README.md`, "The gather" and "The staged frame";
+D200). The bodies here read and fill them.
 
 ## Behaviour the signatures cannot express
 
@@ -558,22 +557,24 @@ runs a model of them, and of the rules below for a document that arrives late, a
 request, a gather that starts over and a table replaced after a cut
 (`tests/full_frames.rs`). What this crate adds:
 
-- **The mirror.** Every replicated row of every entity the gathered frames named, by
-  origin key, with the region it resides in, the tick since which it has, its transient
-  components, the player that has claimed it, and for an entity that came from a
-  predicted spawn the `NetId` bound to it. The last two are what the frames state
-  (`StagingFrame::claims`, `StagingFrame::binds`) and come from nowhere else: the packer
-  gives a claim to `ClientInterest::set_claimed` for each client that names the entity,
-  at the frame that states it, and after each `enter` of an entity the mirror has
-  claimed by that client's player. A frame that states another player than the mirror
-  has is a claim written over another: at that frame the packer takes the claim from the
-  client of the player that had it and gives it to the client of the one that has it.
-  The frames state such a write because the gather reads `ClaimedBy` itself and not the
-  structural log, which records none (`lactose-net-api`'s README, "Milestone 4's
-  additions"). It carries the fact. Who may claim what, and what two
-  players' claims of one body mean, is left to a decision of its own and not decided here.
-  A full gathered frame replaces the mirror, and every admitted client then wants a full
-  frame.
+- **The mirror.** Every replicated row of every entity the gathered frames named, by origin
+  key, with the region it resides in, the tick since which it has, its transient components,
+  the player that has claimed it, and for an entity that came from a predicted spawn the
+  `NetId` bound to it. The last two are what the frames state (`StagingFrame::claims`,
+  `StagingFrame::binds`) and come from nowhere else: the packer gives a claim to
+  `ClientInterest::set_claimed` for each client that names the entity, at the frame that
+  states it, and after each `enter` of an entity the mirror has claimed by that client's
+  player. A frame that states another player than the mirror has is a claim written over
+  another: at that frame the packer takes the claim from the client of the player that had
+  it and gives it to the client of the one that has it. The frames state such a write
+  because the gather reads `ClaimedBy` itself and not the structural log, which records none
+  (`lactose-net-api`'s README, "The gather"). A frame `app` merged from two may restate a
+  claim the mirror has, or leave out that an entity it despawned and spawned again is
+  unclaimed. So the mirror forgets an entity's claim at its `Despawned` and at its `Spawned`
+  entry, before the statements are read, and `ClientInterest::set_claimed` ignores an equal
+  claim. It carries the fact. Who may claim what, and what two players' claims of one body
+  mean, is left to a decision of its own and not decided here. A full gathered frame
+  replaces the mirror, and every admitted client then wants a full frame.
 - **Who decides relevance.** The packer. At each gathered frame a client *wants* the
   regions within `policy.radius` of the region its own entity resides in by the mirror,
   as `RegionAtlas::within` measures, less the regions unavailable to it within the last

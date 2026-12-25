@@ -91,8 +91,9 @@ loop {
     // 3. The new ticks, each with the local player's sample for that tick and the fold of
     //    the frames due at it, which its hook pops: their time scale and region changes, as
     //    for the replicated world except that each `RegionRelevance::to_bundle` bundle's
-    //    `mode` is set to `Simulated` with a table and `Frozen` without one (an `Assets`
-    //    change sets it `Simulated`): a prediction world runs its kernels and steps its
+    //    `mode` is set to `Simulated` where the server's is and its table is published, and
+    //    `Frozen` otherwise, as an `Assets` or a `Mode` change leaves the two
+    //    (`crates/net-api/README.md`): a prediction world runs its kernels and steps its
     //    bodies only in a `Simulated` region, and it is built under
     //    `RegionControl::Directed`, so the lifecycle loads that mode. The fold is made
     //    before every step: a frame first due at a later one is popped there, and what no
@@ -286,8 +287,9 @@ sync point"; `crates/net-api/README.md`, "The staged frame")
   the world's `StagedInbox` (`pop_through(tick)` until `None`) and records each with the
   tick it popped it at; in a re-simulated tick it applies the frames the ring's slot holds
   for the tick, in the same order, and pops nothing. It writes `tick` into the record as
-  the tick it ran at. It does, for each frame, oldest first, in this order and nothing
-  else:
+  the tick it ran at. It takes every frame due before it applies any, and leaves out an
+  entry that a later frame of the tick unmakes ("What a later frame of the step unmakes"
+  below). It does, for each frame, oldest first, in this order and nothing else:
   1. A full frame is a rebuild, applied whole as the replicated world's hook applies a
      frame (`crates/net-api/README.md`, "What the replicated world's hook does"): each
      spawn an upsert or a `World::spawn` under `StagedSpawn::key` with every replicated
@@ -388,7 +390,9 @@ sync point"; `crates/net-api/README.md`, "The staged frame")
      replicated world despawns its copy: the server has the entity elsewhere, and the
      tombstone is the last the server sends of it once acknowledged ("Where the frames
      placed each proxy" below). A fact for a claimed one or one that
-     is not live, whatever its cause.
+     is not live, whatever its cause. A claimed one stays live until a correction writes the
+     fact, so where a later frame of the step releases the same key the hook despawns the
+     old entity and spawns the proxy whole: an upsert would leave it the old one's rows.
   A move, removal or exact row of an entity that is not live is a fact so that one the
   prediction world despawned too early is re-spawned by it; the reconciliation keeps such
   a fact only for an entity it knows the server claimed (below) and drops the rest, the
@@ -405,6 +409,23 @@ sync point"; `crates/net-api/README.md`, "The staged frame")
      key that is not live, is a fact and spawns the entity at once (item 2), and the
      correction at that frame's tick spawns it there.
   8. `substituted` and `acked_input` are recorded for the reconciliation.
+- What a later frame of the step unmakes (D200; `crates/net-api/README.md`, "A step that
+  pops several frames"). The step's sync point has loaded each region as the newest of its
+  frames left it, so an entry of an earlier frame that `lactose_net_api::StepChanges` names
+  a region for is neither written nor recorded as a fact, for a proxy and for a claimed
+  entity alike. It is no fact because a fact about a region slot *T* lacks is compared and
+  kept at the tick its frame was popped at (rule 2 of "Reconciliation"), whose slot holds
+  the region as the newer document placed it: kept there, a claimed spawn raised the entity
+  the document left out. What is lost is the correction of the ticks before the region left,
+  which end with the region. A tombstone left out still ends what the server's frames
+  claimed: the predictor makes a fact of it ("The rule of the kept facts"). A left-out spawn
+  binds its `NetId` only where its predicted key is live, which is the server's echo of the
+  player's own spawn, so item 7 does not despawn it as one never echoed; the exact rows a
+  frame of the step holds of an entity whose last claim was left out are skipped and are no
+  defect of the sender. A re-simulated tick applies the slot's frames over the slot's loads
+  and asks the same rule of the world it has, so it leaves out what its first run left out
+  but where a correction has put the entity in another region. With one frame a step nothing
+  is left out. Each is logged at debug.
 - Before and after the frames, the hook ensures the local player's own entity
   (`LocalPlayer::entity`), if live, carries `ClaimedBy { local }` and `StreamingAnchor`,
   inserting what is missing, and that no other entity carries `StreamingAnchor`: whatever
@@ -643,11 +664,26 @@ addendum, review r2 of `lactose-net-host`, N1, prediction world)
   fact is compared at slot *T*, a band
   frame's at the restart slot *r* (rule 2), with one exception, the kept facts. A fact
   that places its entity in a region that slot lacks and slot *a* holds (a claimed
-  spawn's or move's region; for a removal or exact rows of an entity absent from the
-  slot, the region the predictor knows it in) is compared at slot *a* instead: the
-  frame's region changes load at the tick it was popped at (`app` folds them into that
-  step's `TickInput`), a correction at *T* could not place the entity, and the hook
-  applied a claim at *a*. Such a fact is kept with slot *a* while the ring holds it,
+  spawn's or move's region; for a removal or exact rows, the region the slot records the
+  entity in, or, for one absent from it, the region the predictor knows it in) is compared
+  at slot *a* instead: the frame's region changes load at the tick it was popped at (`app`
+  folds them into that step's `TickInput`), a correction at *T* could not place the entity,
+  and the hook applied a claim at *a*. A slot lacks a region too when a step after it, up to
+  *a*'s, loaded the region again: the server states a fact of a tick after the region
+  returned to it, the client's step that loaded the new document came a lead later, and slot
+  *T* holds the region as it was before it left, whose entities end at that load with
+  whatever a correction wrote of them (`Ring::loaded_since`). A document a step refused,
+  one for a region it had loaded, is no such load. Nor does a reload concern an entity that
+  was not in the region: one that slot *T* records there, and that the slots show elsewhere
+  or gone before each step that ended the region (`Ring::taken_since`), lived through it, so
+  what the server states of it at *T*, a claim, a move, rows or a removal, is compared at
+  *T*, from where the replay takes it out of the region again. At slot *a* a past tick's rows
+  would set a walking player back to where it was then, and a claim or a move would take it
+  back into the region. An entity that slot *T* records elsewhere, or not at all, a correction
+  at *T* would place in the region the load ends, so a claim of it there and a move there are
+  kept at *a*; its rows are compared in the region the slot has it in. Such a fact is kept
+  with slot
+  *a* while the ring holds it,
   compared there again by every later call and written there by every rollback that
   re-simulates *a*, since a re-simulated tick never re-applies a claim change (the hook,
   item 2) and a later frame for a tick before *a* makes a correction point before it. A
@@ -660,8 +696,24 @@ addendum, review r2 of `lactose-net-host`, N1, prediction world)
   region they name; exact rows replace a claimed spawn's components, or earlier rows and
   removals; a removal drops the component from a claimed spawn or rows; and only a
   claimed spawn, release or tombstone follows a release or tombstone, since the server
-  states nothing else about an entity it no longer claims. Kept facts come before those
-  of a frame for their slot's own tick and are dropped by a full frame and by `resync`.
+  states nothing else about an entity it no longer claims. Two facts are not compared at
+  slot *a* at all. One is the tombstone of an entity a later frame of step *a* raised again
+  as a proxy (the region it left by is named again, or the server moved it where the
+  client looks), or that step *a* left out.
+  Slot *a* is taken after the whole step and holds that proxy, and nothing after *a* spawns
+  it again, so written there the tombstone would lose it for as long as the server has
+  nothing new to say of its presence. It ends what is kept of the entity at *a*, and then goes
+  where any fact does, to its own slot *T* or to an older step's slot that still keeps
+  something of the entity, from either of which a replay reaches the spawn; and where
+  *a* is the only slot it has (a band frame popped in the step of its own full frame) it is
+  dropped, with what the step stated of the entity before it. The other is a
+  release behind which the step popped a later frame, by the same rule: slot *a* holds what
+  the whole of step *a* made of the entity, and where the step's later frames ended, moved
+  or wrote the proxy, which is no fact, a release written there would undo it with no
+  replay to follow. (A release in the step's last frame, for tick *a* itself, is compared at
+  slot *a*: a replay of that step leaves the claim change to the slot's facts.) Kept facts
+  come before those of a frame for their slot's own tick and are dropped by a full frame and
+  by `resync`.
   What the tolerance absorbed of them counts once, in the call that popped them: a
   claimed spawn or exact rows folded in later count what they state, a move or removal
   folded in counts nothing again. A fact about an entity absent from the record of the
@@ -674,7 +726,9 @@ addendum, review r2 of `lactose-net-host`, N1, prediction world)
   irrelevant again before either slot was taken: frames popped in one step fold a
   `Relevant` then `Irrelevant` change of a region into no load
   (`crates/net-api/README.md`, the fold), and a band frame's region may be gone by the
-  restart. An irrelevant region's entities leave with `Left` tombstones naming it, stamped
+  restart. A fact of a region that its slot holds, that a later step loaded again and that is
+  gone by *a* is compared at its slot, where it ends with the region, and is logged at warn
+  as that. An irrelevant region's entities leave with `Left` tombstones naming it, stamped
   at the tick it left (D121 and its addendum; `crates/net-api/README.md`, "The staged
   frame"), so an entity the frames moved into a region made relevant and irrelevant again in
   one step, which resides in the region it came from, is taken out by its tombstone. A
@@ -693,10 +747,13 @@ addendum, review r2 of `lactose-net-host`, N1, prediction world)
   learns the region all the same, so an entity the prediction world despawns too early is
   not re-spawned until a fact names a loaded region. The predictor knows the region of
   every entity the local player has claimed, from the first fact that named it (a claimed
-  spawn or move, a row or removal of an entity the hook found claimed) until the server's
-  tombstone or release fact for it is reconciled, and every full frame it reconciles
-  replaces the map with that frame's claimed spawns less its tombstones, since a full
-  frame states every entity the server has claimed for the player. The ring's record does
+  spawn or move, a row or removal of an entity the hook found claimed) until a frame that
+  holds the server's tombstone or release of it is reconciled, and every full frame it
+  reconciles replaces the map with that frame's claimed spawns less its tombstones, since a
+  full frame states every entity the server has claimed for the player. A spawn with a slot
+  of an entity the map holds is a release whatever the hook found: a claim the step left out
+  and an entity the prediction world despawned too early have nothing claimed in the world,
+  and the server's claim ends all the same. The ring's record does
   not teach it, so an entity only the prediction world believes claimed is never
   re-spawned; an entry is never dropped for the ring's age, so an entity the prediction
   world despawned too early is re-spawned by its next fact however long the server left
@@ -717,12 +774,44 @@ addendum, review r2 of `lactose-net-host`, N1, prediction world)
      the tick the release's frame was popped at (*a2* is never before *a*), and the
      replay of that frame respawns it at *a2* (the hook, item 2: the spawn of a key that
      is not live). Claimed bodies re-simulate without the proxy for those ticks, which
-     later frames correct; nothing persists wrongly.
+     later frames correct. Nothing persists wrongly: a release kept at an older slot than
+     *a2* is followed by the replay of step *a2*, which applies the frames behind it too,
+     and one is kept at slot *a2* itself only with no frame of its step behind it.
+  5. Whether an entity had left a region before a reload of it is read from the slots as they
+     are. Where the correction at *T* changes its path so that it is still there at the
+     reload, the replay ends it with the region, and it is absent until the server next
+     states it: its rows, a move or a claim re-spawn it.
+- The rule of the kept facts, which holds each time a frame has been classified: of an entity
+  the server's frames no longer have claimed, the newest fact kept at the tick the frame was
+  compared at or later is its release or its tombstone. A tombstone the step left out is one
+  too, though the hook wrote nothing by it: `State::resolve` makes a fact of it if the map of
+  known regions held the entity. At its own tick, or at an older slot that keeps something of
+  the entity, it ends the claimed entity, and the replay goes on through step *a*, whose
+  document places the entity again as the first run did. At slot *a* it ends what is kept and
+  is not compared, so the entity the document placed there stands. `State::keep` asserts the
+  rule at every frame, in a build with debug assertions.
+- What follows from that rule. A rollback that writes a kept claim goes on to write the
+  release or tombstone after it, where that is kept or in the call that compares it. A later
+  call's frames are of later ticks, and a fact kept at an older one agrees by then with the
+  slot it was written in, so no rollback starts there again and gives the player back an
+  entity the server has taken. That needs the sender's rule for `substituted`
+  (`crates/net-api/README.md`), since a tick first told as substituted after the call that
+  compared a release rolls the world back to before it; and it needs a claim the world can
+  take. One whose component bytes are no value of the component
+  (`lactose_reflect::TypeInfo::validate`) is refused by the world each time it is written
+  and so agrees with no slot: every later call rolls back to it, and a release compared at
+  its own tick by an earlier call is not written again. Neither the hook nor the predictor
+  checks the bytes beyond their length. It is the receiver's duty: it refuses the packet
+  that carries them (`crates/net-host/README.md`, "The receiver stages a packet whole or not
+  at all").
 - A fact matches when the record of the slot it is compared at agrees: the entity
   present with `ClaimedBy` (absent, for a tombstone; absent from the record, for a
   release: the record holds the claimed entities alone, so a released entity present
   unclaimed and one absent read alike, and the hook's next frames treat both as a
-  proxy), in that region, with that component present (absent, for a removal) and equal field by field, and, for a
+  proxy; a re-simulated tick asks the world itself of a tombstone of an entity the player
+  had claimed, since a replay claims nothing and the entity a kept claim's slot ends may
+  stand there as the proxy a document placed, which a `Left` tombstone naming its region
+  does not take), in that region, with that component present (absent, for a removal) and equal field by field, and, for a
   claimed spawn or a frame's exact rows, with no recorded component the fact does not
   name: one is a mismatch with no field, as a missing component is. Fields are
   compared over every field with an ID in the component's schema, by canonical bytes: an
@@ -901,7 +990,7 @@ addendum, review r2 of `lactose-net-host`, N1, prediction world)
   as `set_tick` does), the ring emptied and a fresh first slot taken at `tick` with
   `Ring::rebuilt_at` set to `tick`, the horizon set there, the record cleared, the hook
   reinstalled over whatever `dyn StagedState` the world holds, the known regions kept
-  until the requested full frame replaces them (a tombstone or release fact drops one
+  until the requested full frame replaces them (a tombstone or release drops one
   before), `resyncs` counted. The frames still
   queued in the inbox (the ones that made a `Behind`) are then from the band before the
   restart (rule 2): reconciled at the restart's slot with their exact rows dropped, not
@@ -1162,7 +1251,8 @@ Each row is held by the tests named; the comparison's golden cases are unit test
 | The comparison (`src/compare.rs`, `tests/corrections.rs`, `tests/claims.rs`, `tests/physics.rs`) | Golden cases over a component with a nested struct of scalars, a scalar, an array of scalars, an integer, a `bool` and padding: equal bytes match; each field kind differing is one field, wherever inside it; a scalar leaf's NaN with another payload matches, negative zero does not; padding is not compared; a wrong row length is skipped; `Teleported` is never compared. Over a world: a missing component, entity, region or claim is a mismatch with no field; a fact is compared at slot `T`, and one whose region neither slot `T` nor the slot of the tick it was popped at holds is skipped, whether or not it follows kept facts, a present entity left in its region and a claimed spawn's components still corrected for an entity the slot records; a recorded component a frame's exact rows or a claimed spawn do not name is a mismatch, removed by one correction, and a frame with no row of the entity removes nothing; a transient replicated component's exact row is neither compared nor written, and the hook writes a proxy's; a dynamic body's `Transform` within tolerance agrees and the frame makes no correction, one past it is a mismatch, a kinematic body's agrees by bytes only, a body dynamic at *T* - 1 and kinematic at *T* takes the tolerance, one with no slot *T* - 1 is judged at *T*, a NaN leaf agrees with an equal NaN only, `Teleported` differing is not a mismatch and is not written at a correction, a rollback writes the absorbed facts too (the physics test backend records the pushes), and `absorbed` holds the largest absorbed difference per kind |
 | Corrections (`tests/corrections.rs`, `tests/physics.rs`) | A claimed entity whose frame differs is corrected at its tick, stamped, and the re-simulated ticks hash equal to a run that had the server's rows from that tick on, under three layouts; a `Changed`-driven derived cache follows the correction; the backend received pushes for the written key alone (the physics test backend records calls); a corrected `Transform` and the server's unchanged `Teleported` make no second correction; a despawned-too-early entity is re-spawned in its last known region; two frames with facts at two ticks correct once at the older and once at the newer with the right depths; facts are written in frame order under every layout; a rollback that fails part way counts the corrections it made |
 | Substitution (`tests/substitution.rs`, `tests/physics.rs`) | A substituted tick replaces the sample and re-simulates from the tick before; the repair of the first unsubstituted tick after it is found by tick in a later call; both counted; a substitution at or before the restart is skipped, as is one in a frame popped before the call's newest full frame, each with the repair that depended on it, and one before the horizon is `TooOld`; two consecutive substitutions continue the replaced sample; the re-simulated world equals a run that had the substitute from the start; a report repeated in three frames of one call and again in the next is one substitution, one rollback and one repair, and a repeat whose previous tick left the ring is skipped, not `TooOld`; a claim and a release reconciled in a call before a repeat of a substitution reported first at or before their frame survive it, the released entity following the server's proxy rows (q1, q2 and q4 of review r2 of the proxy region, each under net-api's rule); a repeat after its own slot left the ring, or after a full frame whose restart left it, is skipped, for ten seconds of ticks after its tick and, at a depth above that, while the ring holds its slot, and one later, with its slot gone, is `TooOld` (s3, s4 and s8 of review r1 of the repeated report); a repaired tick first reported after a frame of region changes alone is a first report, across calls and in one call (s1, s2); a substitution of *t* − 1 first reported after *t*'s substitutes *t* again and arms the repair after it again, and the world equals a run of the server's inputs (s6); a substitution at or before a resync's restart, a repeat of one acted on before it included, is skipped, after the restart's slot left the ring too; a substitution whose substitute equals the sample, and a repair equal to its own sample in a later call, re-simulate nothing (`Reconciled::resimulated` and the change in `PredictionStats::ticks_resimulated` both zero) and change no hash, the substitution counted and its repeat skipped; such a substitution substituted again once the tick before it changes (outside net-api's rule) is acted on, and the world equals a run of the server's inputs; an equal repair whose previous slot has left the ring is `TooOld` with nothing changed (s3 of review r1 of the repeated report); an equal substitution at the tick after a fact the tolerance absorbed leaves that fact absorbed, nothing pushed to the backend; the applier writes the same world for a run of samples marked substituted as for the same run unmarked |
-| The hook (`tests/hook.rs`, `tests/claims.rs`, `tests/physics.rs`, `tests/regions.rs`, `tests/logs.rs`, `tests/check.rs`) | Frames applied in the stated order: proxies spawned, moved, upserted, removed, tombstoned, a `Left` tombstone of a proxy residing in the region it names and placed there by the frames skipped and one naming another region applied, a proxy kept so despawned by the entity's later tombstone, `Left` or `Destroyed`, and replayed by a re-simulation; a proxy a prediction system kicked into another region (a `[server, prediction]` kernel's `Commands::move_to_region` on an input edge) despawned by a `Left` tombstone naming that region while one the frames placed there is kept, the same after a rollback through the kick and the tombstone, hash for hash with the straight run; a proxy no frame placed settled by where it resides; a frame's move the world refused leaving a cooked row placed where it stayed, so a `Left` naming that region keeps it with its unreplicated `Diary` through the re-entry spawn while one naming the refused region despawns it; `StagedRegion` following the join frame's spawn, a move, an upsert and a release, the release's placement and move surviving the correction a rollback makes of it, and absent from a claimed entity; the release's correction holding the released entity where the server released it through the re-simulated ticks, an unload of that region replayed between the release's tick and the tick the frame was popped at taking the entity, hash for hash with a run that had the release before the unload; a prediction world built without `register_types` refused by `Predictor::new` with `NotFound` naming the function; a proxy's `Transform` written for the tick and swept by the sync; a full frame rebuilds, resets the ring, inserts the claim and the anchor, and the first frame at or after the rebuild tick corrects once; a claimed entity's rows are not written by the hook; a defect row is skipped; an unechoed predicted spawn is despawned at the frame after its input tick and not at that tick's frame, and a late echo spawns it at once and is corrected at its tick; a claimed spawn it applies to a key that is not live carries neither `Teleported` nor a transient component's value, its replicated transient component present and zeroed; a claim of a live proxy into a region the world lacks is not applied, before or after a rollback, while one into a loaded region survives it; an entry the world refuses, a spawn's component that is not a replicated one and a statement's key that is not a transient unreplicated component each warn once, not again when rollbacks replay its tick, which log a skipped component at debug (`tests/logs.rs`); a claim followed in the same reconciliation window by a tombstone, a move or a row, and a release followed by a move or a removal, end as they do across two windows, hash for hash, and an entity released so follows the server's proxy rows; the local entity carries its claim and anchor and `set_local` moves them; `player_entity` resolves; a hook replaced through `simulation_mut` fails the next step with the predictor kept |
+| The hook (`tests/hook.rs`, `tests/claims.rs`, `tests/physics.rs`, `tests/regions.rs`, `tests/logs.rs`, `tests/check.rs`) | Frames applied in the stated order: proxies spawned, moved, upserted, removed, tombstoned, a `Left` tombstone of a proxy residing in the region it names and placed there by the frames skipped and one naming another region applied, a proxy kept so despawned by the entity's later tombstone, `Left` or `Destroyed`, and replayed by a re-simulation; a proxy a prediction system kicked into another region (a `[server, prediction]` kernel's `Commands::move_to_region` on an input edge) despawned by a `Left` tombstone naming that region while one the frames placed there is kept, the same after a rollback through the kick and the tombstone, hash for hash with the straight run; a proxy no frame placed settled by where it resides; a frame's move the world refused leaving a cooked row placed where it stayed, so a `Left` naming that region keeps it with its unreplicated `Diary` through the re-entry spawn while one naming the refused region despawns it; `StagedRegion` following the join frame's spawn, a move, an upsert and a release, the release's placement and move surviving the correction a rollback makes of it, and absent from a claimed entity; the release's correction holding the released entity where the server released it through the re-simulated ticks, an unload of that region replayed between the release's tick and the tick the frame was popped at taking the entity, hash for hash with a run that had the release before the unload; a prediction world built without `register_types` refused by `Predictor::new` with `NotFound` naming the function; a proxy's `Transform` written for the tick and swept by the sync; a full frame rebuilds, resets the ring, inserts the claim and the anchor, and the first frame at or after the rebuild tick corrects once; a claimed entity's rows are not written by the hook; a defect row is skipped; an unechoed predicted spawn is despawned at the frame after its input tick and not at that tick's frame, and a late echo spawns it at once and is corrected at its tick; a claimed spawn it applies to a key that is not live carries neither `Teleported` nor a transient component's value, its replicated transient component present and zeroed; a claim of a live proxy into a region the world lacks is not applied, before or after a rollback, while one into a loaded region survives it; an entry the world refuses, a spawn's component that is not a replicated one and a statement's key that is not a transient unreplicated component each warn once, not again when rollbacks replay its tick, which log a skipped component at debug, and an exact row behind a claim the step left out does not warn, while one behind a later claim and its release does, and rows of a region loaded again and gone warn that it is gone, not that no slot held it (`tests/logs.rs`); a claim followed in the same reconciliation window by a tombstone, a move or a row, and a release followed by a move or a removal, end as they do across two windows, hash for hash, and an entity released so follows the server's proxy rows; the local entity carries its claim and anchor and `set_local` moves them; `player_entity` resolves; a hook replaced through `simulation_mut` fails the next step with the predictor kept |
+| A step that pops several frames (`tests/steps.rs`; D200) | Frames for three ticks popped in one step and in three leave the same entities, rows and claims, after that step, after a later frame and 36 ticks on, for a proxy and for a claimed entity: a full frame that places an entity in a region, the region's leave and its return from a newer document that lacks it; a delta frame's spawn before the same two, with a rollback through the step that popped them, whose re-simulated tick leaves the spawn out as its first run did; and an older frame's rows, removal or tombstone of an entity the newer document places, through the same rollback; and a full frame that places an entity, its end (its region leaves, or a tombstone where the full frame claimed it) and its return as a proxy in another region: with a correction at the slot the full frame restarted the ring at and without one, the proxy is live with the components of its last spawn alone. A claim, a move and a frame's rows of a tick before the client's step that reloaded their region, popped after it, hold in the region that step loaded, and so do a removal, a release and the rows that follow, after a rollback through that step too, whether the region left and returned in one step or in two, once or twice, in the step that popped the statement, or with the load at the slot after the statement's or at that slot itself; a statement of a region loaded again and gone again raises nothing. Where the player's own entity or another claimed one had left the region before its reload, or entered it after, a claim, a move, rows, a removal and a release of a tick before the reload, agreeing with the slot or not, make the corrections and leave the state, step by step, of a run whose region was never reloaded; and what is stated of an entity in a region the client had it enter only after the reload holds there. An entity released in a step and then destroyed, left, moved, written, stripped of a component, raised again or claimed again by a later frame of it is what those frames made of it, with a correction of an older tick in the same call, without one and in a later call, and behind a full frame of the step too, whether that frame or a later one claimed it. An entity the server handed through two regions, loaded in two steps, and then released, or ended and raised, in the second is a proxy, or gone, after a later call corrects a tick before both, and takes its next row as one. A release ends the claim the server's frames stated though the hook found nothing claimed: behind a full frame whose claim the step left out, a removal beside the release takes nothing from the proxy a later frame of the step wrote (seed 453 of `lactose-net-host`'s closed loop), and an entity the prediction world despawned too early, stated once more and then released in one step, ends a proxy, as in two; a release in the last frame of a step whose earlier frame is corrected stands, for a client with no lead (seed 738); a tombstone the step left out ends the claim it was of, and rows of the key raise nothing after the proxy a document placed for it has gone; and exact rows of a tick before a document the step refused, for a region it had loaded, are compared at their own tick. An entity a document placed, its claim and its tombstone popped in one step or three, the client having despawned it first or not, is gone after a correction of another entity replays the slot the claim is kept at, and after a later call replays it again. A claim kept at an earlier step ends with a tombstone the step left out: where the client's own crossing took the entity into the region the tombstone names, which returns in that step from a document that has the entity, where the document behind the tombstone is one the step refused, and where a correction takes the entity out of the claim's region before that region ends. The echo of the player's own spawn into a region a later frame of the step takes out binds the entity and does not end it as unechoed, and a frame a step ends the same |
 | Resync (`tests/resync.rs`) | A frame left in the inbox after the steps with a tick after the present is `Behind`, one at or before it is not; `resync` empties the ring, sets the tick, the horizon and `rebuilt_at`, reinstalls the hook over one inserted through `simulation_mut`, keeps the known regions, the queued frames are band frames rather than `TooOld`, and the next full frame rebuilds; a re-join resets the inbox beside it; a full frame replaces the known regions, so an entity whose tombstone was lost is not brought back; a claimed entity's tombstone, claim, release or spawn in the band before the restart is applied by one correction at the restart, a tombstone after the band at its own tick, and a band row alone makes no correction while the first frame at or after the restart corrects once |
 | Kept facts (`tests/regions.rs`) | A region the step that pops the frame loads, which slot `T` lacks: a claimed spawn into it is live and agrees, and survives a rollback through the popped tick in the same call and in a later one, with no correction after; a claimed entity moved into it is moved there, and again by a rollback; a swap in one frame destroys the old entity and keeps the new; a later frame for a tick before the load follows the spawn, folded in: its rows correct once at the popped tick and survive a rollback, a removal, a move, a release and a tombstone end as the server has them, and none of them repeats a correction in later calls; a later move for a tick before the load into a region the kept slot lacks and its own popped tick loads is kept at that tick, so a rollback through both writes the spawn at the first and the move at the second, and two such moves of a claimed entity end in the second region, while the same move for a tick after the kept one is compared at its own slot; a band frame's spawn into such a region is kept at the tick it was popped at; what the tolerance absorbed of a kept fact is counted once however often it is compared, and a move folded into it later does not count it again; a move or claimed spawn naming a region neither slot holds is folded in without its region, so a rollback through the kept slot keeps the entity where it was, with the claim's components, and a claim after a kept tombstone does not undo it; a spawn kept at one tick and its move kept at a later one, followed by a tombstone, rows or a release for a tick before both, end as the server has them after a rollback through both |
 | Presentation (`tests/presentation.rs`) | A rollback over a tick that emitted an event: the re-emission is not delivered again, an event not re-emitted is cancelled, both in the batch `app` takes after `reconcile`; extract's pass after a rollback is full |

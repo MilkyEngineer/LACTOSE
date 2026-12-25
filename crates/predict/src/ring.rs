@@ -118,6 +118,38 @@ impl Ring {
         self.slots.get_mut(index)
     }
 
+    /// Whether a step after `tick`, up to `through`'s, loaded `region`: the slot of `tick`
+    /// then does not hold the region as the slot of `through` does, whether it lacks it or
+    /// holds what the load replaced. A bundle the step refused is no load: one for a region
+    /// the step before held and the step did not unload, or one it did not end with.
+    pub(crate) fn loaded_since(&self, tick: Tick, through: Tick, region: RegionId) -> bool {
+        let (Some(from), Some(to)) = (self.index(tick), self.index(through)) else { return false };
+        (from..to).any(|before| {
+            let (before, slot) = (&self.slots[before], &self.slots[before + 1]);
+            let entered =
+                slot.input.unloaded.contains(&region) || !before.regions.contains(&region);
+            entered && slot.input.loaded.contains_key(&region) && slot.regions.contains(&region)
+        })
+    }
+
+    /// Whether a step after `tick`, up to `through`'s, took `key` with `region`: the step ended
+    /// the region, to load it again or not, and the record of the step before has the entity in
+    /// it. One that had left the region by then, or was gone, lived or ended without it.
+    pub(crate) fn taken_since(
+        &self,
+        tick: Tick,
+        through: Tick,
+        region: RegionId,
+        key: StableKey,
+    ) -> bool {
+        let (Some(from), Some(to)) = (self.index(tick), self.index(through)) else { return false };
+        (from..to).any(|before| {
+            let (before, slot) = (&self.slots[before], &self.slots[before + 1]);
+            slot.input.unloaded.contains(&region)
+                && before.record.get(&key).is_some_and(|entry| entry.region == region)
+        })
+    }
+
     /// Appends `slot`, whose tick is the one after the newest (or any, to an empty ring),
     /// then drops the oldest beyond the depth.
     pub(crate) fn push(&mut self, slot: Slot) {

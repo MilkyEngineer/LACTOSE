@@ -1,8 +1,9 @@
 //! What a client receives, as the tick applies it (architecture sections 6, 9.2, 9.3 and
 //! 9.4): one [`StagedFrame`] per server tick, built on the network thread, moved by `app`
 //! into each client world's [`StagedInbox`] between runs, and applied inside the tick by
-//! the [`StagedState`](lactose_sim::StagedState) hook of `lactose-net` in the replicated
-//! world and of `lactose-predict` in the prediction world. [`RemoteSlot`] is the one
+//! the [`StagedState`](lactose_sim::StagedState) hook of each: this crate's
+//! [`ReplicatedHook`](crate::ReplicatedHook) in the replicated world and `lactose-predict`'s
+//! in the prediction world. [`RemoteSlot`] is the one
 //! component this crate adds to a client world: the entity's slot in the interpolation
 //! buffer, which the staged spawn carries.
 //!
@@ -16,7 +17,7 @@ use lactose_bundle::ComponentData;
 use lactose_core::{ComponentKey, NetId, PredictionKey, StableKey, Tick};
 use lactose_ecs::RegionId;
 use lactose_reflect::{component, value};
-use lactose_sim::TimeScale;
+use lactose_sim::{AssetFailureEvent, TimeScale};
 
 use crate::relevance::RegionChange;
 
@@ -57,9 +58,19 @@ pub struct StagedFrame {
     /// `lactose-predict` re-simulates those ticks with the substitute where it differs
     /// from the sample it ran.
     pub substituted: BTreeSet<Tick>,
-    /// Regions that became relevant, irrelevant or received a new asset table, by region:
-    /// `app` turns these into `TickInput::{loaded, unloaded, assets}` under `Directed`
-    /// control; the hook does not read them.
+    /// The asset failures the server stamped, in the order it sent them: those whose tick is
+    /// not after this frame's and that no earlier frame carried, each with the server's
+    /// tick. One that arrives after a frame at or after its tick was staged enters with the
+    /// next frame staged, its tick still the server's. A full frame carries none, and none
+    /// stamped at or before a full frame's tick follows it: a failure is an event of its
+    /// tick and no state. `app` puts each `failure` in `TickInput::failures` of the step
+    /// whose hook pops the frame, in both client worlds; the hooks do not read them.
+    pub failures: Vec<AssetFailureEvent>,
+    /// Regions that became relevant, irrelevant, received a new asset table or changed
+    /// mode, by region: `app` turns these into `TickInput::{loaded, unloaded, assets,
+    /// modes}` under `Directed` control. A hook applies none of them; it reads which regions
+    /// a frame makes relevant or irrelevant, to leave out what an earlier frame of the same
+    /// step says of them ([`StepChanges`](crate::StepChanges)).
     pub regions: BTreeMap<RegionId, RegionChange>,
     /// Entities the client sees, by the server's `NetId`, each with every replicated
     /// component: seen for the first time, or again (a full frame, a change of claim, or a
@@ -133,6 +144,7 @@ impl StagedFrame {
             time_scale: None,
             acked_input: None,
             substituted: BTreeSet::new(),
+            failures: Vec::new(),
             regions: BTreeMap::new(),
             spawns: BTreeMap::new(),
             transient: BTreeMap::new(),
@@ -223,6 +235,7 @@ impl StagedFrame {
             && self.time_scale.is_none()
             && self.acked_input.is_none()
             && self.substituted.is_empty()
+            && self.failures.is_empty()
             && self.regions.is_empty()
             && self.spawns.is_empty()
             && self.transient.is_empty()
@@ -246,6 +259,7 @@ impl PartialEq for StagedFrame {
             && self.time_scale == other.time_scale
             && self.acked_input == other.acked_input
             && self.substituted == other.substituted
+            && self.failures == other.failures
             && self.regions == other.regions
             && self.spawns == other.spawns
             && self.transient == other.transient

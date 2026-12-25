@@ -9,8 +9,10 @@
 mod common;
 
 mod channel;
+mod clumps;
 mod consumers;
 mod departures;
+mod failures;
 mod full_frames;
 mod handles;
 mod handshake;

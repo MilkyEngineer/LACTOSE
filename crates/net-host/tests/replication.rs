@@ -22,7 +22,7 @@ use lactose_asset_api::AssetSet;
 use lactose_bundle::{AuthoredGuid, Baseline, BaselineRow, cooked_net_id};
 use lactose_core::{ComponentKey, StableKey, Tick};
 use lactose_ecs::{Executor, LayoutConfig, RegionId};
-use lactose_net_api::{GatherState, RegionChange, StagedFrame, Tombstone, TombstoneCause};
+use lactose_net_api::{RegionChange, StagedFrame, Tombstone, TombstoneCause, gather_state};
 use lactose_net_host::packet::{EntityHandle, PacketSequence};
 use lactose_reflect::Reflect;
 use lactose_sim::TickInput;
@@ -67,7 +67,7 @@ fn the_mirror_equals_the_server_rows_and_a_full_gather_replaces_it() {
         }
         simulation = executor.block_on(simulation.step(&executor, TickInput::default())).unwrap();
         simulation = executor.block_on(simulation.run_passes(&executor)).unwrap();
-        let gathered = simulation.world_mut().service_mut::<GatherState>().unwrap().take();
+        let gathered = gather_state(&mut simulation).unwrap().take();
         fulls += usize::from(gathered.full);
         removals += gathered
             .structural()

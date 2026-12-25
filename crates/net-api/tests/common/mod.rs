@@ -1,6 +1,6 @@
 //! What the integration tests share: a game with replicated and unreplicated components
 //! and a server system that writes them, the server and client builds `app` writes, the
-//! README's client hook written through the erased writes, the README's fold, a packer
+//! crate's client hook with what it logs kept, the README's fold, a packer
 //! that turns gathered frames into staged frames for one client that sees everything, and
 //! the helpers.
 
@@ -12,14 +12,16 @@ use std::sync::{Arc, Mutex};
 
 use lactose_asset_api::AssetSet;
 use lactose_bundle::{Baseline, BaselineRow, ComponentData, ComponentSchema, Overlay};
-use lactose_core::{ComponentKey, Error, ErrorKind, NetId, Result, StableKey, Tick, xxh64};
+use lactose_core::{
+    ComponentKey, Error, ErrorKind, NetId, PlayerId, PredictionKey, Result, StableKey, Tick, xxh64,
+};
 use lactose_ecs::{
     Executor, LayoutConfig, Mut, RegionConfig, RegionId, RegionMode, StructuralChange, World,
     WorldKind, system,
 };
 use lactose_net_api::{
-    GatherState, InterpolationSlot, OverlayPayload, RegionChange, RegionRelevance, RemoteSlot,
-    StagedFrame, StagedInbox, StagedSpawn, StagingFrame, Tombstone, TombstoneCause,
+    InterpolationSlot, OverlayPayload, RegionChange, RegionRelevance, RemoteSlot, StagedFrame,
+    StagedInbox, StagedSpawn, StagingFrame, Tombstone, TombstoneCause, gather_state,
 };
 use lactose_reflect::{Reflect, Registry, component};
 use lactose_sim::harness::{ChunkCapacity, layout_mode};
@@ -27,6 +29,10 @@ use lactose_sim::{
     RegionControl, Registration, Simulation, SimulationBuilder, Stage, StagedState, TickInput,
     TypeTable,
 };
+
+mod logged;
+
+use logged::{Logged, LoggedHook};
 
 // ---- The game ----
 
@@ -160,10 +166,12 @@ pub fn seed_of(region: RegionId) -> u64 {
     region.0 + 100
 }
 
-/// The message of a region whose state is its cooked baseline.
+/// The message of a region whose state is its cooked baseline, cut at tick 1.
 pub fn relevance(region: RegionId, baseline: &Baseline) -> RegionRelevance {
     RegionRelevance {
         region,
+        stamp: Tick(1),
+        mode: RegionMode::Simulated,
         seed: seed_of(region),
         baseline_hash: baseline.content_hash(),
         overlay: OverlayPayload::Cooked,
@@ -189,7 +197,7 @@ pub fn passes(executor: &Executor, simulation: Simulation) -> Simulation {
 
 /// The gathered frame, taken as `app` takes it between runs.
 pub fn take(simulation: &mut Simulation) -> StagingFrame {
-    simulation.world_mut().service_mut::<GatherState>().expect("setup inserted it").take()
+    gather_state(simulation).expect("setup inserted it").take()
 }
 
 /// Every layout SOUR's layout mode runs, for three seeds, and the production layout.
@@ -233,144 +241,90 @@ pub fn create_regions(world: &mut World, regions: &[RegionId]) {
 
 // ---- The client ----
 
-/// One frame entry the hook skipped: what, for which key, and the error's kind.
+/// One entry the hook did not apply but for the step's rule: what, for which key, and the
+/// error's kind.
 pub type Skipped = Arc<Mutex<Vec<(&'static str, StableKey, ErrorKind)>>>;
 
-/// `lactose-net`'s hook as the README states it, written through the erased writes:
-/// spawns (upserts for live keys), moves, removals, rows, tombstones, in that order, each
-/// move and tombstone applied to the one entity it names, each failing entry logged into
-/// `skipped` and skipped, and so is a component of a spawn or a row that is not replicated.
+/// One entry the hook left out by the step's rule: what, for which key, and the region.
+pub type LeftOut = Arc<Mutex<Vec<(&'static str, StableKey, RegionId)>>>;
+
 /// How many times each path of the hook ran, by name: `spawn`, `upsert`, `bind`, `slot set`,
-/// `slot removed`, `move`, `remove`, `row` and `tombstone`.
+/// `slot removed`, `move`, `remove`, `row`, `tombstone` and `tombstone skipped`.
 pub type Paths = Arc<Mutex<BTreeMap<&'static str, usize>>>;
 
-#[derive(Default)]
+/// The crate's hook with what it logs kept, and a count of the paths each frame takes it
+/// through, read from the frame and the world before it applies.
 pub struct ClientHook {
     pub skipped: Skipped,
+    pub left_out: LeftOut,
     pub paths: Paths,
+    hook: Box<dyn StagedState>,
+}
+
+impl Default for ClientHook {
+    fn default() -> Self {
+        let skipped = Skipped::default();
+        let left_out = LeftOut::default();
+        let (skips, leaves) = (Arc::clone(&skipped), Arc::clone(&left_out));
+        let hook = LoggedHook::new(move |logged| {
+            let skip = match logged {
+                Logged::LeftOut { what, key, region } => {
+                    leaves.lock().expect("never poisoned").push((what, key, region));
+                    return;
+                }
+                Logged::Unreplicated { what: "row", key } => {
+                    ("unreplicated row", key, ErrorKind::InvalidData)
+                }
+                Logged::Unreplicated { key, .. } => {
+                    ("unreplicated component", key, ErrorKind::InvalidData)
+                }
+                Logged::Refused { what, key, kind, .. } => (what, key, kind),
+            };
+            skips.lock().expect("never poisoned").push(skip);
+        });
+        Self { skipped, left_out, paths: Paths::default(), hook: Box::new(hook) }
+    }
 }
 
 impl StagedState for ClientHook {
     fn apply(&mut self, world: &mut World, tick: Tick) -> Result<()> {
-        while let Some(frame) =
-            world.service_mut::<StagedInbox>().expect("setup inserted it").pop_through(tick)
-        {
-            apply_frame(world, &frame, &self.skipped, &self.paths);
+        let inbox = world.service::<StagedInbox>().expect("setup inserted it");
+        let due: Vec<Arc<StagedFrame>> = inbox.due(tick).cloned().collect();
+        for frame in &due {
+            count_paths(world, frame, &mut self.paths.lock().expect("never poisoned"));
         }
-        Ok(())
+        self.hook.apply(world, tick)
     }
 }
 
-pub fn apply_frame(world: &mut World, frame: &StagedFrame, skipped: &Skipped, paths: &Paths) {
-    let skip = |what: &'static str, key: StableKey, error: Error| {
-        skipped.lock().expect("never poisoned").push((what, key, error.kind()));
-    };
-    let ran = |path: &'static str| {
-        *paths.lock().expect("never poisoned").entry(path).or_default() += 1;
-    };
+/// The paths `frame` takes the hook through over `world`, as it is before the step's first
+/// frame applies.
+fn count_paths(world: &World, frame: &StagedFrame, paths: &mut BTreeMap<&'static str, usize>) {
+    let mut ran = |path: &'static str, times: usize| *paths.entry(path).or_default() += times;
     for (&net, spawn) in &frame.spawns {
         let key = spawn.key(net);
-        if let Err(error) = apply_spawn(world, key, net, spawn, &ran, &skip) {
-            skip("spawn", key, error);
-        }
+        let live = world.contains(key);
+        ran(if live { "upsert" } else { "spawn" }, 1);
+        ran("bind", usize::from(!live && spawn.origin.is_some()));
+        ran("slot set", usize::from(spawn.slot.is_some()));
+        let had = world.get::<RemoteSlot>(key).is_some();
+        ran("slot removed", usize::from(spawn.slot.is_none() && had));
     }
     for (&key, &region) in &frame.moves {
-        if world.contains(key) && world.region_of(key) != Some(region) {
-            match world.move_alone_to_region(key, region) {
-                Ok(()) => ran("move"),
-                Err(error) => skip("move", key, error),
-            }
-        }
+        ran("move", usize::from(world.region_of(key).is_some_and(|resides| resides != region)));
     }
     for &(key, component) in &frame.removed {
-        if world.contains(key) {
-            match world.remove_erased(key, component) {
-                Ok(_) => ran("remove"),
-                Err(error) => skip("remove", key, error),
-            }
-        }
+        ran("remove", usize::from(world.get_erased(key, component).is_some()));
     }
     for row in frame.rows() {
-        if !replicated_in(world, row.component) {
-            skip("unreplicated row", row.key, unreplicated());
-        } else if world.contains(row.key) {
-            let data = ComponentData { component: row.component, bytes: row.bytes.to_vec() };
-            match world.insert_erased(row.key, &data) {
-                Ok(_) => ran("row"),
-                Err(error) => skip("row", row.key, error),
-            }
-        }
+        ran("row", usize::from(world.contains(row.key)));
     }
     for (&key, tombstone) in &frame.despawns {
-        // A `Left` tombstone of an entity a load of its region placed there is the
-        // region's to settle.
-        let loaded_there = tombstone.cause == TombstoneCause::Left
+        let settled = tombstone.cause == TombstoneCause::Left
             && world.region_of(key) == Some(tombstone.region);
-        if loaded_there {
-            ran("tombstone skipped");
-        } else if world.contains(key) {
-            match world.despawn_alone(key) {
-                Ok(()) => ran("tombstone"),
-                Err(error) => skip("tombstone", key, error),
-            }
-        }
+        ran("tombstone skipped", usize::from(settled));
+        ran("tombstone", usize::from(!settled && world.contains(key)));
     }
-}
-
-/// Whether `component` is registered and replicated: the only components a frame writes.
-fn replicated_in(world: &World, component: ComponentKey) -> bool {
-    world.registry().get(component).is_some_and(|info| info.tracking().replicated)
-}
-
-fn unreplicated() -> Error {
-    Error::new(ErrorKind::InvalidData, "a frame names a component that is not replicated")
-}
-
-fn apply_spawn(
-    world: &mut World,
-    key: StableKey,
-    net: NetId,
-    spawn: &StagedSpawn,
-    ran: &dyn Fn(&'static str),
-    skip: &dyn Fn(&'static str, StableKey, Error),
-) -> Result<()> {
-    let mut components = Vec::with_capacity(spawn.components.len());
-    for data in &spawn.components {
-        if replicated_in(world, data.component) {
-            components.push(data.clone());
-        } else {
-            skip("unreplicated component", key, unreplicated());
-        }
-    }
-    if world.contains(key) {
-        for data in &components {
-            world.insert_erased(key, data)?;
-        }
-        match spawn.slot {
-            Some(slot) => {
-                world.insert_erased(key, &data(RemoteSlot { slot }))?;
-                ran("slot set");
-            }
-            None => {
-                if world.remove::<RemoteSlot>(key)?.is_some() {
-                    ran("slot removed");
-                }
-            }
-        }
-        ran("upsert");
-        return Ok(());
-    }
-    world.spawn_erased(key, spawn.region, &components)?;
-    ran("spawn");
-    if let Some(origin) = spawn.origin {
-        world.bind(origin, net)?;
-        ran("bind");
-    }
-    if let Some(slot) = spawn.slot {
-        world.insert(key, RemoteSlot { slot })?;
-        ran("slot set");
-    }
-    Ok(())
 }
 
 pub fn client_builder(start: Tick, hook: ClientHook) -> SimulationBuilder {
@@ -409,7 +363,8 @@ impl Store {
     }
 }
 
-/// The README's fold of one due frame into the step's `TickInput`.
+/// The README's fold of one due frame into the step's `TickInput`, for a replicated world
+/// with no asset store: a table and a mode enter nothing.
 pub fn fold_frame(
     input: &mut TickInput,
     frame: &StagedFrame,
@@ -439,7 +394,7 @@ pub fn fold_frame(
                 input.assets.remove(&region);
                 input.unloaded.insert(region);
             }
-            RegionChange::Assets(_) => {}
+            RegionChange::Assets(_) | RegionChange::Mode(_) => {}
         }
     }
     Ok(())
@@ -494,17 +449,27 @@ pub fn frame_rows(frame: &StagingFrame) -> Vec<(RegionId, StableKey, ComponentKe
 
 /// A digest of everything a gathered frame holds.
 pub fn frame_digest(frame: &StagingFrame) -> u64 {
-    let text =
-        format!("{} {} {:?} {:?}", frame.tick.0, frame.full, frame_rows(frame), frame.structural());
+    let text = format!(
+        "{} {} {:?} {:?} {:?} {:?}",
+        frame.tick.0,
+        frame.full,
+        frame_rows(frame),
+        frame.structural(),
+        frame.claims,
+        frame.binds
+    );
     xxh64(text.as_bytes(), 0)
 }
 
 // ---- The packer: gathered frames into staged frames for one client ----
 
+/// The player whose client [`Packer`] packs for.
+pub const PLAYER: PlayerId = PlayerId(1);
+
 /// A stand-in for `lactose-net`'s packer for one client, at full precision: its mirror of
-/// the server's replicated state, built from gathered frames alone; the regions relevant
-/// to the client and those it was told of; the entities the client has claimed; and the
-/// slots it allocated. The client holds the mirror's entities in the regions it was told
+/// the server's replicated state, the entities the client has claimed and the binds, built
+/// from gathered frames alone; the regions relevant to the client and those it was told of;
+/// and the slots it allocated. The client holds the mirror's entities in the regions it was told
 /// are relevant.
 pub struct Packer {
     baselines: BTreeMap<RegionId, Arc<Baseline>>,
@@ -512,7 +477,7 @@ pub struct Packer {
     relevant: BTreeSet<RegionId>,
     told: BTreeSet<RegionId>,
     claimed: BTreeSet<StableKey>,
-    claim_changes: BTreeSet<StableKey>,
+    binds: BTreeMap<PredictionKey, NetId>,
     next_slot: u32,
 }
 
@@ -526,7 +491,7 @@ impl Packer {
             relevant: relevant.iter().copied().collect(),
             told: BTreeSet::new(),
             claimed: BTreeSet::new(),
-            claim_changes: BTreeSet::new(),
+            binds: BTreeMap::new(),
             next_slot: 0,
         }
     }
@@ -545,15 +510,7 @@ impl Packer {
         &self.told
     }
 
-    /// The client claims `key`, or releases it, from the next frame packed.
-    pub fn set_claimed(&mut self, key: StableKey, claimed: bool) {
-        let changed = if claimed { self.claimed.insert(key) } else { self.claimed.remove(&key) };
-        if changed {
-            self.claim_changes.insert(key);
-        }
-    }
-
-    /// Whether the client has claimed `key`.
+    /// Whether the client had claimed `key` at the last frame packed.
     pub fn claimed(&self, key: StableKey) -> bool {
         self.claimed.contains(&key)
     }
@@ -569,12 +526,10 @@ impl Packer {
 
     /// The spawn of `key`: under its `NetId`, with the origin the server bound for a
     /// predicted key, a fresh slot unless claimed, and every component the mirror holds.
-    fn spawn_of(&mut self, key: StableKey, world: &World) -> (NetId, StagedSpawn) {
+    fn spawn_of(&mut self, key: StableKey) -> (NetId, StagedSpawn) {
         let (net, origin) = match key {
             StableKey::Net(net) => (net, None),
-            StableKey::Predicted(predicted) => {
-                (world.alias(predicted).expect("the server bound it"), Some(predicted))
-            }
+            StableKey::Predicted(predicted) => (self.binds[&predicted], Some(predicted)),
             StableKey::Placeholder(_) => panic!("a gathered key is never a placeholder"),
         };
         let slot = if self.claimed.contains(&key) {
@@ -596,20 +551,26 @@ impl Packer {
         (net, spawn)
     }
 
-    /// The staged frame for `gathered`, from the server world `world` it was gathered in.
-    pub fn pack(&mut self, gathered: &StagingFrame, world: &World) -> StagedFrame {
+    /// The staged frame for `gathered`.
+    pub fn pack(&mut self, gathered: &StagingFrame) -> StagedFrame {
         let before = self.held(&self.told);
+        let claimed_before = self.claimed.clone();
         if gathered.full {
             self.mirror.clear();
+            self.claimed.clear();
+            self.binds.clear();
         }
+        self.binds.extend(&gathered.binds);
         let mut removed = BTreeSet::new();
         for entry in gathered.structural() {
             match entry.change {
                 StructuralChange::Spawned { key, region } => {
                     self.mirror.insert(key, (region, BTreeMap::new()));
+                    self.claimed.remove(&key);
                 }
                 StructuralChange::Despawned { key, .. } => {
                     self.mirror.remove(&key);
+                    self.claimed.remove(&key);
                 }
                 StructuralChange::Moved { key, to, .. } => {
                     if let Some(entity) = self.mirror.get_mut(&key) {
@@ -632,6 +593,13 @@ impl Packer {
             entity.0 = row.region;
             entity.1.insert(row.component, row.bytes.to_vec());
         }
+        for (&key, &claim) in &gathered.claims {
+            if claim == Some(PLAYER) {
+                self.claimed.insert(key);
+            } else {
+                self.claimed.remove(&key);
+            }
+        }
         let unloaded: BTreeSet<RegionId> = self.told.difference(&self.relevant).copied().collect();
         let loaded: BTreeSet<RegionId> = self.relevant.difference(&self.told).copied().collect();
         self.told.clone_from(&self.relevant);
@@ -644,12 +612,11 @@ impl Packer {
                 frame.regions.insert(region, RegionChange::Relevant(message));
             }
             for &key in after.keys() {
-                let (net, spawn) = self.spawn_of(key, world);
+                let (net, spawn) = self.spawn_of(key);
                 frame.spawns.insert(net, spawn);
             }
             frame.time_scale = Some(lactose_sim::TimeScale::REAL_TIME);
             frame.acked_input = Some(gathered.tick);
-            self.claim_changes.clear();
             return frame;
         }
 
@@ -677,11 +644,10 @@ impl Packer {
                 frame.despawns.insert(key, tombstone);
             }
         }
-        let claim_changes = std::mem::take(&mut self.claim_changes);
         for (&key, &region) in &after {
             let fresh = !kept.contains_key(&key);
-            if fresh || claim_changes.contains(&key) {
-                let (net, spawn) = self.spawn_of(key, world);
+            if fresh || claimed_before.contains(&key) != self.claimed.contains(&key) {
+                let (net, spawn) = self.spawn_of(key);
                 frame.spawns.insert(net, spawn);
             }
             if !fresh && kept[&key] != region {

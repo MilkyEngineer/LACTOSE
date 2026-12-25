@@ -14,7 +14,7 @@ use lactose_asset_api::{AssetFailure, AssetVersion, PinnedTable};
 use lactose_bundle::Baseline;
 use lactose_core::{Error, ErrorKind, Result, Tick};
 use lactose_ecs::{RegionId, RegionMode, WorldKind};
-use lactose_net_api::{GatherState, RegionRelevance, StagingFrame};
+use lactose_net_api::{GatherState, RegionRelevance, StagingFrame, gather_state};
 use lactose_persist::{Container, ContainerHeader, RegionRecords, SchemaTable};
 use lactose_sim::{
     AssetFailureEvent, LoadFailure, RegionBundle, RegionControl, RegionExport, RegionRequest,
@@ -512,8 +512,9 @@ impl Server {
 
     /// The relevance message for `region`, between runs, for a client whose set it enters
     /// (architecture section 9.3): `World::export_region(region)`, then
-    /// `RegionRecords::from_export(&export, &baseline, &schemas)?.to_relevance(assets)` with
-    /// the region's [`baseline`](Self::baseline) and `assets` the table the world holds for
+    /// `RegionRecords::from_export(&export, &baseline, &schemas)?.to_relevance(stamp, mode,
+    /// assets)` with the region's [`baseline`](Self::baseline), `stamp` the world's tick,
+    /// `mode` the region's (`World::region_mode`) and `assets` the table the world holds for
     /// it (`World::region_assets(region).map(|pinned| pinned.table().clone())`), or `None`
     /// if none has entered, so the client builds the region over the assets the server
     /// simulates it with. On the calling thread at milestone 1, `executor` unused;
@@ -528,7 +529,9 @@ impl Server {
         let world = self.simulation.world();
         let export = RegionExport { region, rows: world.export_region(region)? };
         let assets = world.region_assets(region).map(|pinned| pinned.table().clone());
-        Ok(RegionRecords::from_export(&export, baseline, &self.core.schemas)?.to_relevance(assets))
+        let mode = world.region_mode(region).ok_or_else(|| no_baseline(region))?;
+        let records = RegionRecords::from_export(&export, baseline, &self.core.schemas)?;
+        Ok(records.to_relevance(self.simulation.tick(), mode, assets))
     }
 
     /// Drops the world and waits for its solver threads: the simulation goes first, which
@@ -738,9 +741,7 @@ impl Server {
                 return Err(Box::new(Failed { error, server, tick }));
             }
         };
-        let gathered = simulation
-            .world_mut()
-            .service_mut::<GatherState>()
+        let gathered = gather_state(&mut simulation)
             .map_or_else(|| StagingFrame::new(tick), GatherState::take);
         Ok((Self { simulation, core }, gathered))
     }

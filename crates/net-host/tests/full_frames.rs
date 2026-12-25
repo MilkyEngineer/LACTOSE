@@ -393,7 +393,7 @@ fn a_predicted_spawn_is_staged_under_its_net_id_and_named_by_its_origin() {
     };
     assert_eq!(spawn(1).key(), StableKey::Predicted(origin));
 
-    let regions = vec![(R1, relevance(R1, &empty_baseline()))];
+    let regions = vec![(R1, relevance(R1, &empty_baseline(), Tick(10)))];
     let full = Control::Full { tick: Tick(10), epoch: 1, regions, spawns: vec![spawn(1)] };
     assert!(receiver.control(full).is_none());
     let frame = receiver.staged.pop().expect("the full frame");
@@ -434,7 +434,7 @@ fn a_datagram_of_another_epoch_is_dropped_and_a_full_frame_moves_the_epoch() {
     let full = |tick: u32, epoch: u8| Control::Full {
         tick: Tick(tick),
         epoch,
-        regions: vec![(R1, relevance(R1, &empty_baseline()))],
+        regions: vec![(R1, relevance(R1, &empty_baseline(), Tick(tick)))],
         spawns: Vec::new(),
     };
     // Before any full frame nothing is staged, whatever its epoch.

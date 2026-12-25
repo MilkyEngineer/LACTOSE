@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use lactose_asset_api::VersionTable;
 use lactose_bundle::{Archetype, Baseline, ComponentData, ComponentSchema, Overlay, Record};
-use lactose_core::{ComponentKey, Error, ErrorKind, NetId, Result, StableKey};
-use lactose_ecs::{ExportedRow, OwnedBy, RegionId, RegionRows};
+use lactose_core::{ComponentKey, Error, ErrorKind, NetId, Result, StableKey, Tick};
+use lactose_ecs::{ExportedRow, OwnedBy, RegionId, RegionMode, RegionRows};
 use lactose_net_api::{OverlayPayload, RegionRelevance};
 use lactose_reflect::{Persistence, Reflect, TypeInfo, TypeRole};
 use lactose_sim::RegionExport;
@@ -570,15 +570,23 @@ impl RegionRecords {
 
     /// The relevance message for these records (architecture section 9.3): the region,
     /// seed, baseline hash, resources and transient keys copied, the overlay as
-    /// `OverlayPayload::Full` or `Cooked` when there is none, and `assets` as the server's
-    /// `app` resolved the region's table, or `None` if it has not. The one rule for when a
-    /// message says `Cooked` is therefore `from_export`'s, and the message's resources are
-    /// the save's, canonical. Digests and resource schemas stay behind: both ends share a
-    /// build by the handshake's protocol hash.
+    /// `OverlayPayload::Full` or `Cooked` when there is none, and what no save holds as the
+    /// caller gives it: `stamp`, the server tick the export was made at, `mode`, the region's
+    /// then, and `assets` as the server's `app` resolved its table, or `None` if it has not.
+    /// The one rule for when a message says `Cooked` is therefore `from_export`'s, and the
+    /// message's resources are the save's, canonical. Digests and resource schemas stay behind:
+    /// both ends share a build by the handshake's protocol hash.
     #[must_use]
-    pub fn to_relevance(&self, assets: Option<VersionTable>) -> RegionRelevance {
+    pub fn to_relevance(
+        &self,
+        stamp: Tick,
+        mode: RegionMode,
+        assets: Option<VersionTable>,
+    ) -> RegionRelevance {
         RegionRelevance {
             region: self.region,
+            stamp,
+            mode,
             seed: self.seed,
             baseline_hash: self.baseline_hash,
             overlay: match &self.overlay {

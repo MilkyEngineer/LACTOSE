@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use lactose_asset_api::{PinnedTable, VersionTable};
 use lactose_bundle::{Baseline, ComponentData, Overlay};
-use lactose_core::{ComponentKey, Error, ErrorKind, Result};
+use lactose_core::{ComponentKey, Error, ErrorKind, Result, Tick};
 use lactose_ecs::{RegionId, RegionMode};
 use lactose_sim::{RegionBundle, RegionExport};
 
@@ -36,6 +36,16 @@ pub enum OverlayPayload {
 pub struct RegionRelevance {
     /// The region.
     pub region: RegionId,
+    /// The server tick the document was cut at: the tick between runs the region was
+    /// exported at, and the frame's own tick for a region of a full frame. The client says
+    /// it loaded the region from this document by echoing the stamp. No part of what
+    /// [`to_bundle`](Self::to_bundle) loads, and no part of the overlay's digest.
+    pub stamp: Tick,
+    /// The server's mode of the region at the stamp, `Simulated` or `Frozen`; a later
+    /// change of it comes as [`RegionChange::Mode`]. It says what a prediction world may
+    /// do with the region, and nothing about the replicated world, whose mode
+    /// [`to_bundle`](Self::to_bundle) gives.
+    pub mode: RegionMode,
     /// The region seed, as exported.
     pub seed: u64,
     /// `Baseline::content_hash` of the cooked baseline the overlay was made against; the
@@ -53,18 +63,22 @@ pub struct RegionRelevance {
 }
 
 impl RegionRelevance {
-    /// The message for `export`, whose rows the server's `app` has diffed into `overlay`
-    /// (`None` for a region still in its cooked state) against the baseline whose content
-    /// hash is `baseline_hash`.
+    /// The message for `export`, cut at the server tick `stamp` with the region in `mode`,
+    /// whose rows the server's `app` has diffed into `overlay` (`None` for a region still in
+    /// its cooked state) against the baseline whose content hash is `baseline_hash`.
     #[must_use]
     pub fn from_export(
         export: &RegionExport,
+        stamp: Tick,
+        mode: RegionMode,
         baseline_hash: u64,
         overlay: Option<Arc<Overlay>>,
         assets: Option<VersionTable>,
     ) -> Self {
         Self {
             region: export.region,
+            stamp,
+            mode,
             seed: export.rows.seed,
             baseline_hash,
             overlay: overlay.map_or(OverlayPayload::Cooked, OverlayPayload::Full),
@@ -158,7 +172,8 @@ impl RegionRelevance {
 /// What a client learns about one region in one frame, keyed by the region in
 /// [`StagedFrame::regions`](crate::StagedFrame::regions). `app` applies it to the
 /// `TickInput` of the tick: `Relevant` becomes a `loaded` bundle, `Irrelevant` an
-/// `unloaded` entry, `Assets` an `assets` entry.
+/// `unloaded` entry, `Assets` an `assets` entry, and `Mode` a `modes` entry of the
+/// prediction world alone.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum RegionChange {
     /// The region became relevant.
@@ -171,4 +186,10 @@ pub enum RegionChange {
     /// The region's asset table was published or replaced (a hot reload, architecture
     /// section 9.3): the client pins it and puts it in `TickInput::assets`.
     Assets(VersionTable),
+    /// The server's mode of the region changed while the region stayed relevant, to
+    /// `Simulated` or `Frozen`. The prediction world simulates a region only where the
+    /// server does and the region's table is published, so `app` puts `Simulated` in its
+    /// `TickInput::modes` where both hold and `Frozen` otherwise; the replicated world's
+    /// mode does not change.
+    Mode(RegionMode),
 }
