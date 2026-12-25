@@ -51,6 +51,10 @@ pub struct ReceiverCounters {
     pub unknown_tombstones: u64,
     /// Tombstones staged by key.
     pub key_tombstones: u64,
+    /// Substituted ticks left out of a frame because the datagram that first named them
+    /// came after one staged at or after them: a sender's defect, and the datagram was
+    /// staged without them.
+    pub late_substituted: u64,
 }
 
 /// The receiver of one connection.

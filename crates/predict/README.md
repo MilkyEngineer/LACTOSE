@@ -876,8 +876,11 @@ addendum, review r2 of `lactose-net-host`, N1, prediction world)
   facts are, and a
   repair whose *u* − 1 substitution was skipped (by that rule, or because its frame was
   popped before the call's newest full frame) is skipped too; otherwise one whose *t* − 1
-  is before the horizon is `TooOld`. The client's own redundancy window is `net`'s and is
-  not touched.
+  is before the horizon is `TooOld`. `lactose-net`'s sender names a tick for 32 ticks and
+  no longer (`SUBSTITUTED_WINDOW_TICKS`), so the oldest point a first report asks for is 32
+  ticks before its frame's tick: a ring of sixty holds it while the newest tick is up to 27
+  past the frame's, and a shallower ring, or a longer lead, answers `TooOld` as before. The
+  client's own redundancy window is `net`'s and is not touched.
 - A replacement equal to the ring's sample byte for byte is no correction point: the
   substitute of a sample that continues the one before it with no edge (`moving(1)` with
   no action held), or the repair of a sample whose edges already match the substitute
@@ -905,17 +908,21 @@ addendum, review r2 of `lactose-net-host`, N1, prediction world)
   remembered as long. The check comes before the horizon, so a repeat whose slots have
   left the ring is skipped, not `TooOld`. The window does not depend on the depth, which
   `app` sizes by CPU: the server repeats a substitution in every packet until it sees one
-  of them acknowledged (`crates/net-api/README.md`, "The staged frame"), and the client
-  acknowledges every packet it stages, so the repeats end about a round trip plus the
-  client's send interval after the first, later only while every packet from the client
-  is lost. A repeat later than the window, once its slot has left the ring, reads as a
-  first report and is `TooOld`: a resync, never a rollback. A repeat that rolled back
+  of them acknowledged, and for 32 ticks at the most (`SUBSTITUTED_WINDOW_TICKS`;
+  `crates/net-api/README.md`, "The staged frame"), and the client acknowledges every
+  packet it stages, so the repeats end about a round trip plus the client's send interval
+  after the first, and 32 ticks after the tick, well inside the window, while every packet
+  from the client is lost. A repeat later than the window is none of that sender's: once
+  its slot has left the ring, it reads as a first report and is `TooOld`: a resync, never
+  a rollback. A repeat that rolled back
   again would re-simulate, without them, the claims and releases an earlier call
   reconciled after *t* − 1, which a re-simulated tick never re-applies (the hook, item 2)
   and no later frame restates: a release lost so leaves the entity claimed, and the
   server's proxy rows of it skipped as a sender's defect, until a full frame (review r2
-  of the proxy region, P1). A first report is held to the same bound by net-api's rule:
-  it is in the first frame accepted at or after its tick, so every frame an earlier call
+  of the proxy region, P1). A first report is held to the same bound by net-api's rule,
+  which the wire's form lets a sender keep whatever it owes and `lactose-net`'s receiver
+  holds each frame to (`crates/net/README.md`, "The receiver"): it is in the first frame
+  accepted at or after its tick or in none, so every frame an earlier call
   reconciled that carries an entity fact is for a tick before *t* (a frame of region
   changes alone carries none, and a report at or before a full frame's restart is
   skipped), and slot *t* − 1, the point, holds what their claim changes made. Every other

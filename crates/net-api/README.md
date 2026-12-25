@@ -417,17 +417,27 @@ move the mark. `app` orders another crate's exclusive system of `Pass::Gather` a
   from the oldest whose substitute, or the repair after it, changes the sample the
   prediction world ran; one equal to it byte for byte rolls nothing back. A substituted tick
   *t* is in `substituted` of the first frame the inbox accepts at or after *t* that does not
-  hold region changes alone, unless a full frame is accepted at or after *t* first (its
-  rebuild supersedes the substitution), and may be repeated in later frames: `lactose-net`'s
-  sender puts *t* in every packet whose tick is at or after *t* until it sees acknowledged a
-  packet that carried it, and the receiver acknowledges only a packet it staged and stages
-  none not after the newest it staged (`crates/net-host/README.md`, "Handles and packets");
-  a frame of region changes alone is the receiver's split of two changes of one region,
-  which drops the packet unacknowledged. So with frames accepted in ascending tick, no frame
-  of a tick at or after *t* that carries a spawn, move, removal, row or tombstone is popped
-  before the first that names *t*, unless a full frame at or after *t* comes first.
-  `lactose-predict` acts on the first report and skips a repeat for at least ten seconds of
-  ticks after *t*; a later repeat may cost a resync. A first report later than such a frame
+  hold region changes alone, or in no frame's. It is in none if a full frame is accepted at
+  or after *t* first (its rebuild supersedes the substitution), or if that first frame's
+  tick is 32 or more after *t* (`SUBSTITUTED_WINDOW_TICKS` in `lactose_net_host::wire`,
+  what a prediction ring can take): the client staged no such frame in that time, nothing
+  is rolled back for *t*, and the rows the client is sent correct what the substitute
+  changed, as they correct any other difference. A tick may be repeated in later frames:
+  `lactose-net`'s sender puts *t* in every packet whose tick is at or after *t* and less
+  than 32 after it, until it sees acknowledged a packet that carried it, and in none later;
+  the wire's form has a bit for every such tick in every packet, so none waits for a later
+  one; and the receiver acknowledges only a packet it staged and stages none not after the
+  newest it staged (`crates/net-host/README.md`, "Handles and packets"); a frame of region
+  changes alone is the receiver's split of two changes of one region, which drops the
+  packet unacknowledged. So with frames accepted in ascending tick, no frame of a tick at
+  or after *t* that carries a spawn, move, removal, row or tombstone is popped before the
+  first that names *t*, unless a full frame at or after *t* comes first or *t* is never
+  named. The receiver holds a sender to it: a tick it finds first named after a packet it
+  staged at or after that tick is left out of the frame and counted
+  (`crates/net/README.md`, "The receiver"). `lactose-predict` acts on the first report and
+  skips a repeat for at least ten seconds of ticks after *t*, which no repeat of that
+  sender outlasts; a later repeat, from another sender, may cost a resync. A first report
+  later than such a frame
   would roll the prediction world back before that frame's claim or release, which a
   re-simulated tick never re-applies and no later call could restate once an earlier one had
   reconciled it (D122, addendum of the claim replay).

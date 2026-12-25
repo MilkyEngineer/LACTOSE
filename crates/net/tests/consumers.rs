@@ -35,7 +35,7 @@ use lactose_net::transport::{
     UdpClient, UdpPacket, UdpRefusal, UdpServer, UdpServerConfig,
 };
 use lactose_net::wire::{
-    ClientMessage, FromClient, FromServer, ServerMessage, WireForm, WireSchema, compress, expand,
+    ClientMessage, Compressor, FromClient, FromServer, ServerMessage, WireForm, WireSchema, expand,
     parse_from_client,
 };
 use lactose_net_api::{RegionRelevance, StagedFrame, StagingFrame};
@@ -113,12 +113,13 @@ fn net_transport_draws_a_key(seed: Option<u64>) -> Result<PlayerKey> {
 fn net_wire_round_trips(
     registry: &Registry,
     form: WireForm,
+    compressor: &mut Compressor,
     message: &ServerMessage,
 ) -> Result<()> {
     let schema = WireSchema::new(registry, form)?;
     let mut bytes = Vec::new();
     schema.encode_message(message, &mut bytes)?;
-    let frame = compress(&bytes)?;
+    let frame: Arc<[u8]> = compressor.compress(&bytes)?;
     assert_eq!(&schema.parse_message(&expand(&frame)?)?, message);
     let _protocol = schema.protocol();
     Ok(())
@@ -168,7 +169,7 @@ fn net_wire_delivers_a_message(schema: &WireSchema, frame: Arc<[u8]>, now: Insta
     assert!(!receiver.expired(later) && !receiver.owes_receipt() && sender.unreported() == 0);
     // The sender's clock is its own: nobody gives it a round trip.
     let _estimate: Duration = sender.round_trip();
-    assert!(sender.due().is_none() && !sender.stalled(later));
+    assert!(sender.due(later).is_none() && !sender.stalled(later));
     Ok(())
 }
 

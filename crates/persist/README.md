@@ -291,8 +291,8 @@ export:
 - Whole components cost two things, stated here because D129 accepts them for the
   migration rule's sake: the unchanged fields of a changed component travel with the
   changed one (a 1 KiB component with one 8-byte field changed, over 1,000 rows, is a 1.04
-  MB overlay against 27 KB with `SetField`, a factor of 38; the save is compressed, the
-  relevance message is not, since `net` sends `Overlay::encode` as it is), and a content
+  MB overlay against 27 KB with `SetField`, a factor of 38 before compression; a save is
+  compressed, and so is the message a relevance overlay travels in, D200), and a content
   patch to a field the save never touched does not reach an entity whose component the
   save touched, because `Overlay::rebase` keeps an `AddComponent` whole and it overwrites
   the patched row (`SetField` would let the patch through). Both are measured and
@@ -774,12 +774,12 @@ and 15.5; D124, D126)
 - Field-level records: the diff writes a changed component whole and never `SetField`,
   and migration refuses a persistent component's `SetField` under a changed schema (a
   transient type's is dropped, its value loading zeroed), at the two costs stated under
-  "The diff" (an uncompressed relevance message a large factor bigger for a large
-  component with one changed field; a content patch not reaching the untouched fields of
-  a component the save touched). The verification row D129 adds measures both on the
-  milestone 3 scenes and decides whether the diff gains a per-component rule and the
-  migration a rule for partial values; the record kind and the loader already accept
-  them.
+  "The diff" (an overlay a large factor bigger, before the compression of the save or the
+  message it is in, for a large component with one changed field; a content patch not
+  reaching the untouched fields of a component the save touched). The verification row
+  D129 adds measures both on the milestone 3 scenes and decides whether the diff gains a
+  per-component rule and the migration a rule for partial values; the record kind and the
+  loader already accept them.
 - The re-homing pass after `rebase`: dropped records of a cooked entity the patch moved
   are applied to the section of the region whose patched baseline has it, a `Destroy`
   staying a `Destroy` there and an `AddComponent` an `AddComponent`, and a region the save
