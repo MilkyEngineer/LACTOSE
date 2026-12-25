@@ -22,5 +22,6 @@ mod recorded;
 mod refusals;
 mod regions;
 mod runs;
+mod session;
 mod stream;
 mod sync_point;

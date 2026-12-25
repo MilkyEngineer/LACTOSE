@@ -10,6 +10,7 @@ use lactose_bundle::{Baseline, ComponentData, Overlay};
 use lactose_core::{ComponentKey, PlayerId, Result, Tick};
 use lactose_ecs::{RegionId, RegionMode, World};
 
+use crate::readiness::ReadinessChange;
 use crate::time::TimeScale;
 
 /// Everything that enters the boundary for one tick, handed to
@@ -51,6 +52,16 @@ pub struct TickInput {
     /// the [`SessionApplier`]. Dropped and logged on a world that is not `Server`, which
     /// learns of players through staged state.
     pub sessions: BTreeMap<PlayerId, SessionEvent>,
+    /// What each player's client has acknowledged or no longer does, by player and region:
+    /// the readiness acknowledgement of architecture section 14 as a journaled input
+    /// (D201). Applied after the sessions, so that a `Leave` of the same tick takes the
+    /// player out first and its entries are dropped, in ascending key order, into the
+    /// world's [`PlayerReadiness`](crate::PlayerReadiness); `README.md`, "Readiness",
+    /// states the rules. Dropped and logged on a world that is not `Server`. Empty in every
+    /// frame of a world with no client, which then holds no player at any border. Not
+    /// applied yet: lane `hold` builds the application, and until it does the sync point
+    /// leaves the field in the frame unread.
+    pub readiness: BTreeMap<(PlayerId, RegionId), ReadinessChange>,
     /// The players' inputs for this tick, by player, applied through the [`InputApplier`].
     pub inputs: BTreeMap<PlayerId, PlayerSample>,
 }
@@ -134,7 +145,10 @@ pub enum SessionEvent {
         region: RegionId,
     },
     /// The player leaves. Applied at once; a `Leave` for a `Join` not yet applied cancels
-    /// it.
+    /// it. From lane `journal` on, a `Leave` that cancels a held join also reaches the
+    /// [`SessionApplier`], which finds no claimed row and does nothing for a player it
+    /// never spawned (D201; `README.md`, "The input sync point"); until then the applier
+    /// is not called for it.
     Leave,
 }
 

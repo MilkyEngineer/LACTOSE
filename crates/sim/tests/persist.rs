@@ -8,7 +8,7 @@
 
 use crate::common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
@@ -21,9 +21,12 @@ use lactose_ecs::{
 };
 use lactose_math::Scalar;
 use lactose_reflect::{Reflect, bytemuck};
-use lactose_sim::journal::{Journal, JournalFrame, JournalLoad};
+use lactose_sim::journal::{
+    Checkpoint, Journal, JournalFrame, JournalHeader, JournalLoad, SessionId, SessionState,
+};
 use lactose_sim::{
-    RegionBundle, RegionExport, SavePoint, SessionEvent, Simulation, SimulationBuilder, TickInput,
+    RegionBundle, RegionExport, RegionPolicy, SavePoint, SessionEvent, Simulation,
+    SimulationBuilder, TickInput,
 };
 
 /// The regions of the directed world: the centre and its eight neighbours.
@@ -218,7 +221,23 @@ fn replayed(frame: &JournalFrame, baselines: &BTreeMap<u64, Arc<Baseline>>) -> T
         assets: frame.assets.iter().map(|(&region, table)| (region, pin(table))).collect(),
         modes: frame.modes.clone(),
         sessions: frame.sessions.clone(),
+        readiness: frame.readiness.clone(),
         inputs: frame.inputs.clone(),
+    }
+}
+
+/// The header of the program's journals: the builder's default policy and the pinned
+/// region of `anchored(true)`. The small driver of this file builds its world from the
+/// test's own helpers and reads none of it; `lactose-app`'s driver builds from it alone.
+fn header() -> JournalHeader {
+    JournalHeader {
+        session: SessionId([7; 16]),
+        build: 0,
+        layout: 0,
+        policy: RegionPolicy { activation_radius: 1, streaming_radius: 2, release_radius: 3 },
+        pinned: BTreeSet::from([PINNED]),
+        gravity: [0; 3],
+        region_collision_bytes: u64::MAX,
     }
 }
 
@@ -230,14 +249,10 @@ fn a_journal_replayed_by_a_small_driver_reproduces_the_hashes() {
     // lifecycle's requests while recording.
     let (mut simulation, checkpoint) = save_of(&executor, program(Default::default()));
     let mut driver = Driver::default();
+    assert!(checkpoint.regions.is_empty(), "a session's start has no loaded region");
     let mut journal = Journal {
-        checkpoint,
-        binds: BTreeMap::new(),
-        tables: BTreeMap::new(),
-        modes: BTreeMap::new(),
-        players: BTreeMap::new(),
-        held_joins: BTreeMap::new(),
-        requested: Default::default(),
+        header: header(),
+        checkpoint: Checkpoint::start(checkpoint.tick, checkpoint.next_net_id),
         frames: Vec::new(),
     };
     let mut recorded = Vec::new();
@@ -304,36 +319,46 @@ fn record_from(
 }
 
 /// The journal of a checkpoint taken from `simulation`, with the session state a save does
-/// not carry and `binds`, and no frame yet.
+/// not carry and `binds`, and no frame yet. Each loaded region is recorded as the bundle
+/// that rebuilds it, with the mode and the table in force.
 fn journal_at(
     simulation: &mut Simulation,
     checkpoint: SavePoint,
     binds: BTreeMap<PredictionKey, NetId>,
 ) -> Journal {
     let world = simulation.world();
-    let mut tables = BTreeMap::new();
-    let mut modes = BTreeMap::new();
-    for region in world.regions() {
-        if let Some(table) = world.region_assets(region) {
-            tables.insert(region, table.table().clone());
-        }
-        modes.insert(region, world.region(region).unwrap().mode);
+    let mut regions = BTreeMap::new();
+    for export in &checkpoint.regions {
+        let region = export.region;
+        let bundle = reload(export, baseline(region), types().registry());
+        let mut load = JournalLoad::record(&bundle);
+        load.mode = world.region(region).unwrap().mode;
+        load.assets = world.region_assets(region).map(|table| table.table().clone());
+        regions.insert(region, load);
     }
-    let mut players = BTreeMap::new();
-    let mut held_joins = BTreeMap::new();
+    let mut session = SessionState::default();
     for player in [PlayerId(1), PlayerId(2)] {
         if let Some(key) = player_entity(simulation.world_mut(), player) {
-            players.insert(player, key);
+            session.claims.insert(key, player);
+            session.anchors.insert(key, 0);
         }
         if let Some(region) = simulation.lifecycle().held_join(player) {
-            held_joins.insert(player, region);
+            session.held_joins.insert(player, region);
         }
     }
-    let requested = atlas()
+    session.requested = atlas()
         .within(cell_of(region_at(2, 2)), 100)
         .filter(|&region| simulation.lifecycle().is_requested(region))
         .collect();
-    Journal { checkpoint, binds, tables, modes, players, held_joins, requested, frames: Vec::new() }
+    let checkpoint = Checkpoint {
+        tick: checkpoint.tick,
+        next_net_id: checkpoint.next_net_id,
+        binds,
+        regions,
+        session,
+        services: BTreeMap::new(),
+    };
+    Journal { header: header(), checkpoint, frames: Vec::new() }
 }
 
 /// Records `after` frames of the program into `journal` from where `simulation` stands;
@@ -373,7 +398,7 @@ fn restored(journal: &Journal) -> Simulation {
         .regions(anchored(true))
         .tick(save.tick)
         .next_net_id(save.next_net_id)
-        .binds(journal.binds.clone())
+        .binds(save.binds.clone())
         .build()
         .unwrap();
     let pin = |table: &lactose_asset_api::VersionTable| {
@@ -381,32 +406,34 @@ fn restored(journal: &Journal) -> Simulation {
             table.iter().map(|(id, version)| (id.to_bits(), version.to_bits())).collect();
         common::table(&entries)
     };
-    for export in &save.regions {
-        let bundle = reload(export, baseline(export.region), types().registry());
+    for (&region, load) in &save.regions {
         let world = simulation.world_mut();
-        let mode = journal.modes[&export.region];
-        world
-            .create_region(RegionConfig { id: export.region, seed: export.rows.seed, mode })
-            .unwrap();
-        world.load_region(export.region, &bundle.baseline, bundle.overlay.as_deref()).unwrap();
-        for resource in &bundle.resources {
-            world.insert_region_resource_erased(export.region, resource.clone()).unwrap();
+        world.create_region(RegionConfig { id: region, seed: load.seed, mode: load.mode }).unwrap();
+        world.load_region(region, &baseline(region), load.overlay.as_deref()).unwrap();
+        for resource in &load.resources {
+            world.insert_region_resource_erased(region, resource.clone()).unwrap();
         }
-        for &resource in &bundle.transient_resources {
-            world.insert_region_resource_zeroed(export.region, resource).unwrap();
+        for &resource in &load.transient_resources {
+            world.insert_region_resource_zeroed(region, resource).unwrap();
         }
-        if let Some(table) = journal.tables.get(&export.region) {
-            world.set_region_assets(export.region, pin(table)).unwrap();
+        if let Some(table) = &load.assets {
+            world.set_region_assets(region, pin(table)).unwrap();
         }
     }
-    for (&player, &key) in &journal.players {
+    // What `Simulation::restore_session` will do once lane `journal` builds it; the rows
+    // in player order, as this driver has always written them.
+    let session = &save.session;
+    let players: BTreeMap<PlayerId, StableKey> =
+        session.claims.iter().map(|(&key, &player)| (player, key)).collect();
+    for (&player, &key) in &players {
         let world = simulation.world_mut();
         world.insert(key, ClaimedBy { player }).unwrap();
-        world.insert(key, lactose_sim::StreamingAnchor { priority: 0 }).unwrap();
+        let priority = session.anchors[&key];
+        world.insert(key, lactose_sim::StreamingAnchor { priority }).unwrap();
     }
     simulation
         .lifecycle_mut()
-        .restore_session_state(journal.held_joins.clone(), journal.requested.clone());
+        .restore_session_state(session.held_joins.clone(), session.requested.clone());
     simulation
 }
 
@@ -746,7 +773,7 @@ fn a_journal_from_a_checkpoint_with_a_predicted_owner_unloaded_replays_the_hashe
     assert_eq!(hashes, recorded);
     assert_eq!(replayed, original);
 
-    journal.binds.clear();
+    journal.checkpoint.binds.clear();
     let (hashes, _) = replay_from(&executor, &journal);
     let first = hashes.iter().zip(&recorded).position(|(a, b)| a != b);
     assert_eq!(first, Some(0), "without the binds the replay differs at its first tick");

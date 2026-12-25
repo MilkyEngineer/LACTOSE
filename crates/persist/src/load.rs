@@ -224,7 +224,7 @@ impl<'a> Loader<'a> {
     /// [`migrate`](Self::migrate) leaves them. The result goes to
     /// `SimulationBuilder::binds` beside the header's tick and counter, so the world holds
     /// every bind of the save before its first region loads; a journal records the same
-    /// value at its checkpoint (`lactose_sim::journal::Journal::binds`).
+    /// value at its checkpoint (`lactose_sim::journal::Checkpoint::binds`).
     ///
     /// A save needs no field for them: a section holds a predicted origin as the
     /// `ecs::predicted_origin` component of a record that carries whole components, a

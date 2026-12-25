@@ -368,8 +368,9 @@ impl RegionLifecycle {
     }
 
     /// Replaces the held joins and the requested regions with those a journal recorded at
-    /// its checkpoint ([`Journal::held_joins`](crate::journal::Journal::held_joins) and
-    /// [`Journal::requested`](crate::journal::Journal::requested)): what a replay driver
+    /// its checkpoint ([`SessionState::held_joins`](crate::journal::SessionState::held_joins)
+    /// and [`SessionState::requested`](crate::journal::SessionState::requested)): what a
+    /// replay driver
     /// calls through [`Simulation::lifecycle_mut`](crate::Simulation::lifecycle_mut) before
     /// its first step, since a save carries no session state. Nothing is issued for them:
     /// the requests were issued in the recorded run. Like a write through `world_mut`, it
