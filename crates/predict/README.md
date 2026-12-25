@@ -706,9 +706,9 @@ addendum, review r2 of `lactose-net-host`, N1, prediction world)
   dropped, with what the step stated of the entity before it. The other is a
   release behind which the step popped a later frame, by the same rule: slot *a* holds what
   the whole of step *a* made of the entity, and where the step's later frames ended, moved
-  or wrote the proxy, which is no fact, a release written there would undo it with no replay to follow. (A release in the step's
-  last frame, for tick *a* itself, is compared at slot *a*: a replay of that step leaves the
-  claim change to the slot's facts.) Kept facts come before those
+  or wrote the proxy, which is no fact, a release written there would undo it with no
+  replay to follow. (A release in the step's last frame, for tick *a* itself, is compared at
+  slot *a*: a replay of that step leaves the claim change to the slot's facts.) Kept facts come before those
   of a frame for their slot's own tick and are dropped by a full frame and by `resync`.
   What the tolerance absorbed of them counts once, in the call that popped them: a
   claimed spawn or exact rows folded in later count what they state, a move or removal
@@ -767,7 +767,7 @@ addendum, review r2 of `lactose-net-host`, N1, prediction world)
      ring's depth times the entities kept.
   4. A kept release does not re-spawn the proxy when a rollback re-simulates from before
      *a*: the proxy is absent from the re-simulated ticks *a* to *a2* − 1, where *a2* is
-     the tick the release's frame was popped at (*a2* is always after *a*), and the
+     the tick the release's frame was popped at (*a2* is never before *a*), and the
      replay of that frame respawns it at *a2* (the hook, item 2: the spawn of a key that
      is not live). Claimed bodies re-simulate without the proxy for those ticks, which
      later frames correct. Nothing persists wrongly: the replay of that step applies the
