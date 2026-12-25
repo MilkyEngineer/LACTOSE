@@ -128,6 +128,10 @@ impl AssetResidency for Published {
         self.inner.hold(set, priority)
     }
 
+    fn hold_table(&self, table: &VersionTable, priority: LoadPriority) -> HoldId {
+        self.inner.hold_table(table, priority)
+    }
+
     fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>> {
         self.inner.pinned(hold)
     }

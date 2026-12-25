@@ -363,7 +363,7 @@ impl Container {
     /// Every bind of a save about to be assembled from `sections`, or of a save point
     /// held as sections: the union of each section's [`binds`](EncodedSection::binds),
     /// checked as [`ContainerIndex::binds()`] checks it. A journal's checkpoint records this
-    /// value (`lactose_sim::journal::Journal::binds`).
+    /// value (`lactose_sim::journal::Checkpoint::binds`).
     pub fn binds<'s>(
         sections: impl IntoIterator<Item = &'s EncodedSection>,
     ) -> Result<BTreeMap<PredictionKey, NetId>> {

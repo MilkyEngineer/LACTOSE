@@ -54,6 +54,18 @@ hands it, on `crates/render-graph/README.md`, `crates/renderer/README.md` and
 `crates/platform/README.md`, which it may not name (`crate-tiers.toml`,
 `[server_denylist]`; decision 5.11).
 
+**Status of the session: facade (D201).** Modules `journal`, `net_server` and `hold` are
+the final signatures of what milestone 4's session adds: the journal's writer, its reader
+and the replay driver, the boundary build ID and the handshake, a server with clients and
+its seats, a request's state, and what a client with two worlds
+adds to `Client`. Their bodies are `todo!()` and the lanes `journal`, `server-net` and
+`client-worlds` write them. `ErrorPolicy::MILESTONE_4`, its five sources and
+`Response::Disconnect` are implemented. "The session" below is the contract, and
+`tests/session.rs` the sketch of what each lane writes against it. D201 changes one type
+by adding to it, as D162 did: `Source` gains five variants and `Response` one, and
+`ClientOutput` three fields, which a frame leaves empty until `client-worlds`. No recorded
+stream moves: nothing that stood calls a new body.
+
 D142 changed no signature of this crate: `build_server` and `load` do what the bullet
 "Binds" under "Saves and loads" states, and "Proof for D142" names the tests that hold it.
 
@@ -108,10 +120,37 @@ table it is.
 | `StreamRefusal`, `StreamStats` | Each request the driver could not meet as a value, and the counts beside it (D175, facade) |
 | `RegionScene` | What a shown world's render side is to the driver: a region's arrival and departure at the GPU scene, and whether the scene was made anew (D175; `stream-impl` makes it a supertrait of `RenderSide`) |
 
+| Item (D201, facade) | Purpose |
+|---|---|
+| `JournalConfig`, `Server::start_journal`, `Server::stop_journal`, `Server::journal`, `JournalState`, `JournalStart`, `JournalStop`, `MAX_WAITING_SEGMENTS` | The journal's writer: where a server's segments go and whose they are, the checkpoint and segment zero at the start, a frame and a hash a step, sixty frames a segment handed to the IO pool one after another, how many may wait for a slow disk, the short last segment of a clean stop, and what the journal is doing |
+| `read_journal`, `JournalRead` | A directory's segments given to `lactose_sim::journal::JournalReader` in number order: the journal and where it ended, or the reader's refusal |
+| `replay`, `Replay`, `ReplayReport`, `ReplayMismatch` | The replay driver: a world built from a journal's header alone, its checkpoint restored, every frame stepped over a store and every hash compared; the first tick that differs as a value |
+| `boundary_build_id` | The boundary build ID of this binary, embedded at build time: what a journal's header and the handshake carry |
+| `handshake` | The three values a binary presents and checks, the build value folded with gravity and the region collision budget |
+| `serve`, `NetServer`, `NetServerConfig`, `NetPace`, `DOCUMENT_DELAY_TICKS` | A `Server` over `lactose-net`'s server end: the frame of a server with clients, and the fixed points a recorded run does its work at |
+| `NetFrame`, `NetStop`, `NetOutput`, `NetServerError`, `NetStats`, `Seat` | That frame in flight and what it produced, the stop that hands the server back, how it fails, the sizes of its tables, and the seat a player's key names |
+| `RequestState`, `Streamer::state`, `Server::request_state` | What the streaming driver holds of a region, so that a join into a region whose load ended is ended |
+| `Client::replicated`, `Client::rejoin`, `Client::out`, `Client::own_region`, `Client::stopped`, `HOLD_LIMIT`, `RegionFault`, `RegionOut` | A client's replicated world, a new session over its worlds, the regions it plays without and why, the region its own character stands in, and the limit of the hold |
+| `ClientOutput::request`, `ClientOutput::ready`, `ClientOutput::held` | What a client's frame owes the server: the one request for a full frame with its reason, the acknowledgement of each region loaded in both worlds, and the frame the hold keeps |
+| `ErrorPolicy::MILESTONE_4`, `Source::{Replicated, Region, Section, Journal, Net}`, `Response::Disconnect` | The policy's table for a session (implemented) |
+
+Hidden plumbing D201 adds: none that is public. `ErrorPolicy` holds a second private bit,
+which says whether the table has a session's rows.
+
 ## What each consumer needs, and where this surface gives it
 
 | Consumer | Needs | Where |
 |---|---|---|
+| Lane `journal` | Every signature it fills in this crate and in `lactose-sim`, the order of a start, what a step records, when a segment is handed over and what a failed write does, what a replay builds from and refuses, the build script it adds and the check that holds a member's build script to its manifest | Module `journal`; "The session", *The journal's writer*, *Reading and replaying*, *The boundary build ID*; `tests/session.rs`, section 1 |
+| Lane `server-net` | The frame of a server with clients in order, the seat rules, what a recorded run fixes, the driver's query, the handshake's values and the line it logs of them, and the policy's row for a drop | Module `net_server`, `handshake`; "The session", *A server with clients*, *Seats*, *A request's state*; `tests/session.rs`, section 2 |
+| Lane `client-worlds` | The replicated world and its steps, the pool, the hold and its limit, a region's tries and the holds they take on the store, the four faults and a region's standing, what is acknowledged and what is asked, each as a row of one table, the model of that table it ports over the real client, and the one older signature it changes | Module `hold`, `ClientOutput`; "The session", *A client's two worlds*, *A region's content*; `tests/content.rs`; `crates/asset-api/README.md`, "Residency", *A hold on a table*, which lane `table-hold` builds first; `tests/session.rs`, section 3 |
+| Lane `hold`; `game-sim`'s mover (`net-scene`) | Readiness as the frame's field and the record a system reads; who puts the entries in | `crates/sim/README.md`, "Readiness"; "The session", *Seats*, *Readiness*; `crates/sim/tests/session.rs` |
+| Lane `save-paths` | A source for a saved section that cannot load | `Source::Section`, `Log`; `ErrorPolicy::MILESTONE_4` |
+| Lane `server-regions` | That a frame of joins with no readiness holds nobody, so its recorded stream stands | `crates/sim/README.md`, "Readiness", *Which worlds hold*; `tests/session.rs`, section 4 |
+| `lactose-app-server` (lane `server-bin`) | The order of a server's start and stop with its journal on, and what its transport is made with | `handshake`, `build_server`, `Server::start_journal`, `serve`, `NetServer::stop`, `Server::stop_journal`; `tests/session.rs`, section 5 |
+| `lactose-app-client` (lane `client-bin`) | The relay between the client end and `Client`, the world presentation reads remote entities from, a re-join, and how a `Stop` says why | `Client::push`, `ClientOutput::{request, ready, held}`, `Client::replicated`, `Client::rejoin`, `Client::stopped`; `tests/session.rs`, section 3 |
+| `tools/swarm` (lane `swarm`) | The handshake of the build a bot was made from, with no world built | `handshake`; `tests/session.rs`, section 6 |
+| Lane `session-ci` | A journal read on a host that did not write it, replayed, and the first tick that differs | `read_journal`, `replay`, `ReplayReport`; `tests/session.rs`, section 7 |
 | `stream-impl` | Every signature it fills and every older one it changes, with the order of a region's load, the thread of each call and the test that holds each rule | Module `stream`; "Streaming", "What `stream-impl` changes", "Proof for D175" |
 | The renderer (`scene-impl`, then `stream-impl`; `lactose-app-client`'s object) | When an arrival is offered, with what, from which task, when a refused one is offered again, how a held region takes a later table, that no arrival is offered which a version would refuse, what a readmission needs of the texture pools, what happens after a lost device | `RegionScene`, called from `Streamer::sync_scene` in the scene's turn, where `prepare` could be called; `admit` returns `Admission::bytes`; "Streaming", *The scene* |
 | The store (`residency-impl`) | That no step of it runs on a frame's thread, how often `pinned` is asked, who releases what and when | "Streaming", *Threads*, *Holds*, *Looks* and *Failures*: `hold` and `release` on background tasks; `pinned` once at a hold's name and again in a poll whose generation is not the one of that hold's last look; `newest` of each asset of a hold that answered `Failed`; a task that may return a hold's name never dropped; a new hold's name taken before the hold it replaces is released |
@@ -2424,10 +2463,41 @@ Without the third no frame is shed and `frame-pace` has no age at the display.
   than a divergence: the world keeps its tick (a content resync) and the full frame that
   follows retries the region. `Stop` means the run that failed ends with the error and the
   error reaches the binary's `main`, which returns it; the runtime's abort on panic is
-  separate and unconditional. The milestone 1 table reads no `ErrorKind`. Milestone 4 adds
-  `Source::Net` and `Source::Input`, `Response::Disconnect` and `Response::Refuse`, and
-  reads kinds: `StorageFull` on a save (the disk-full path), `InvalidData` and
-  `VersionMismatch` on a load (the corrupt-save path), `Network` from the transport.
+  separate and unconditional. The milestone 1 table reads no `ErrorKind`.
+- `ErrorPolicy::MILESTONE_4` (D201) is milestone 2's rows and a row for each source a
+  session adds. It is what a server with clients and a client with two worlds are built
+  with, and from the first lane that routes one of these sources, every world.
+
+  | `Source` | `ErrorKind` | `Response` |
+  |---|---|---|
+  | `Replicated { kept: true }` | any | `Resync` |
+  | `Replicated { kept: false }` | any | `Stop` |
+  | `Cooked` | any | `Resync`, as before: a region's first failure |
+  | `Region { own: false }` | any | `Log`: the region's second failure, and the client plays without it |
+  | `Region { own: true }` | any | `Stop` |
+  | `Save` | any | `Log`, as before |
+  | `Load` | any | `Stop`, as before |
+  | `Section` | any | `Log` |
+  | `Journal` | any | `Log` |
+  | `Net` | `Network` | `Disconnect` |
+  | `Net` | any other | `Stop` |
+
+  The four paths of architecture section 19 are rows of it. *A network drop* is an end
+  the transport reported (`Ended::Transport`), made an error of kind `Network` from
+  `Source::Net`: `Disconnect`, which on a server is the leave of that connection's seat
+  and on a client the end of its session, with the worlds kept. An end a peer or this
+  side asked for (`Ended::Peer`, `Ended::Local`) is no error and reaches no policy. *A
+  reconnect* is a seat taken, or a new join where the seat is gone ("The session",
+  *Seats*), and `Client::rejoin` on the client. *A full disk* is `StorageFull` from
+  `Source::Save`, and from `Source::Journal`: logged, and the server runs on, with its
+  last save in the slot and its journal ending before the failed segment. *A corrupt
+  save* is `InvalidData` or `VersionMismatch` from `Source::Load`, which starts no world,
+  and from `Source::Section`, where one region stays out and its section is carried
+  unchanged into the next save. None of the three rows reads the kind: the source decides
+  them. The first sketch of this table named `Source::Input` and `Response::Refuse`.
+  Neither exists: an input a client sent wrongly is refused in `lactose-net` and never
+  reaches this crate, and a join is refused by the transport's caps until milestone 5's
+  overload ladder.
 - `ErrorPolicy::MILESTONE_2` is what `build_shown` builds with: milestone 1's
   rows, and one source more, the first whose response reads the error's kind.
 
@@ -2979,8 +3049,8 @@ D175" names what holds it.
   - Then it writes: for each loaded region its export diffed, as today; for each
     `StoredRegion::Records` its records; each with the region's table
     (`RegionRecords::encode_section_with`); and each `StoredRegion::Section` as it is.
-    `Container::check_sections` runs over the records the session holds. `Journal::binds`
-    at a checkpoint is `Container::binds` over the sections written.
+    `Container::check_sections` runs over the records the session holds. A journal's
+    `Checkpoint::binds` is `Container::binds` over the sections written.
   - A section that cannot load is found when its region is wanted, as
     `StreamRefusal::Load` for that region alone; before D175 `load` found it before any
     world existed.
@@ -3395,7 +3465,8 @@ D175" names what holds it.
   the region out of the fold and is no error; `Failed` is `Source::Cooked`, as a `Cooked`
   error is today. Nothing of a `Client` world unloads store content at milestone 3: a
   hold on an exact table, and the hold of a player at a boundary, are milestone 4's
-  (decision 5.10; `crates/asset-api/README.md`, "Deferred").
+  (decision 5.10; D201: `crates/asset-api/README.md`, "Residency", *A hold on a
+  table*, and "The session", *A region's content*, below).
 
 **What `stream-impl` changes** (the signatures of this crate that D175 replaces; each is
 a change to list, and each caller is in this repository)
@@ -3492,7 +3563,7 @@ facade changes no manifest.
   kept, so its binds need no field; the store answers a `Load` as before, and the world,
   which held the owner's bind all along, loads the row under its origin. The journal
   tooling records the same value at a checkpoint, `Loader::binds` over
-  `Server::save_point`'s regions, as `lactose_sim::journal::Journal::binds`. All of this
+  `Server::save_point`'s regions, as `lactose_sim::journal::Checkpoint::binds`. All of this
   reads the records of every saved region, which `load` and the store hold in memory at
   milestone 1. A store that keeps unloaded regions' sections on disk cannot read them
   this way: the binds then travel beside its index, and `build_server` takes them from
@@ -3687,6 +3758,1062 @@ facade changes no manifest.
   call; the two objects made again; `show_again`. No `exit` is queued. This crate makes no
   device, counts no recovery and reads no error's kind beyond the policy's.
 
+**The session** (architecture sections 9.1, 9.3, 9.7, 14, 15.5 and 19; the milestone 4
+plan, decisions 5.2, 5.3, 5.8, 5.9, 5.15, 5.16 and 5.17; D201)
+
+**Status: facade.** Modules `journal`, `net_server` and `hold`, the five sources and the
+response `ErrorPolicy::MILESTONE_4` adds, and three fields of `ClientOutput` are D201's.
+The policy's table is implemented. Every other body is `todo!()`, and no path that stood
+before reaches one. Each rule below is a sentence the lane that builds it names in a test;
+the lane is named at the head of each block. `crates/sim/README.md`, "Readiness" and
+"Journal replay", `crates/net/README.md`, "The server end",
+`crates/net-api/README.md`, "The staged frame", and `crates/asset-api/README.md`,
+"Residency", *A hold on a table*, are the contracts this block builds on and does not
+restate. `tests/session.rs` is the sketch of what each lane writes against it.
+
+- **The journal's writer** (lane `journal`).
+  - *Start.* `Server::start_journal(executor, io, config)` runs between two steps. It
+    takes the checkpoint, builds the header, encodes segment zero
+    (`lactose_sim::journal::encode_start`) and waits for its `Io::replace` into
+    `config.directory`, under `segment_name(0)`. The server it resolves to is journaling.
+  - *The header* is read from the world as it stands at the start, and not from the
+    `WorldConfig` the server was built with, so that it describes the world its frames
+    ran in. `config.session`. `boundary_build_id()`. The game: the xxh64, seed zero, of
+    the UTF-8 bytes of `Game::name` of the game the server was built from, which
+    `build_server` keeps. The content hash of the cooked layout
+    (`RegionLayout::content_hash`). The world's `RegionPolicy` resource. The pinned set
+    of the lifecycle's `RegionControl::Anchored`. And, from the physics service's
+    configuration, the canonical bits of gravity and `region_collision_bytes`.
+  - *What does not change while it writes.* No frame carries a `RegionPolicy`, and a
+    replay builds with the header's for every frame, so nothing changes that resource
+    while a journal is being written. Nothing in this crate changes it at milestone 4.
+    The overload ladder's climb would, and is milestone 5's (D199): the lane that builds
+    it owes the journal a word for the change.
+  - *The checkpoint.* The tick and the counter are the server's. A server built with
+    `Start::Fresh` that has run no step records `Checkpoint::start`: nothing is loaded,
+    bound, claimed or held, and its solver is as the driver's own will be. This is the
+    journal the server binary writes. Any other server records four things. The regions
+    are a save point's exports (`Server::save_point`'s path), each made a `JournalLoad`
+    as a save makes a region's record, with the mode and the table the world holds for
+    it. The binds are those of the loaded regions and of the kept ones, as `encode_save`
+    reads them (D142). The session state is `Simulation::session_state`. And the one
+    service is the physics snapshot's bytes under `service_key("physics::snapshot")`,
+    recorded whether or not a region is loaded, since a solver that has stepped holds
+    state beside the rows.
+  - *The snapshot's byte form* is `lactose-physics-api`'s and lane `journal` writes it
+    (`docs/verification.md`, "The journal checkpoint's physics snapshot"): this crate
+    hands the bytes over and back and reads none of them. The service restores them into
+    the driver's world after its regions load, and refuses bytes of another backend,
+    version, configuration or tick.
+  - *Refused at the start*, with the server handed back and no file written: a journal
+    where one was started before, which is to say `Server::journal()` is not `Off`,
+    whatever became of that journal (`InvalidData`); a world whose atlas does not hold
+    exactly the regions of the cooked layout, each at its cell, since the header would
+    name a layout the world was not built from (`InvalidData`); a `Directed` world
+    (`Unsupported`); a world that holds a `physics::joint` row, where the checkpoint is
+    not `Checkpoint::start`, which restores nothing and is refused for no row
+    (`Unsupported`; `crates/sim/README.md`, "Journal replay", *What a checkpoint
+    promises*). A failure of the save point, of the encoding or of the replace is the
+    start's error and goes to no policy: nothing was promised yet.
+  - *A start that failed* started no journal. `Server::journal()` is still `Off`, and
+    the start may be tried again, into that directory or another. A replace that failed
+    after its rename may have left a segment zero behind, which the next start into the
+    directory overwrites.
+  - *A frame.* Each `Server::step` of a journaling server that ran its tick records the
+    frame the sync point applied: the caller's frame after the streaming driver put its
+    loads, tables and unloads into it, as `JournalFrame::record`, and after the step the
+    world hash as the frame's `hash`. A step that failed before its tick ran records
+    nothing, so the frames in hand are consecutive ticks.
+  - *What a frame costs the tick* is that record and one `Simulation::hash`, which is
+    serial and runs on the calling thread, between two steps: 12.4 ms at the median
+    for 116,001 rows in 16 regions on the M1 (`docs/verification.md`, the row on
+    `lactose-sim`'s world hash), most of a tick at that size. A journaling server pays
+    it on every tick. Lane `journal` records it as a figure of its own, apart from the
+    step's, and the `net-32` measurement, which runs with the journal on, reads it as a
+    span of its own beside the step (`docs/plans/milestone-4.md`).
+  - *A segment.* Sixty frames in hand are a full segment. One background task at a time
+    (`Executor::spawn(WorkerClass::Background, ..)`) encodes a segment (`encode_frames`,
+    given the checksum of the segment before it, which is `segment_checksum` of those
+    bytes) and hands the bytes to `Io::replace`, under the next number. The step does
+    not wait for it. A segment's task starts when the one before it has ended well and
+    not sooner: its prelude holds the checksum the one before it ended with, and a
+    journal on disk holds no gap.
+  - *What waits.* A disk slower than the tick leaves full segments waiting, each frame
+    of which keeps its overlays alive. At most `MAX_WAITING_SEGMENTS`, ten, wait behind
+    the one in flight. The step whose frame would make an eleventh wait fails the
+    journal instead: the error, of kind `ResourceExhausted`, goes to the policy as
+    `Source::Journal`, the state is `Failed` with the number of the segment in flight,
+    and what waited is dropped. So the writer never holds more than the segment in
+    flight, ten that wait and the frames in hand, which are fewer than sixty. Ten
+    segments are ten seconds of ticks, as long as the transport lets a client that fell
+    silent stay (`CONNECTION_TIMEOUT`), which a compile-time assertion holds the
+    constant to. The eleventh is full eleven seconds after the segment in flight was
+    handed over with none waiting, so that is how long one replace may take before the
+    journal fails.
+  - *A write that failed.* An encoding or a replace that fails goes to the policy as
+    `Source::Journal`, which answers `Log`. The writer hands over no later segment,
+    drops what waited and records no later frame, and the server runs on.
+    `Server::journal()` is `JournalState::Failed { segment, kind }` from the first step
+    after the task reported it. Every segment before `segment` is on disk whole, and
+    the journal holds no gap. Whether `segment` itself is there is not known: a replace
+    can fail after its rename, which leaves the new file in place, and a write that was
+    in flight when the cap was passed may yet end. A reader says where the journal ends:
+    at `segment` or the one after it, as `Missing`, or as `Foreign` where a file of an
+    earlier run stands at that number (*The files it finds*).
+  - *A clean stop.* `Server::stop_journal(executor)` waits for the segment in flight,
+    writes every full segment that waited, in number order and each when the one before
+    it has ended well, then writes the frames in hand as one more segment, marked last
+    and holding fewer than sixty frames, none if the last full segment took them all,
+    and waits for it. No segment it writes holds more than sixty frames. It resolves to
+    the server and `JournalState::Stopped { segments }`. A write that fails in it goes
+    to the policy as in a step, and the state is `Failed`. A journal that was not
+    writing resolves to the state it was in. It has no bound in time: over a disk that
+    never answers it never resolves, and a binary that must exit bounds it itself. The
+    future owns the server, so a binary that gives up on it drops the server with it,
+    and past its bound the binary exits the process without `Io::shutdown`: that call
+    waits for the IO pool's thread, which is stuck in the same replace.
+  - *Any other end.* `Server::shutdown`, a crash or a kill writes nothing more: the
+    frames in hand and the segments that waited are lost. `shutdown` drops the writer's
+    task, and a task that is dropped is cancelled: an encoding that had not begun never
+    runs, and one under way may not reach its replace, so a segment that was handed
+    over can be lost with them. A replace the IO pool already holds ends on its own,
+    its result unread. The journal still ends at a whole segment, the last whose
+    replace ended (`JournalEnd::Missing`): a segment is written whole or not at all
+    (`Io::replace`), so no end leaves a torn one. A binary that wants its last frames
+    calls `stop_journal` before `shutdown`.
+  - *The files it finds.* The writer reads, removes and refuses nothing in the
+    directory, and overwrites number by number. What an earlier run left there beyond
+    this journal's end, a reader meets at the number this journal ends at. A whole
+    segment of another identity, or of this identity and not the next of this journal's
+    chain, ends the journal there as `JournalEnd::Foreign`, every frame before it kept.
+    A file that is damaged or over-long, or of this identity in another format version,
+    refuses the read (`crates/sim/README.md`, "Journal replay", *Reading*: one order of
+    checks, and *What the order costs*). And one leftover no check can tell from this
+    journal: where this run repeats an earlier run byte for byte, as a recorded run under
+    a constant identity is meant to, the earlier run's later segments follow this run's
+    last in the chain, and a reader takes them. The frames it returns are true of both
+    runs, but `Stopped` then says the earlier run stopped cleanly and nothing of this
+    one. So a journal that must be read back is written into a directory that holds no
+    file of an earlier run, which is also what proves whose end a reader reports: lane
+    `server-bin` gives each run of the binary a directory of its own, and lane
+    `session-ci` reads only directories its own job made.
+  - *What crosses threads.* A segment's sixty frames are moved into its task and freed
+    there. Each frame's bundles hold `Arc<Overlay>`s the world shares, read and never
+    written. The bytes are moved to the IO pool's job, which frees them. The task's
+    handle is the server's: `stop_journal` awaits it, and `shutdown` drops it, which
+    cancels the task (*Any other end*).
+- **Reading and replaying** (lane `journal`; lane `session-ci` runs it across hosts).
+  - `read_journal(io, directory)` gives a `JournalReader` each segment's bytes in number
+    order through `Io::read_file`, a file that does not exist as `None`, until the reader
+    wants no more. It resolves to the journal and its `JournalEnd`, or to the reader's
+    refusal, by the reader's one order of checks (`crates/sim/README.md`, "Journal
+    replay", *Reading*). Any other failure of a read is the future's error.
+  - `replay(executor, game, cooked, journal)` is the replay driver. It builds one
+    `Server` world from the header alone, through the path every world of `game` takes:
+    `Anchored` over the atlas of `cooked`'s layout with the header's pinned set, the
+    header's policy, gravity and region collision budget, the checkpoint's tick, counter
+    and binds. It builds no streaming driver: the frames carry what loaded, and the
+    requests the lifecycle issues are taken and dropped.
+  - *The checkpoint restored*, before the first step and in this order. Every region
+    from its `JournalLoad`, through `Simulation::world_mut`: created with the seed and
+    the mode the load recorded, loaded from its baseline with the overlay, and its
+    resources and its table put in, as `restored()` of `crates/sim/tests/persist.rs`
+    does. The lifecycle's own load would make every region `Frozen`, whatever mode it
+    was recorded in, so the driver does not go through it; this is the one edit of a
+    world behind its simulation that `lactose-sim` allows this crate. Then the session
+    state (`Simulation::restore_session`), then each service's bytes to the service its
+    key names.
+  - *The store step.* Before each frame the driver requests from `cooked`'s store, by
+    exact version (`request`), every baseline and every table entry the frame names,
+    and waits until each is resident; the checkpoint's regions are asked for the same
+    way before they are restored. The frame is then rebuilt with them and stepped once.
+    The driver unloads nothing: its requests are standing claims for the store's life,
+    which is one replay's. It takes no hold on a table, since it lets nothing go.
+  - *Compared.* After each step the world hash is compared with the frame's, where the
+    frame holds one. The replay stops at the first that differs, which is
+    `ReplayReport::mismatch` and no error.
+  - *Refused before any step,* by the first of these that applies: a header whose
+    build ID is not `boundary_build_id()` (`VersionMismatch`); a header whose `game` is
+    not the hash of `game`'s name (`InvalidData`), since one build can hold two games
+    whose registries are equal and whose rules are not; a layout whose content hash is
+    not the header's, or that lacks a pinned region (`InvalidData`); a service key no
+    service of this build answers to (`Unsupported`).
+  - *Refused at the step that needs it:* a baseline or a table version the store does
+    not hold, and a baseline whose content hash is not the one the journal names
+    (`NotFound`). A store that lacks what a journal names is a refusal and never a hash
+    that differs.
+  - *Which binary replays.* A journal is replayed by the binary that wrote it:
+    `lactose-app-server`, started with a `replay` argument, the journal's directory and
+    the packs. It holds the `Game` values the header's `game` names one of, and picks
+    that one; and it is built from the feature tree `cargo xtask features` holds, since
+    `[feature_roots]` lists every `lactose-app-*` package. `cargo xtask session replay
+    <journal> <packs>` builds and runs that binary. It links no driver into
+    `lactose-xtask`, which would be another binary, with another feature tree and no
+    `Game`. The build ID does not cover the binary's own crate (below), so the command
+    replays with the binary of the tree it is run in. Lane `journal` builds `replay`
+    and tests it in process; the binary's argument and the command are lane
+    `server-bin`'s, which is built after it (D201 puts that split to the plan).
+- **The boundary build ID** (lane `journal`; architecture section 9.1).
+  - `boundary_build_id()` is a value embedded when `lactose-app` is built, by a build
+    script of this crate. It is the xxh64, seed zero, of a stream made of every input
+    file in ascending byte order of its path. The path is relative to the workspace
+    root, with `/` between its parts. Each file adds its path's length as a
+    little-endian `u32`, the path, the file's length as a little-endian `u64` and the
+    file's bytes as they are on disk.
+  - *The inputs:* `Cargo.lock`, the root `Cargo.toml`, `crate-tiers.toml`,
+    `rust-toolchain.toml` and `.cargo/config.toml`; of every boundary member, its
+    `Cargo.toml`, the build script that manifest names if it names one (*A build script
+    is named*) and every file under its `src/`; and every file under `vendor/`. Below
+    those roots a file or directory whose name begins with a dot is skipped.
+  - *A boundary member* is a member of the workspace that is a root, or that a
+    boundary member's manifest names in a `[dependencies]` or `[build-dependencies]`
+    table. The roots are the crates `crate-tiers.toml`'s `[boundary]` list names, and
+    `lactose-app` itself. A target's tables and optional entries count; dev-dependencies
+    do not. Today that is twenty-five crates. Twelve are the listed crates that exist.
+    Six more are what those are built from: `lactose-asset-api`, `lactose-ecs-macros`,
+    `lactose-present-api`, `lactose-reflect`, `lactose-reflect-macros` and
+    `lactose-task`. Then `lactose-app`, and six more that it is built from:
+    `lactose-asset`, `lactose-io`, `lactose-net`, `lactose-net-host`, `lactose-persist`
+    and `lactose-rhi-api`. A listed crate that is no member yet adds nothing.
+  - *Why the first six.* A crate from a registry is covered by its checksum in
+    `Cargo.lock`. A workspace member has none there, as a vendored crate has none, and
+    the component and system macros, the reflection the schemas come from and the
+    executor are compiled into the boundary. Architecture section 9.1 named the boundary
+    crates and `vendor/` alone, and D201 amended it.
+  - *Why `lactose-app`.* This crate orders what the boundary crates do not: a world's
+    setup and the order its appliers and systems are registered in (`assemble`), what
+    the streaming driver puts into a frame, and the replay driver itself. Two builds
+    whose boundary crates are byte-equal and whose `lactose-app` differs can step one
+    journal to two hashes. So the crate is a root, and what it is built from comes with
+    it by the one rule and not by a list of which of them could matter.
+  - *What an equal ID says, and what it does not.* Equal inputs give an equal ID, and
+    an equal ID says the inputs were byte-equal. It says nothing of four things. The
+    binary's own crate, with its `Game` values and its `main`: which is why a header
+    names its game and a journal is replayed by the binary that wrote it. A crate the
+    binary links that is no member: `lactose-app-client`, `lactose-app-headless`,
+    `lactose-platform`, `lactose-presentation`, and `lactose-renderer` with its
+    backends, among them. The features chosen for a binary, which `cargo xtask
+    features` holds equal over `[feature_roots]`. And the environment a build ran in,
+    `RUSTFLAGS` among it.
+  - *Equal across platforms.* The ID names no target, host, path or flag, and the set of
+    members is read from the manifests alone. Every input outside `vendor/` is LF in
+    every checkout and every file under `vendor/` is checked out as it was committed
+    (`.gitattributes`: `* text=auto eol=lf`, `vendor/** -text`), so the bytes are the
+    same on the three CI hosts. A build made with `RUSTFLAGS` set carries the ID of
+    its tree all the same, which is one reason nothing sets it.
+  - *The resolved feature set* is in the ID through the manifests that decide it, and
+    is equal between shipped binaries because `cargo xtask features` requires it. A
+    build script cannot read what Cargo resolved for the binary it will be linked into.
+    So two binaries of one tree that the features gate would refuse carry one ID.
+  - *An uncommitted tree.* The ID asks nothing of git and knows no dirty state. An
+    uncommitted edit of an input changes the ID exactly as its commit would, an edit of
+    anything else changes nothing, and a stray file under an input root changes it. So a
+    developer's server and client built from one tree connect, and a journal replays on
+    the tree that wrote it and on none with an input edited. The price is a
+    developer's. The inputs are wide: all of this crate's `src/` and of the six crates
+    it is built from, comments and `#[cfg(test)]` modules included. So a client rebuilt
+    alone no longer joins a server left running after most edits of `lactose-app`, of
+    the network end, the store, the IO or the saves: both are rebuilt or neither is.
+    In the thirty days before D201, 106 commits touched what the eighteen crates before
+    `lactose-app` give the ID, and 69 more touched only what the seven it adds give.
+    An edit of the renderer, the platform, a binary's own crate, a README or a test
+    moves nothing, unless `Cargo.lock` moves. The price is accepted: an ID that left
+    this crate out would let two builds that order a world differently join.
+  - *What the build script tells Cargo* (`cargo:rerun-if-changed`). It names each
+    member's `src/` and `vendor/` as directories, which Cargo scans whole, so that a
+    file added under one reruns the script; a list of the files it found would not. It
+    names each single input file and each manifest it read the member set from. And it
+    names no path that does not exist: Cargo reruns a script on every build over a path
+    that is missing, so a member whose manifest names no build script has none named.
+    So, with the rule below, the ID is never older than the tree, and a build with
+    nothing changed does not rerun the script.
+  - *A build script is named.* A member's build script is an input where its manifest
+    names it, `build = "build.rs"` under `[package]`, and the script reads the path from
+    there. Cargo's default, a `build.rs` it finds beside a manifest that names none, is
+    not read: a member that gained such a file with no edit of its manifest would
+    change what is built and rerun nothing, since no missing path may be named, and the
+    ID would stay old until another input moved. So a check of `cargo xtask`, which lane
+    `journal` writes with the script, fails a workspace member that holds a `build.rs`
+    beside a manifest that does not name it. A build script then enters, moves or leaves
+    with an edit of a manifest, which is an input and is named to Cargo. Today
+    `lactose-task` holds the one build script of a member; its manifest gains the line
+    in that lane, as this crate's does.
+  - *What the build script is built from.* It reads the manifests with `toml` and
+    hashes with `xxhash-rust`, as `[build-dependencies]` of this crate: a build script
+    takes no boundary crate (`crate-tiers.toml`), so it cannot use `lactose_core::xxh64`.
+    Lane `journal` adds both in a commit of their own.
+- **The handshake, gravity and the collision budget** (lane `server-net`).
+  - `handshake(game, config, cooked)` is the three values a binary of `game` presents
+    and checks: `ProtocolHash::of` the game's registry, the cooked data hash it is
+    given, and the build value.
+  - *The build value* is the xxh64, seed zero, of forty bytes: `boundary_build_id()`,
+    the canonical bits of `config.physics.gravity`'s `x`, `y` and `z`, and
+    `config.physics.region_collision_bytes`, each a little-endian `u64`.
+  - *Where a client's worlds take them from.* Both of a client's worlds are built with
+    the `WorldConfig::physics` its binary was given, as a server's world is. Nothing
+    sends either value.
+  - *What refuses a client whose values differ.* The transport, at the handshake, as it
+    refuses another build: the build values differ. The server's `app` never hears of
+    the connection.
+  - *What a person is told.* The refusal names the build value alone, so a client that
+    differs in gravity only is told "another build". Both ends therefore log their own
+    plain build ID, the canonical bits of their gravity and their collision budget, at
+    `info`, and a person reads from the two lines which of the three differed. The
+    server logs its line once, when `serve` puts it over its transport, since a
+    transport yields a server no event for a dial it refused. The client logs its line
+    where its session ends with
+    `DisconnectReason::Refused(Refusal::Mismatch(HandshakeMismatch::Build { .. }))`.
+    Lane `server-net` builds the first and lane `client-worlds` the second.
+  - A journal's header holds the plain build ID and the two values apart, since a replay
+    builds with them.
+  - *The cooked data hash* is a parameter. No crate produces one today; the lane that
+    builds this names the producer.
+- **A server with clients** (lane `server-net`; `crates/net/README.md`, "The server
+  end").
+  - `serve(game, server, config, transport)` makes the server end
+    (`lactose_net::server::server`) with the game's wire schema, the atlas of the
+    server's cooked layout and `config`'s policy and budgets. It keeps the session half
+    and the packer's task and returns the network half, which the caller gives to a
+    network thread or pumps itself. Before it returns it tells the session the scale
+    the server runs at (`ServerSession::time_scale`, from the server's next tick),
+    since a gathered frame carries none, and it logs the handshake's plain values
+    (above). It refuses, with the server shut down, a world that is not an `Anchored`
+    `Server` world (`InvalidData`), and `NetPace::Recorded` over a server that does not
+    stream under `StreamPace::Lockstep` (`InvalidData`).
+  - The journal is the server's: a binary calls `build_server`, `start_journal`, then
+    `serve`. At its end it calls, in this order, `NetServer::stop`, the network half's
+    pump until it is `closed`, `stop_journal`, `Server::shutdown`, `Io::shutdown` and
+    `Executor::shutdown` last (lane `server-bin`). `stop_journal` has no bound in time,
+    so the binary bounds it where it must exit, and past that bound it exits the process
+    without `Io::shutdown` (*A clean stop*).
+  - **The server's frame.** `NetServer::frame(executor, now)` does the following, in
+    this order, and nothing else:
+    1. A look at the packer's job, where one is out, which waits for nothing: a job
+       that has come back `Cancelled` ends the frame as *An executor that shut down*
+       says, before anything is polled. Then `ServerSession::poll`, and each event in
+       order (*Events*, below). What an event puts into a frame goes into the first
+       tick this frame runs, or the next frame's if it runs none.
+    2. *Held joins.* For each seat whose join has not applied, in player order: if
+       `Server::request_state` of its region is `Ended`, the join is ended (*A join
+       that cannot load*).
+    3. The pacer's poll, as `Server::frame`. For each tick due: the tick's inputs
+       (`ServerSession::inputs`), the pending session events and readiness in the first
+       of them, then `Server::step`.
+    4. After each step, between runs, *admissions*. A seat's join has applied when the
+       step of the tick that carried it, or a later one, ends with the join's region
+       loaded: a join is applied at the first sync point that finds its region loaded.
+       Each such seat is admitted (`ServerSession::admit`) with the player's own
+       entity. It is resolved from world state, as a session applier resolves it:
+       the row `World::claimed` gives for the player that also carries
+       `StreamingAnchor`, the lowest key where a game gave a player two. A join the
+       lifecycle or the applier refused (a `SessionFailure` of that tick), or that left
+       its player without such a row, is ended with `EndReason::JoinEnded`, its seat
+       removed and a `Leave` for its player put into the next tick.
+    5. After the last step: each asset failure the steps reported
+       (`ServerSession::failure`); then what the steps changed of a region other than
+       its relevance (`ServerSession::region`, each stamped with the tick that changed
+       it), in tick order and within a tick in ascending `RegionId` order, a region's
+       `Irrelevant` before its table and its table before its mode. `Irrelevant` is
+       handed over for every region a step of this frame unloaded, one that a later
+       step of the same frame loaded again included: the packer must take the region
+       from every client before it cuts it anew, and the relevance radius may be wider
+       than the radius the server keeps regions in. A table and a mode are handed over
+       for a region the tick that changed them left loaded. Then the gather, handed to
+       the session (`ServerSession::gathered`). A frame that ran no tick hands over
+       nothing.
+    6. *Cuts.* Each `Cut` event of step 1 is answered (`ServerSession::cut`), in the
+       order the events came, with `unavailable` the regions of the request the world
+       does not hold. The tick the call returns is the documents' stamp. Each region's
+       export is taken there, on the calling thread, once for a region and a stamp
+       however many requests name it. A region whose export fails has no document: it
+       is refused in step 7, where its document would have been due, and its error
+       logged.
+    7. *Documents that are due* are handed over (`ServerSession::document`), in
+       ascending order of request and then of region; one whose making failed, or
+       whose export failed in step 6, is refused instead (`ServerSession::refuse`) and
+       its error logged.
+    8. *The packer's task* (`PackerTask::run`), as a job of its own: a future spawned
+       on the background class (`Executor::spawn(WorkerClass::Background, ..)`) that
+       owns the task and returns it, under either pace. Then
+       `ServerSession::backlog()` is read (*The backlog*).
+    9. *New documents.* One task at a time makes documents, on the same class. Where
+       the one before it has returned, step 9 spawns it, after step 8 spawned the
+       packer's job, over every export that waits: step 6's, and those of a frame that
+       found the task out. It makes a `RegionRelevance` of each, in ascending order of
+       stamp and then of region (`RegionRecords::from_export`, then `to_relevance` with
+       the stamp, the region's mode and its table), one `Arc` for all the requests of
+       its region and stamp, puts each where step 7 finds it as it is made, and awaits
+       `lactose_task::yield_now` between two. A document is one diff that yields
+       nowhere inside, 59.1 ms in the dev profile, and the background class is one
+       queue in spawn order over as few as one worker. So a packer's job that a later
+       frame spawns runs behind the document under way and before the next: the packer
+       waits for one document at the most. A task for each document would put that job
+       behind a whole join's documents, and every client's datagrams with it.
+  - *Under `NetPace::Free`* a document is due once it is made, whatever the task that
+    made it has left to make. Step 8 starts a job in every frame that finds the
+    packer's task back from its last job, whatever instant that job returned:
+    `Packer::due` is `None` with no connection admitted and knows nothing of an
+    admission, a cut or a document handed over since. The job reads its own `now`
+    immediately before `run`, on its thread. A frame that finds the task still out
+    starts none and waits for none. `NetOutput::next_deadline` is the pacer's deadline,
+    as `FrameOutput::next_deadline`. So the packer runs once a frame at most, and once
+    a tick where the caller sleeps until that deadline, which is as often as a send
+    interval can use it: a connection is sent a state datagram only when a frame was
+    gathered since its last.
+  - *The backlog.* Of step 8's readings the frame keeps, over each run of sixty
+    frames, the lowest value of each of the two figures; where a
+    run's lowest is higher than the lowest of the run before, both figures are logged
+    at `warn`. A packer and a network half that keep up bring each figure back to its
+    floor within a second; one that falls behind raises the floor, and is logged once a
+    second while it does.
+  - *Under `NetPace::Recorded`* a document is due by a count and not by its task. Each
+    frame after the one that answered its cut adds the ticks it ran, or one where it
+    ran none, and the document is due in step 7 of the first frame that brings the
+    count to `DOCUMENT_DELAY_TICKS`; step 7 waits for a document that is not made, by
+    awaiting the task that makes it, which it spawns first where the document's export
+    waits still. Where every frame runs a tick, that is the frame that runs tick
+    `t + DOCUMENT_DELAY_TICKS` for a cut at `t`. A paused server runs no tick and hands
+    the document over in the
+    fourth frame after its cut, so a resync asked of it is answered and its client does
+    not stall out. Step 8 runs the task once in every frame, with the frame's own
+    `now`, as a job the frame waits for. So the session half is given the same calls in
+    the same order, and the packer the same instants, whatever the workers do: what a
+    client is sent is a function of the frames, their `now` and the seeds. Four ticks
+    are longer than the one region's diff on record, so a frame that is due one
+    document seldom waits for it. They are not longer than a join's documents, which
+    are made one after another: each frame before the fourth waits for its packer's
+    job behind one document at the most, and the frame that is due the documents waits
+    for the last of them, about half a second in all for nine on one worker, by
+    arithmetic and no reading. The delay buys a recorded run no time there, and what
+    the run sends is the same.
+  - *What `Recorded` asks.* Three things, of which `serve` checks the first. The server
+    streams under `StreamPace::Lockstep`: under `StreamPace::Free` the tick a region
+    loads at follows the machine, and with it a held join's admission, a cut's
+    `unavailable` and a request's `Ended`. The caller pumps the network half itself, at
+    fixed points between frames and with instants of its own, and never through a
+    `NetworkThread`, whose run is no function of its seeds (`crates/net/README.md`).
+    And each whole `Client` of the run meets *A recorded client*, below.
+  - *A closed end.* Step 1 ends by reading `ServerSession::closed()`. If it is true
+    the frame does nothing more and fails with an error of kind `Cancelled` from `Source::Net`,
+    which is `Stop`, with the server kept: the network half was dropped or closed,
+    which only the caller does while the server runs, and no client can be sent
+    anything. The poll has read the last events by then, and they enter no tick. The
+    caller ends as after any `Stop`. `closed()` is also `true` once the packer's task
+    is dropped, which an executor's shutdown does to a job that is out: step 1 looks at
+    the job first so that such a frame has the one answer below.
+  - *An executor that shut down.* Where the packer's job, at step 1's look or where
+    the frame waits for it, or a task the frame waited for, comes back `Cancelled`,
+    the frame fails with that kind and no server
+    (`NetServerError::server` is `None`): the packer's task was dropped with its job,
+    and the server underneath is dropped with what is left, as after a cancelled run.
+    A binary shuts its executor down last, so none of its runs meets this.
+  - `NetOutput::session_ticks` holds each tick of the frame whose sync point applied a
+    `Join` or a `Leave`, and each tick `cut` returned for a request with `full` set. A
+    join's documents are exported at the second, which is later than the first.
+  - *A stop.* `NetServer::stop(executor)` ends every connection with `EndReason::Left`
+    and closes the end (`ServerSession::shutdown`), takes the packer's task back from
+    its job, awaits the task that makes documents where it is out, drops what it made
+    and what waited for it, and resolves to the
+    `Server`. No `Leave` enters a frame: the world keeps its players' rows, as a world
+    that stops does. The caller pumps the network half until it is `closed`, which
+    sends the ends.
+  - *The server underneath* is read through `NetServer::server` and never borrowed
+    mutably: a caller that stepped it or set its scale behind the session would leave
+    the packer a tick or a scale short. So a server with clients takes no save point.
+  - *What crosses threads.* A region's export is moved into its task and freed there.
+    The document is an `Arc<RegionRelevance>` the task returns; the server holds it
+    until it is handed over, and the packer and every client's channel share it after.
+    The packer's task is moved into its job, a future spawned on the background class,
+    and comes back in the job's value; while it is out the server calls nothing on it.
+    `NetServer::stop` awaits both kinds of task and drops what they return.
+- **Seats: who a player is** (lane `server-net`; decision 5.8).
+  - A player's key names a seat while the server holds one for it, and no one
+    otherwise. The table from a key to a seat is this crate's, outside the determinism
+    boundary: it is in no save, no journal and no hash, and a key is never logged.
+  - *Events.* An event that names a player (`Ready`, `Unready`, `Resync`) is dropped
+    where its connection does not hold that player's seat when the event is read:
+    `ServerSession::poll` drops what a replaced connection says only from the poll after
+    the one that replaced it, so within one batch the seat is this crate's test.
+    `Connected` with a key that holds no seat makes one. The seat is given the
+    next `PlayerId` of a count that starts at one and gives no number twice in a
+    session. `SessionEvent::Join` for `config.join_region(player)` and
+    `ReadinessChange::Withdrawn` for that player and region enter the next tick, so the
+    player is held from its first tick. The connection is admitted in step 4 of the
+    frame whose tick applies the join.
+  - *A join and a leave before a tick.* The frame's map holds one session event a
+    player. Where `Connected` and then `Disconnected` of a new key are both read before
+    a tick runs, the `Leave` replaces the `Join`. The sync point applies a `Leave` that
+    finds no row and no held join, which does nothing, and the `Withdrawn` that came
+    with the join finds no join and is dropped (`crates/sim/README.md`, "Readiness").
+    The seat is gone and its number is not given again.
+  - *A seat taken.* `Connected` with a key that holds a seat gives the seat to the new
+    connection, with its `PlayerId` and its character. No session event enters a tick
+    for it, and a journal holds none. The old connection is ended first, in both cases
+    and by this crate (`ServerSession::end(old, EndReason::SeatTaken)`), before anything
+    is asked for the new one. `admit` ends the old one only where it admits the new,
+    and it is ignored for a connection the session has reported ended: a new connection
+    whose `Disconnected` is in the same batch would leave the old one admitted for a
+    player whose seat that end then removes. If the seat's join has applied, the new
+    connection is then admitted at once, with the player's own entity resolved again
+    from the world by step 4's rule; where the player has no such row any more, the new
+    connection is ended with `EndReason::JoinEnded`, the seat removed and a `Leave` put
+    into the next tick. If the join is still held, the new connection waits for it as
+    the old one did. In both cases the player's readiness is withdrawn through the
+    frame: `Withdrawn` enters the next tick for every region in
+    `PlayerReadiness::of(player)`, and every `Ready` of that player still pending
+    becomes `Withdrawn`.
+  - *The old connection's end* is no leave: its `Disconnected` finds a seat it no longer
+    holds and changes nothing, then and when its timeout would have passed.
+  - *A leave, a timeout, a drop.* `Disconnected` for the connection that holds a seat
+    removes the seat and puts `SessionEvent::Leave` for its player into the next tick,
+    whatever ended it. After that the key names no one, and a connection that presents
+    it joins as a new player. Where the transport reported the end
+    (`Ended::Transport`), it is first given to the policy as an error of kind `Network`
+    from `Source::Net`, which answers `Disconnect`: the same leave, logged.
+  - *Readiness.* `Ready` and `Unready` put `ReadinessChange::Ready` and `Withdrawn` for
+    the event's player and region into the next tick. The map holds one entry for a
+    player and a region, so of two events of one frame the later stands; one from a
+    connection that does not hold its player's seat never reaches it (*Events*). At a
+    resync the packer reports `Unready` for each region that was ready, and the server
+    adds nothing. A `Resync` event is counted and answered by the packer alone.
+  - *A join that cannot load* (decision 5.15). A join whose region's request has ended
+    (`RequestState::Ended`) is ended: at `Connected`, when the region's state is
+    already `Ended`, with `EndReason::JoinEnded` and no seat and no session event; and
+    in step 2 of a later frame, for a held join, with `EndReason::JoinEnded`, the seat
+    removed and a `Leave` for its player in the next tick. The `Leave` takes the join's
+    anchor out of the ring, the lifecycle cancels the request, and the next join asks
+    again. The driver retries nothing.
+  - *A leave returns every table to its size.* `NetStats` are gauges: after a player's
+    `Leave` has applied and its documents were handed over or refused, each stands where
+    it stood before that player's `Connected`.
+  - *An error of a session call* (`inputs`, `cut`) is `Source::Net` with the call's
+    kind, which is not `Network`: `Stop`. Such a failure is an order this crate kept
+    wrong and no client's doing.
+- **A request's state** (lane `server-net`).
+  - `Streamer::state(region)` and `Server::request_state(region)` read what the driver
+    holds of a region, as of its last poll: `Idle`, `Loading`, `Loaded`, or `Ended` with
+    the kind of the refusal that ended the load (`StreamRefusal::Loader`,
+    `StreamRefusal::Load`). A budget's refusal is `Loading`: its request waits.
+  - *A kept region's reset* is not in milestone 4 (D201). An entity leaves a server's
+    world without a despawn in three ways, and the bind of one that had a predicted
+    origin would then outlive it: a kept region's record is discarded; a region is
+    replaced in one frame under `Directed` by a bundle that lacks the entity; an export
+    a driver took is discarded. No path of this milestone does any of the three. The
+    driver keeps each unload's export until its region loads again and discards none,
+    the in-place reload replaces a region with its own state, and a client's worlds
+    need no bind removed. So `Server::forget`, and the call `lactose-ecs` would gain to
+    remove a bind, are not built: the milestone that has a caller builds both. The rule
+    they will hold stands (D201; `docs/verification.md`, "Binds across a save", part
+    3). Such an entity is live nowhere and kept nowhere, so its bind is removed and
+    every reference stored under its predicted key is stored under its `NetId`, which
+    is what a process started from the server's next save holds (D142).
+- **A client's two worlds** (lane `client-worlds`; architecture sections 9.2, 9.4 and
+  14). The rules below restate four older texts of this file, which stand until that
+  lane's merge rewrites them: `Client::push` and steps 2, 5 and 8 of "The client's
+  frame", and "Streaming", *The remote client*. That merge also removes the two
+  bullets of "Not in this crate yet" on the reason of a resync and the replicated world.
+  - `build_client` builds the replicated world (`WorldKind::Client`, `Directed`) beside
+    the prediction world, from the same configuration, at `accepted.tick`, with
+    `lactose_net_api::ReplicatedHook` as its hook, as `JoinAccepted` and
+    `crates/net-api/README.md` say. The join's full frame has that tick, and the rule
+    of the full frame below sets the world one tick back for it, so that the step for
+    `accepted.tick` is the one that applies it. It loses its `entity` parameter, which
+    is `accepted.entity`: the one signature of this crate that lane changes.
+  - *The solver pool.* The two worlds do not share one. No physics system runs in a
+    `WorldKind::Client` world, so the replicated world's backend is given a pool of one
+    thread that never wakes, and the prediction world keeps the pool `build_client`
+    sizes today. `Client::shutdown` waits for both pools' threads to exit.
+  - *The replicated world's steps.* It steps once for each server tick, in order, up to
+    the newest tick its inbox has accepted, and at most `CATCH_UP_CAP` ticks a client
+    frame; what it still owes it steps in the frames that follow. Its fold is made
+    before every step, from the frames due at that step, as the prediction world's is.
+    It is stepped before the prediction world.
+  - *It skips no tick but to a full frame.* When its inbox holds a full frame whose
+    tick is not the tick after the world's, the world's tick is set to the tick before
+    the newest such frame's (`World::set_tick`), between runs, and its next step pops
+    that frame with every frame queued before it. Two cases meet it. A full frame more
+    than one tick ahead, after a resync or a hold: the ticks passed over carried
+    nothing a full frame does not replace, and stepping them would keep a join's or a
+    resync's regions from the world, and their acknowledgement from the server, by a
+    quarter of the wait. And a full frame at the world's own tick, which is a join's:
+    the world is built at, or by `rejoin` set to, `accepted.tick`, which is that
+    frame's tick, and it steps only up to the newest tick its inbox has accepted, so
+    without the rule the frame would wait in the inbox until a later one came. So in
+    every case the step that applies a full frame is the step for that frame's tick. A
+    full frame's tick is never zero: a server's first step runs tick one.
+  - *What the cap leaves.* The frames a hold kept behind its full frame are deltas, and
+    the replicated world steps each: a hold of `HOLD_LIMIT` leaves three hundred ticks.
+    The cap is four a client frame and one new tick arrives in each, so the world gains
+    three a frame and is level after a hundred client frames. Lane `client-worlds`
+    measures that against the frame and decides whether the cap stands
+    (`docs/verification.md`, "The client's replicated world steps once per server
+    tick").
+  - *`Client::push`.* Every frame enters at once, between runs. A frame whose tick is
+    not after the newest this client was pushed is refused, logged, and `false`. An
+    accepted frame goes into the hold if the hold keeps a frame or the frame is `full`,
+    and into both inboxes otherwise; while a full frame waits in the prediction world's
+    inbox, the frame waits behind it for that inbox (*The hold*). A frame the hold
+    takes, and one that waits, is accepted: `true`. An accepted frame is read where it
+    is pushed, held or not, for two things: where the player's own character is (*The
+    player's own region*), and what it says of each region's content, which is rows 1 to
+    6 of *The table*, below.
+  - *The hold.* A full frame is kept out of both inboxes, with every frame pushed after
+    it, in order. It waits for the regions row 9 of the table names. It ends in the
+    first `Client::frame` that finds it waiting for none, or `HOLD_LIMIT` passed since
+    the `now` of the first `Client::frame` that found the frame held. The held frames
+    are then pushed in their order: all of them into the replicated world's inbox, and
+    the full frame alone into the prediction world's. The prediction world pops a full
+    frame in a step of its own. The frames behind it enter that world's inbox once it
+    has popped the full frame, and a re-join or a newer full frame drops them as it
+    drops held ones. `ClientOutput::held` is the held frame's tick while the hold
+    stands, and says nothing of the frames that wait behind a full frame the hold has
+    let go.
+  - *A full frame is the last frame of its step,* in either world. The replicated world
+    steps one server tick a step, and its step that pops a full frame pops it with the
+    frames queued before it and none after (*It skips no tick but to a full frame*). The
+    prediction world is ahead of the server, so every frame in its inbox is due at its
+    next step, and one step would pop a full frame and the frames behind it together. A
+    sync point loads its bundles in ascending region order, whichever frame each came
+    from (`crates/sim/README.md`, "Regions"). So where an entity moved between the full
+    frame's stamp and that of a `Relevant` behind it, for a lower region, the later
+    document was loaded first and the full frame's own was the one refused: a second
+    failure for a region whose content is sound, where the frame is the one its first
+    failure asked for (`a_full_frame_is_the_last_frame_of_its_step`; the order is that
+    of `two_documents_that_place_one_entity_are_resynced_once` in `lactose-net-host`'s
+    tests). So while a full frame is in the prediction world's inbox the client pushes
+    nothing into that inbox behind it. The frames wait in the client, in their order:
+    those the hold kept behind the full frame, and those pushed since. They are pushed
+    after the first step of that world that leaves its inbox empty, which is the step
+    that popped the full frame, since it was the newest frame there: between two steps
+    of one client frame where the pacer grants several, and before the next frame's
+    steps otherwise. The price is one step: the frames behind a full frame reach the
+    prediction world a step after it, which is a client frame later where the pacer
+    grants one. The frames queued before a full frame are popped with it, as they were,
+    and it replaces them. A frame that waits was read for content where it was pushed,
+    as a held one is (rows 1 to 6). It is a frame and no change a world keeps: the full
+    frame's step drops what the world keeps and not the frames behind it. A resync of
+    the prediction world keeps them as it keeps its inbox, and step 8's hint counts
+    them: it is the newest tick `push` accepted for that world, in its inbox or waiting,
+    so one resync still lands at or beyond every frame the client holds for it. Nothing
+    of `crates/net-api/README.md`, "The staged frame", moves. With the full frame last
+    in its step, *A step that pops several frames* leaves no entry of that frame out for
+    a frame behind it, and a `Mode` behind a full frame reaches the world a step later,
+    after the frame's loads and in the server's order (row 13).
+  - *A second full frame.* A full frame pushed while the hold keeps one replaces it and
+    every frame held before it, and its limit starts again. A full frame pushed while
+    frames wait behind an earlier one for the prediction world's inbox drops them from
+    that wait, where it is pushed; the replicated world's inbox keeps them, and its step
+    that pops the new frame replaces them. What the replaced and the dropped frames said
+    of a region's content was read where each was pushed, and the new frame is read as
+    any full frame is (rows 1 and 2).
+  - *A re-join.* `Client::rejoin(accepted, lead)` is a new session over the worlds the
+    client holds, between runs. Both inboxes are reset, the hold is emptied, whatever it
+    kept, the frames that wait behind a full frame for the prediction world's inbox are
+    dropped, and the newest tick `push` compares with is forgotten, so the join's full
+    frame is accepted whatever its tick. The replicated world's tick is set to
+    `accepted.tick`, as `build_client` builds it, and the join's full frame sets it one
+    back as it does there. The prediction world is resynced to `accepted.tick + lead`,
+    with `accepted.player` and `accepted.entity` as its local player. The pacer is
+    resynced at the next frame, the clock estimate is dropped and step 5's record is
+    cleared. What it does to a region's content is row 16. `Client::stopped` is cleared,
+    and `Client::own_region` is `None` until the join's full frame is pushed.
+  - *A recorded client.* A recorded run with a whole `Client` in it is a function of
+    its inputs only where the client's store published all the content the run names
+    before the client's first frame, and lets none of it go: its index is fixed and
+    its memory budget refuses nothing, as *What `Lockstep` asks of the store* asks for
+    a server. Every lookup then answers `Ready` in the first frame that looks, by the
+    rule of *A lookup*, whenever a try's task returns. A run in which a client's
+    content fails or arrives late is not such a function: the frame a lookup answers
+    in follows the store's work, and `ClientOutput::ready` carries it to
+    `TickInput::readiness`. A test of those paths records nothing under SOUR.
+  - **A region's content.** What a client does with one region's content, from the push
+    of a frame that names the region to both worlds' folds, is one state machine a
+    region. Its states are *A region's standing*, its events are the rows of *The
+    table*, and each cell says what becomes of the region's tries and their holds, of
+    its standing, of the request for a full frame and of what each world folds. The
+    bullets from here to the table are its terms. Those after it, down to *What the
+    table promises*, say why and add no rule. `tests/content.rs` is a model of the
+    table over plain values, with no store and no world: its client is written from the
+    rows, each sequence the reviews of D201 found is a script of it, and its seeded
+    runs hold *What the table promises* after every push and every frame. Lane
+    `client-worlds` ports it over the real client. The port is a unit test under `src/`,
+    which reads a region's standing and tries. Where the model lists several requests of
+    one frame, the client gives the one *The request* names.
+  - *A document* is one `Relevant` of one region. Its region and its `stamp` name it,
+    as they name it to the server in `ClientReady`.
+  - *A try* is what the client holds for one change of one region: the holds one
+    background task takes on the client's store, and the one answer the client keeps
+    for them. A **document try** is a `Relevant`'s. It is a hold on the set of the
+    region's one baseline asset (`AssetResidency::hold`, of `RegionBaseline::id` of the
+    document's hash) and, where the document carries a table, a hold on that table
+    (`AssetResidency::hold_table`; `crates/asset-api/README.md`, "Residency", *A hold
+    on a table*). A document whose `assets` is `None` has the baseline's hold alone, and
+    the bundle built from it has `assets` `None`: no empty table is held in its place,
+    which would answer `Ready` and run the region `Simulated`. An **`Assets` try** is an
+    `Assets`'s: one hold on its table. It stands behind the document try its region had
+    when its frame was pushed, and its name is its region and that frame's tick. A
+    region has one document try at the most, its newest, and one `Assets` try at the
+    most, the newest behind that document: these are **the region's** tries. A try that
+    is the region's no longer is **over**, and a try that is over is never the region's
+    again.
+  - *A try's task.* A try's holds are taken by one background task
+    (`Executor::spawn(WorkerClass::Background, ..)`), spawned where the try begins. It
+    owns a clone of the store's handle and nothing of the client, and returns the
+    holds' names: a hold is a step of the store, which may wait behind another step. The
+    client keeps the task until it has returned and never drops it: a task that is
+    dropped is cancelled, and one still queued would then take no hold at all. The
+    client places no claim (`request`, `request_newest`), so it counts none and never
+    calls `unload`.
+  - *A lookup* of a try is made in each `Client::frame` while the try is its region's
+    and has not answered. Once the task has returned it is `pinned` of the try's holds:
+    `Ready` when each is, `Failed` when one is, `Pending` otherwise; and a baseline that
+    is `Ready` is checked as `RegionBaseline::lookup` checks one, so an asset of another
+    kind, or a baseline of another content hash, is `Failed` with
+    `ErrorKind::InvalidData`. Before that it is what the store answers without the holds
+    (`RegionBaseline::lookup`, `PinnedTable::pin`) where that is `Ready`, and `Pending`
+    otherwise. So content that is published already answers in the first frame that
+    looks, whenever the task returns, and a `Failed` is taken from a hold alone. An
+    answer of `Ready` or `Failed` is taken once and kept with the try, a `Ready` with
+    the handles it holds: a try that has answered is not looked up again, so no later
+    step of the store changes what a region is loaded from.
+  - *A region's standing* is one of four, and the count of its failures follows from
+    it. **`Clear`**: none counted. **`Asked`**: one, and no full frame pushed since. A
+    full frame alone tries the region. **`Retried`**: one, and a full frame pushed
+    since. Its next failure puts it out. **`Out`**, with a `RegionFault`: two.
+    `Client::out` holds exactly the regions that are `Out`, each with its fault. A
+    region no frame has named is `Clear`. The four names are this text's and the
+    model's: the facade shows a standing through `Client::out` and nowhere else.
+  - *What a world holds.* Each world **holds** a region from the document try whose
+    document it loaded, and **shows** one table for it: the document's own, which may
+    be none, and then that of the newest `Assets` try it folded. A region an earlier
+    change of the same step loads counts as held (rows 12 and 13), and what the step
+    folded over a load its sync point refuses goes with it. A world's step reads
+    the frames due at it in order. A full frame among them replaces every frame before
+    it: the step unloads every region the world holds and drops every change the world
+    keeps, before the frame's own changes are read. An `Irrelevant` unloads its region
+    and drops what the world keeps of it. A change a world **keeps** waits in that
+    world: each of its later steps reads what it keeps of a region before the frames
+    due, oldest first, and stops at the first that waits still, with every later change
+    of the region it reaches kept behind that one, in order. A kept change has no limit;
+    one kept for `HOLD_LIMIT` is logged at `warn`, once, with its region. A change a
+    world **leaves out** is folded by no step of that world, then or later, and is no
+    failure by itself.
+  - *The table.* A frame holds one change a region, and rows 2 to 6 read it where the
+    frame is pushed; row 1 reads a full frame for every region it does not name. Rows 7
+    to 15 and 17 are read in each `Client::frame`, in this order: the lookups (7, 8),
+    the hold (9), each step of the replicated world and then of the prediction world
+    (10 to 13, and 15 at the step's end), the releases (17). Row 14 is what rows 8, 9
+    and 11 mean by a failure. In a cell, `→` is a change of standing, and a cell with
+    none leaves the standing as it is. **Begins a document try**: the try is the
+    region's from then, and the region's earlier tries, of both kinds, are over. **The
+    tries are over**: the region has none from then. **Asks**: the frame's
+    `ClientOutput::request` (*The request*). "Nothing" is no try, no hold, no change of
+    standing and no request.
+
+    | | When | `Clear` | `Asked` | `Retried` | `Out` |
+    |---|---|---|---|---|---|
+    | 1 | A full frame is pushed that does not name the region | The tries are over. | `→ Retried`. The tries are over. | The tries are over. | `→ Retried`, so the region leaves `Client::out`. The tries are over. |
+    | 2 | A `Relevant` is pushed in a full frame | Begins a document try. | `→ Retried`. Begins a document try. | Begins a document try. | Out by `Limit`: begins a document try, which the hold does not wait for (row 9) and no world folds (row 11); it is looked up for row 7. Out by another fault: nothing, and each world leaves the document out. |
+    | 3 | A `Relevant` is pushed outside a full frame | Begins a document try. | Nothing, and each world leaves the document out. | Begins a document try. | As row 2. |
+    | 4 | An `Assets` is pushed | Where the region has a document try: begins an `Assets` try behind it, which is the region's `Assets` try from then; the `Assets` try before it is over; the document try stands, with every hold it has. Where it has none: nothing, and each world leaves the change out. | Nothing, and each world leaves the change out. | As `Clear`. | Nothing, and each world leaves the change out. |
+    | 5 | A `Mode` is pushed | Nothing (row 13). | Nothing (row 13). | Nothing (row 13). | Nothing (row 13). |
+    | 6 | An `Irrelevant` is pushed | The tries are over. | `→ Clear`. The tries are over. | `→ Clear`. The tries are over. | `→ Clear`, so the region leaves `Client::out`. The tries are over. |
+    | 7 | A lookup of one of the region's tries answers `Ready` | Kept with the try. | Kept with the try. | Kept with the try. | Out by `Limit`, and the try is the document try: `→ Asked`, so the region leaves `Client::out`; asks, with `Divergence`. Otherwise kept with the try. |
+    | 8 | A lookup of one of the region's tries answers `Failed` | A failure, `Lookup` (row 14). | Kept with the try, and no failure. | A failure, `Lookup` (row 14). | Out by `Limit`: the tries are over, and the region stays out. A region out by another fault has no try. |
+    | 9 | The hold reaches `HOLD_LIMIT` while it waits for the region. It waits for a region that the held full frame names with a document, while that document's try is the region's and has not answered and the region is `Clear` or `Retried` | A failure, `Limit` (row 14). The try stands and its loads go on. | Not waited for. | A failure, `Limit` (row 14). The try stands and its loads go on. | Not waited for. |
+    | 10 | A world's step reaches a `Relevant` whose try is over | The world leaves it out. | The world leaves it out. | The world leaves it out. | The world leaves it out. |
+    | 11 | A world's step reaches a `Relevant` whose try is the region's | By the try's answer. None yet: the world keeps the change. `Ready`: the bundle is built from the document and the answer's handles (`RegionRelevance::to_bundle`) and the step's sync point loads it; the world then holds the region from this try and shows the document's table. A bundle that cannot be built is a failure, `Bundle`, and a load the sync point refuses is a failure, `Refused` (row 14); the world leaves the document out. | The world leaves it out. | As `Clear`. | The world leaves it out. |
+    | 12 | A world's step reaches an `Assets` | The world leaves it out where its try is over, or where the world does not hold the region from the document try it stands behind. Otherwise by the try's answer. None yet: the world keeps the change. `Ready`: folded (`TickInput::assets`), and the world shows its table. | The world leaves it out. | As `Clear`. | The world leaves it out. |
+    | 13 | A world's step reaches a `Mode` | Folded where the world holds the region; kept behind a change of the region the world keeps; dropped otherwise. | As `Clear`. | As `Clear`. | As `Clear`. |
+    | 14 | A failure: a `Failed` of row 8, the limit of row 9, a bundle or a refusal of row 11 | `→ Asked`. The error goes to the policy as `Source::Cooked`, which answers `Resync`. Asks: with `AssetFailure` for `Lookup`, with `Divergence` for the other three. The tries stand. A world that alone holds the region from the region's document try unloads it at its next step; a region both worlds hold stays as they hold it. | No row counts a failure here. | `→ Out` with the fault. The error goes to the policy as `Source::Region`. Asks, with `Divergence`, where the fault is `Refused` by the prediction world, whose refusal resynced it; for the other faults, and for a refusal by the replicated world, nothing is asked. The tries are over, but for `Limit`, where they stand. A world that alone holds the region from the region's document try unloads it at its next step. | No row counts a failure here. |
+    | 15 | A step ends with both worlds holding the region from the region's document try, for the first time for that try | Acknowledged: `ClientOutput::ready` of the frame holds `ClientReady` with the region and the document's stamp. | No world loads a region that is `Asked` (row 11). | Acknowledged, as `Clear`. `→ Clear`. | No world loads a region that is `Out` (row 11). |
+    | 16 | A re-join (`Client::rejoin`) | The hold is emptied, both inboxes are reset and the frames that wait behind a full frame are dropped, so what they held of the region is gone, and each world drops what it keeps. The standing, the tries and what each world holds stand, until the join's full frame is pushed and read as any full frame is (rows 1 and 2). | As `Clear`. | As `Clear`. | As `Clear`: the region stays in `Client::out`. |
+    | 17 | A try is over, no world holds a region from it or shows its table, and every try this client has begun has had its task return | The try's holds are released (`AssetResidency::release`), each once, by a detached background task spawned in the first frame that finds all three so. | As `Clear`. | As `Clear`. | As `Clear`. |
+    | 18 | The client ends (`Client::shutdown`, or its drop) | Every try is over. Each try's holds are released by a detached task that first awaits the try's own task where that has not returned. | As `Clear`. | As `Clear`. | As `Clear`. |
+
+  - *Why holds, and why at the push.* A hold's `Failed` never carries a failure recorded
+    before the hold was taken: taking it retries a version that failed, and its answer
+    is `Pending` while that retry is in flight. So the one more try a failed region is
+    given is answered by its own load and not by the failure that asked for it, and so
+    is the try of a region that left relevance and came back. Read without a hold, the
+    old failure stays the answer until the retry ends. And a hold keeps resident the
+    versions the server named, whatever the client's own index says is current, and
+    lets them go when the region does; what those versions declare is loaded as the
+    index names it, which is a limit (`crates/asset-api/README.md`, "Residency", *A hold
+    on a table*, *What a table hold does not pin*). A try begins where its frame is
+    pushed, held or not, so that nobody has to ask for a region's content later and the
+    hold has only to wait.
+  - *Why a try is a document's* (rows 10 and 11). A frame is read for content where it
+    is pushed and folded later: by the prediction world after the hold, and by the
+    replicated world as much as three hundred ticks after that. A region can leave and
+    come back between the two, so a world can reach a `Relevant` whose region has a
+    newer document by then. Loaded from "the region's try" it would be built from the
+    newer document's table, which `to_bundle` does not check, or fail as a `Bundle`
+    fault the region did not earn. So a document is loaded from its own try or not at
+    all, and one whose try is over is left out. The other form, an answer kept until
+    both worlds have folded the document, was not taken: it keeps holds for a document
+    the server has taken back, and loads in one world a region that world unloads a
+    few steps later. What the replicated world then does between the two documents is
+    nothing new. It never held the region from the first, so the region was never
+    acknowledged from it (row 15), and the server names no entity of a region outside a
+    full frame before that acknowledgement. A full frame's own spawns into a region its
+    step left out are entries into a region the world has not loaded, which the hook
+    logs and skips (`crates/net-api/README.md`, "The staged frame").
+  - *Tried by a full frame alone, and where that ends* (rows 2, 3 and 4). A region that
+    is `Asked` has asked for a full frame, which replaces whatever a frame before it
+    said: a `Relevant` or an `Assets` pushed before that frame is neither tried nor
+    folded, and is no failure. The rule ends where a full frame is pushed, named in it
+    or not: from `Retried` the region is tried as any region is, so an `Assets` in the
+    frame behind the full frame that retried it gets its try and is folded, and the
+    region does not stay on a table the server has replaced. Standing is read where a
+    frame is pushed, so a full frame tries the regions that were not out when it was
+    pushed. One that comes back from the limit while the frame is held (row 7) is
+    `Asked`: that frame's fold leaves it out, and the full frame it asked for tries it.
+  - *A full frame that does not name a region* (row 1) ends the region's tries, and
+    each world unloads the region in the step that pops the frame. It says one of two
+    things, which the client cannot tell apart. The region left the client's relevance,
+    and the frame replaced the `Irrelevant` that would have said so. Or the server left
+    the region out of a frame that would have named it, because its document was
+    refused or the frame did not fit, and sends its `Relevant` again later as it does
+    any region's. For the first, an `Irrelevant`'s answer is right: a clear count. For
+    the second that answer never ends, since the frame may be the one the region's own
+    failure asked for: a client on which the region's content is broken then asks for a
+    full frame at every entry (`a_region_left_out_of_every_full_frame_goes_out`).
+    Leaving a count of one and clearing a region that is out, the review's fix by the
+    letter, never ends either where two such regions stand: the full frame one asks for
+    clears the other (`two_regions_left_out_do_not_clear_each_other`). And leaving a
+    region that is out where it is loses the first case: a region that left by a full
+    frame and came back would stay out, with no `Irrelevant` left to clear it. So such
+    a frame leaves a region that has a count at one, with a full frame behind it,
+    whatever the count was: its next `Relevant` is its last try, and its failure asks
+    for nothing, but where it is the prediction world's refusal (*Every resync of the
+    prediction world has its request*).
+  - *What clears a count.* The acknowledgement (row 15) and an `Irrelevant` (row 6), and
+    nothing else: not the full frame a failure asked for, not a full frame that does not
+    name the region, and not a re-join. A region out by the limit whose content came
+    after all goes back to `Asked` (row 7), which clears nothing: its next failure puts
+    it out again.
+  - *Why the document's holds stay through an `Assets`* (row 4). An `Assets` replaces
+    what a region shows and nothing of what it was loaded from. Were it a try that took
+    the document try's place, the first widening of a region would release its
+    baseline's hold, the store would let the baseline go, and the next resync would
+    read it again while its full frame was held
+    (`an_assets_change_keeps_the_baseline_held`). So an `Assets` try stands beside the
+    document try. A region's holds are its document try's and its `Assets` try's, with
+    those of an earlier `Assets` try for as long as a world shows its table (row 17);
+    and a newer `Relevant`, the region's leaving, its going out and the client's end
+    end all of them, whether or not an `Assets` was ever folded
+    (`a_table_never_folded_is_let_go_with_its_region`). The hold on the document's own
+    table is kept with the baseline's and is not the first `Assets`'s to replace: a
+    world that has yet to load the document, which the replicated world may be for a
+    hundred frames, builds its bundle from that table
+    (`a_documents_own_table_stays_with_its_baseline`). The price is that after a hot
+    reload the versions of a document's first table stay resident until the region's
+    next document.
+  - *Why an `Assets` with no answer is kept* (row 12). A widening names an asset the
+    client usually lacks, so no answer yet is the common case. Dropped, the region would
+    stay on its old table, or `Frozen` where it had none. A `Mode` behind it waits with
+    it, so the two are folded in the server's order.
+  - *In both worlds or in neither* (row 14). A region one world alone holds is never
+    acknowledged, and its entities would be shown or predicted on one side only. So
+    where a failure finds one world holding the region from the document that failed,
+    that world unloads it at its next step, and the other never loads it: the region is
+    `Asked` or `Out`, and row 11 leaves the document out, which for the replicated
+    world may be three hundred ticks later. A region both worlds hold when a failure is
+    counted, which an `Assets` that failed leaves, stays as they hold it until the full
+    frame the failure asked for. One state is outside the rule: a re-join drops what
+    the replicated world had yet to fold, so a region the prediction world alone had
+    loaded stays so until the join's full frame is folded.
+  - *Every refusal counts* (row 11). A sync point that refuses a region's bundle is a
+    `Refused` fault whatever the cause, a world that holds one of the bundle's entities
+    in another region among them. The client cannot tell that cause: the error is
+    `InvalidData` with a message, and a test of its own after the step finds the entity
+    gone where the same step's hook applied its tombstone. Such a refusal can only be of
+    a `Relevant` outside a full frame. A full frame is the last frame of the step that
+    pops it, in either world (*A full frame is the last frame of its step*); that step
+    unloads every region before it loads any, and the frame's documents are cut at one
+    stamp, in which no entity is in two regions. A region that is `Asked` is tried by a
+    full frame alone, so this refusal is a region's first failure wherever the full
+    frame that answers names the region: it asks for a resync, and that frame cannot
+    meet the cause again. It is a second failure in one corner: the region is `Retried`
+    because a full frame did not name it (row 1), and its next `Relevant`, outside a
+    full frame, meets the cause. The region is then out until its next `Irrelevant`, or
+    until the next full frame that does not name it, which gives it one more try
+    (`a_second_refusal_outside_a_full_frame_puts_a_region_out`).
+  - *Every resync of the prediction world has its request* (row 14). A refusal by the
+    prediction world's sync point resyncs that world (*The resync a failure makes*),
+    which empties its ring and clears its record: the world then predicts from what it
+    has until a full frame rebuilds it, and `app` is to ask for that frame
+    (`crates/predict/README.md`, `Predictor::resync`). A resync with no request leaves
+    the world waiting for a frame nobody sends. So a region's second failure asks, with
+    `Divergence`, where it is the prediction world's refusal, although the region goes
+    out and the frame that answers tries nothing of it. The other three faults enter no
+    world and a refusal by the replicated world rolls nothing back, so for those a
+    second failure asks for nothing
+    (`every_resync_of_the_prediction_world_has_its_request`). Where the region is the
+    player's own, the frame stops and gives no output (*`Stop`*); a stopped client runs
+    nothing until `rejoin`, which resyncs the prediction world again, and the join's
+    full frame rebuilds it. No form was found that has neither the stale world nor the
+    request and adds no state: the resync is what keeps a rollback from applying the
+    refused bundle again, and `lactose-predict` has no call that takes one bundle out of
+    its ring. The rule brings back a loop, with a bound. A region whose document the
+    prediction world refuses every time, and which the server leaves out of every full
+    frame, goes round: the full frame its refusal asked for does not name it, so it has
+    one more try (row 1); it enters again, is refused, goes out and asks; and that frame
+    does not name it either. The loop costs one full frame for each time the region
+    enters again. A region a full frame left out enters again no sooner than
+    `CUT_RETRY_TICKS` later, one second, and the server cuts one full frame a client
+    asked for in `RESYNC_SPACING_TICKS` at the most, five seconds (`lactose-net`), so it
+    is one full frame in five seconds as the two stand. It needs both defects at once,
+    and the prediction world to be the one that refuses: the replicated world steps
+    first, so a document both would refuse is refused there wherever that world is
+    level, which resyncs nothing. Either defect alone is quiet. A region the prediction
+    world refuses and the full frames name asks twice and is out, and the second frame
+    tries nothing of it. A region left out whose fault is a `Lookup`, the common one, a
+    `Bundle` or the replicated world's refusal asks once, goes out at its second failure
+    and asks no more, whatever full frames follow
+    (`a_region_refused_and_left_out_costs_one_full_frame_an_entry`,
+    `a_region_left_out_of_every_full_frame_goes_out`).
+  - *Out by the limit* (rows 7 to 9). The limit is no proof of a damaged file, since a
+    store may only be slow. So a region out by `Limit` keeps its tries, whose loads go
+    on, and a `Relevant` pushed for it begins a try that no world folds. When its
+    document try answers `Ready` the client asks for one more full frame and the region
+    is `Asked`: that frame tries it once, and a failure then puts it out again, by
+    whichever fault. A `Failed` ends the tries and leaves the region out.
+  - *A budget's refusal is a failure* (row 8). A lookup that answers `Failed` with
+    `ErrorKind::ResourceExhausted`, the client's store refusing a version for its
+    memory budget, is a `Lookup` failure as any other `Failed` is. This is meant. A
+    server's driver waits and tries such a region again ("Streaming", *Failures*),
+    since a server cannot run without a region and its own unloads free the budget. A
+    client has no step that waits on a budget, and what frees its budget is the regions
+    the server takes from it. Its one more try is the full frame's, whose new holds
+    retry the load a round trip later. A client whose budget refuses then too plays
+    without the region, and the fault's error keeps the kind, so a caller tells a
+    budget from a damaged file where `Stop` reports it.
+  - *Why a release waits for every task* (row 17). A release that runs before a newer
+    hold of the same content is taken cancels a load the newer try wants, or lets go
+    content a world is about to load. Before its task returns a try answers from what
+    is resident (*A lookup*), which may be resident by an older try's holds alone.
+    Moving the older task into the newer try's task, as the streaming driver does for
+    one region's holds, covers a try that took another's place
+    (`a_release_waits_for_the_newer_holds`). It does not cover a try that took nobody's
+    place and still reads what an older one holds: a region that leaves and comes back
+    in one frame, or a region that leaves as another is widened to a version of its
+    table (`a_release_waits_for_every_try_begun`). So no release is spawned while any
+    try's task is out, and none needs a task moved into it but at the client's end. A
+    task is one step of the store, so the wait is as long as the background queue is,
+    and a release that waits keeps memory and nothing else. Nothing bounds the wait but
+    a frame that finds no try's task out. Lane `client-worlds` logs or counts the
+    longest wait and the most tries waiting (`docs/verification.md`, the row on the
+    session's constants).
+  - *What a release cannot wait for.* One sequence is outside row 17, and no rule of
+    the client closes it. A release is spawned and has not run. A `Relevant` is then
+    pushed that names content the release is about to let go, and its try answers
+    `Ready` in the same frame by the store's answer without holds. The release runs,
+    the store lets the content go, and the try's own holds, taken after it, read it
+    again: a second read and, while a world still shares the first copy, a second copy,
+    until the region's next try. Nothing is shown from wrong content: the answer kept
+    the handles it was given. Waiting for the holds before an answer would close it and
+    would make the frame a lookup answers in follow the executor, which *A recorded
+    client* rules out (`a_region_back_while_its_release_is_on_its_way_is_read_twice`).
+  - *What the table promises,* and the model holds after every push and every frame. No
+    hold outlives what it was taken for: once every task has returned, a try that is
+    over, and that no world holds a region from or shows the table of, is released in
+    that frame, and after the client's end no hold is live. None is released that a
+    shown or tried region needs: the holds of a region's tries are live, and what a
+    world holds of a region, its baseline and the table it shows, is resident, but in
+    the sequence of *What a release cannot wait for*. A world loads a document from
+    that document's own try, and a document is acknowledged once. A failure is counted
+    once a try, and only for what failed: a hold's own `Failed`, a limit that passed, a
+    bundle that cannot be built, a refusal. A region is `Asked` or `Retried` after one
+    failure at the least and `Out` after two. A full frame's own document is never
+    refused for an entity a document behind it placed. A frame asks where a row asks
+    and nowhere else: at a region's first failure, at a second that is the prediction
+    world's refusal, and where a region out by the limit has its content answer (rows 7
+    and 14), so every resync a refusal makes of the prediction world has its request.
+    Both worlds hold a region from one document or neither holds it, with three
+    exceptions that end by themselves. While one world has yet to fold what the other
+    folded: the replicated world after a hold, and the prediction world for the frames
+    that wait behind a full frame, or that a newer full frame dropped, until that frame
+    is folded. For the one step row 14 allows. From a re-join to the fold of its full
+    frame. And once the server has nothing more to send and every load has ended: each
+    region it has sent and not taken back is either held by both worlds from its newest
+    document with its newest table and mode, and acknowledged, or `Out`; a region it
+    has taken back is held by neither world and has no try; no region is `Asked`, and
+    the client asks for nothing more; no hold is live but those of the regions' tries;
+    and a client whose content is sound has counted no failure and asked for no full
+    frame at all.
+  - *The player's own region.* `Client::own_region` is read from the frames where they
+    are pushed, held or not, in order. A spawn whose key is `JoinAccepted::entity`, in
+    a full frame or in any other, sets it to the spawn's region, so a character that
+    is despawned and spawned again elsewhere is followed. A `moves` entry for the
+    entity sets it to the entry's region, after the frame's own spawn where one frame
+    holds both. A tombstone of the entity, and a full frame that holds no spawn of it,
+    leave it where it was: the frames have said nothing newer of where the player is.
+    It is `None` until a session's first such spawn, and again from `rejoin`. A world
+    cannot say it, since a region that failed holds no character there.
+  - *`Stop`.* The policy's answer to `Source::Region { own: true }` is `Stop`, and it is
+    asked for in two places, once a frame at most. At a region's second failure, where
+    the region is `own_region` then. And last in every `Client::frame`, where
+    `own_region` is in `Client::out` and the frame has not stopped for it already:
+    this finds a character the frames moved or spawned into a region that is out, and
+    a re-join's full frame that spawns it into one. The frame fails with the client
+    kept and an error of the kind the region's second failure had, which the client
+    keeps with the entry, or for the limit an error of kind `NotFound` that names the
+    limit. `Client::stopped` then says which region and which fault, so a caller tells
+    a failure from the limit by a value. A stopped client runs nothing more:
+    `Client::frame` on it fails again with an error of the same kind, until `rejoin`
+    clears it.
+  - *The request.* `ClientOutput::request` is the one `ResyncRequest` a frame owes,
+    with the tick the prediction world stands at. Its reason is
+    `ResyncReason::AssetFailure` with the store's failure for a `Lookup` fault (row
+    14); `ResyncReason::Divergence { region }` for the other three faults, and for the
+    one more full frame a region out by the limit asks for (row 7); and
+    `ResyncReason::BehindCatchUp` for every resync of the clock. Where a frame has
+    several causes, a region's failure is named before the clock, and the lowest
+    region first: one full frame answers them all, since each region that asked is
+    `Asked` when it is pushed, or out, which that frame does not try.
+  - *The resync a failure makes.* A refusal by the prediction world's sync point
+    resyncs that world at its own tick with the pacer untouched, as step 8 of "The
+    client's frame" does today. It restarts the ring, so that no rollback applies the
+    refused bundle again, and it clears step 5's record of what was reported. The
+    other three faults enter no world and a refusal by the replicated world rolls
+    nothing back: they resync no world. `ClientOutput::resync` is `Some` where the
+    prediction world was resynced, by the clock or by a refusal, and
+    `ClientOutput::request` is `Some` in every such frame, a refusal that puts its
+    region out included (*Every resync of the prediction world has its request*), and
+    in each frame a row asks with the worlds left as they stand (rows 7 and 14).
+  - *A run that failed is not a refusal.* A step that refused a bundle ran. A run of
+    the replicated world that fails with the world kept is `Source::Replicated { kept:
+    true }`, which answers `Resync` as a kept failure of the prediction run does: the
+    next frame's step 1 resyncs the pacer and the prediction world to the clock target,
+    and its request, with `BehindCatchUp`, brings the full frame. The replicated world
+    itself is left as it stands until that frame replaces what it holds.
+  - *Counted once, and across the resync.* A failure is counted once for the try it
+    failed on: after it the region is `Asked` or `Out`, and no row counts a failure
+    there. A refusal a rollback repeats before the resync is step 5's repeat, dropped
+    as today, and a frame that stays queued through a pause and is folded again adds
+    nothing. The count is not that record: no resync clears it, which is what ends the
+    resync a failing region asked for at every full frame.
+  - *Failures the server stamped.* Each `StagedFrame::failures` entry goes into
+    `TickInput::failures` of the step whose hook pops its frame, in both worlds. An
+    asset failure a world takes at step 5 is such a stamp: it is logged and asks for no
+    resync, so step 8's clause for an asset failure goes. A failure of the client's own
+    store is the `Lookup` fault.
+  - *The policy.* A client is built with `ErrorPolicy::MILESTONE_4`. A failed run of
+    the replicated world is `Source::Replicated`, decided as `Source::Prediction` is.
+  - *What crosses threads.* A frame is an `Arc<StagedFrame>` the hold and both inboxes
+    share, with the frames that wait behind a full frame, read and never written. A
+    try's holds are taken, and released, on background tasks that own a clone of the
+    store's handle and nothing of the client; the client keeps a try's task until it
+    returns and never drops one that has not (*A try's task*). What a lookup answers is
+    the store's own `Arc`, which the try keeps with its answer, both worlds share once
+    each has loaded it, and the last of the three to let go frees. Each world's solver
+    pool is its backend's, with its own count of threads that have exited.
+- **The policy's table at milestone 4** is `ErrorPolicy::MILESTONE_4`'s doc and
+  "Errors", above. From the first lane that routes a session's source, every world is
+  built with it: its rows for the sources of milestones 1 and 2 are theirs, unchanged.
+
 **Logging** (architecture sections 19 and 23)
 
 - Everything this crate logs is at target `LOG_TARGET`, `"app"`: the crate's role name, an
@@ -3814,17 +4941,38 @@ game's crates, so the first step an engine type needs adds that registration poi
 
 ## Not in this crate yet
 
-- A reset of a kept region to its cooked state (`Server::forget(region)`), and a reload of
-  a kept region under `Directed` by name rather than by a frame's `loaded` entry: neither
-  is needed by the headless app or the spike. A reset must also drop the binds of the
-  entities it forgets, which the world keeps as it keeps an unloaded entity's, and the
-  ECS has no call for that yet; the same is owed to a region a frame replaces under
-  `Directed` with a state that lacks one of its entities (D142,
-  `docs/verification.md`).
-- The journal's writer, reader and replay driver (`crates/sim/README.md`, "Journal
-  replay"). What the writer takes from a server at a checkpoint is already here:
-  `Server::save_point` for the regions and, through `Loader::binds` over them, the binds
-  (D142).
+- The bodies of the session's surface (D201): each is `todo!()` until its lane, as "The
+  session" names it. Lane `journal`: the writer, the reader and the replay driver, the
+  build script that embeds the boundary build ID, a manifest change of this crate
+  that lane lists, and the check of `cargo xtask` that holds a member's build script
+  to its manifest. Lane `server-net`: `serve` and the frame of a server with clients,
+  `handshake` and `Streamer::state`. Lane `client-worlds`: the replicated world, the
+  hold, a region's tries by the table of *A region's content*, what
+  `ClientOutput::request`, `ready` and `held` carry, and the port of `tests/content.rs`
+  over the real client.
+  Lane `table-hold`, with the two stores it builds `AssetResidency::hold_table` in:
+  the same method of the store `CookedWorld::empty` gives (`stream.rs`), which
+  publishes nothing, so a hold on a table that names a version answers `Failed` with
+  `NotFound` and a hold on an empty table `Ready`.
+- The reset of a kept region to its cooked state, and with it the call `lactose-ecs`
+  would gain to remove a bind: no path of milestone 4 discards a kept record, so
+  neither is built ("The session", *A kept region's reset*; D201).
+- A producer of the cooked data hash a handshake carries: `handshake` takes it as a
+  parameter and no crate computes one. Lane `server-net` names the producer.
+- A reload of a kept region under `Directed` by name rather than by a frame's `loaded`
+  entry: no caller needs one. And the removal of the bind of an entity that a region
+  replaced in one frame under `Directed` held and the replacing bundle lacks: no server
+  path replaces a region with another state ("The session", *A kept region's reset*).
+- A journal whose checkpoint is not a session's start, over a world that holds a
+  joint, and a journal for a `Directed` world: both refused ("The session", *Refused at
+  the start*). The first waits for a restore that steps as the live world does
+  (`docs/verification.md`, the row of the frozen joint); no lane needs the second.
+- A save of a server with clients: `NetServer` gives no path to `Server::save_point`,
+  and the server binary writes no save at milestone 4, so that its next start is a new
+  world (decision 5.8).
+- `Source::Input` and `Response::Refuse`, which an earlier text of "Errors" named: an
+  input is refused in `lactose-net`, and a join's refusal is milestone 5's overload
+  ladder.
 - The reason of a resync in `ClientOutput` (clock or content), so the caller can send
   `ResyncReason::AssetFailure` for a content resync: the spike sends `BehindCatchUp` for
   every resync at milestone 1.

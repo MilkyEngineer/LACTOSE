@@ -253,13 +253,17 @@ impl PinnedTable {
 
     /// A handle to every version of the table, in ascending [`AssetId`] order: the
     /// table's entries one for one, index-only ones included. The slice is closed under
-    /// declared dependencies when the table is one [`AssetCatalog::resolve`] or
-    /// [`AssetResidency::pinned`] gave. This is the region's asset set as the store
-    /// pinned it, for the code outside the boundary that takes a region's assets whole;
-    /// a clone of a handle keeps that version's content alive after the table is dropped.
+    /// declared dependencies when the table is one [`AssetCatalog::resolve`] gave, or one
+    /// [`AssetResidency::pinned`] gave for a hold on a set. For a hold on a table
+    /// ([`AssetResidency::hold_table`]) `pinned` gives the table the hold was given, which
+    /// is closed only where its caller made it so. This is the region's asset set as the
+    /// store pinned it, for the code outside the boundary that takes a region's assets
+    /// whole; a clone of a handle keeps that version's content alive after the table is
+    /// dropped.
     ///
     /// [`AssetCatalog::resolve`]: crate::AssetCatalog::resolve
     /// [`AssetResidency::pinned`]: crate::AssetResidency::pinned
+    /// [`AssetResidency::hold_table`]: crate::AssetResidency::hold_table
     #[must_use]
     pub fn handles(&self) -> &[UntypedHandle] {
         &self.assets

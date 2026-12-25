@@ -864,8 +864,9 @@ Because Cargo resolves features per build, CI dumps `cargo tree -e features` for
 dependencies of each shipped binary, the SOUR test crate among them, and requires them
 identical; every other package whose tests run under SOUR must compile each boundary package
 it shares with them at every version both compile and with the same features; the SOUR test
-crate's dependency set mirrors the server binary; and the resolved feature set is part of the
-boundary build ID.
+crate's dependency set mirrors the server binary; and the manifests and the lock that decide
+the resolved feature set are part of the boundary build ID, which cannot read the set itself
+(D201).
 
 ## 9. Networking
 
@@ -879,10 +880,17 @@ relevance set.
 The handshake carries a protocol hash over the replicated types and the hashed (persistent or
 transient) types only, plus the protocol constants, each type encoded by `reflect`'s canonical
 schema bytes; a type registered on one side only is derived and unreplicated, or the handshake
-refuses (presentation types differ between client and server by design), a boundary build ID (the
-`Cargo.lock` entries, the resolved feature set, and the source hash of boundary crates and of
-every crate built from `vendor/`, since the lock entry of a patched crate names neither a source
-nor a checksum), and the hash of simulation-relevant cooked data. Mismatches refuse connection.
+refuses (presentation types differ between client and server by design), a build value, and the
+hash of simulation-relevant cooked data. The build value is the boundary build ID folded with
+the gravity and the region collision budget the binary builds its worlds with, which decide
+hashed state and travel in no message. The boundary build ID is a hash of `Cargo.lock`, of the
+manifests and toolchain files that decide the resolved feature set and the code generation, and
+of the source of the boundary crates, of `lactose-app`, which orders what they register, of
+every workspace crate one of those is built from and of every crate built from `vendor/`, since
+the lock entry of a workspace crate or a patched one names neither a source nor a checksum. An
+equal ID says those inputs were equal and nothing of a binary's own crate, which is why a
+journal names its game and is replayed by the binary that wrote it (D201). Mismatches refuse
+connection.
 Section 9.7 gives the capacity model.
 
 The transport is the engine's own, over UDP datagrams of at most 1,200 bytes, with a reliable
@@ -1443,7 +1451,12 @@ system. A checkpoint carries the physics snapshot of section 10 as bytes, since 
 holds state the rows do not carry (section 16) and a replay from a checkpoint without it
 hashes equal only until the first contact; a replay from a session's start needs none. It also
 carries the server's binds at the checkpoint, since a checkpoint's regions are the loaded ones
-alone (D142).
+alone (D142). A journal is whole segments of sixty ticks, each written once and each naming the
+checksum of the one before it, and its first holds what a replay builds the world with. A
+recorder refuses a checkpoint that is not a session's start of a world that holds a joint, which
+a restored solver does not step as the live one does (`docs/verification.md`), so a journal of
+such a world starts at the session's start, which restores nothing; a checkpoint carries no
+change stamps either, which `crates/sim/README.md` states with what follows from it (D201).
 
 The server owns the save in multiplayer. Player portability between hosts is an open item.
 

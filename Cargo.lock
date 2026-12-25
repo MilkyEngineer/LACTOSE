@@ -784,6 +784,7 @@ dependencies = [
  "lactose-input-host",
  "lactose-io",
  "lactose-math",
+ "lactose-net",
  "lactose-net-api",
  "lactose-net-host",
  "lactose-persist",

@@ -113,6 +113,12 @@ impl AssetResidency for Nothing {
         HoldId::from_bits(bits).expect("numbered from one")
     }
 
+    /// Not built (D201): lane `table-hold` builds it. A table that names a version fails
+    /// as `NotFound` here, as a set that names an asset does, and an empty one is `Ready`.
+    fn hold_table(&self, _: &VersionTable, _: LoadPriority) -> HoldId {
+        todo!()
+    }
+
     fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>> {
         let set = self.holds().get(&hold.to_bits())?.clone();
         Some(match set.iter().next() {

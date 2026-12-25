@@ -51,6 +51,7 @@ pub mod harness;
 mod hash;
 mod input;
 pub mod journal;
+mod readiness;
 mod region;
 mod schedule;
 mod simulation;
@@ -62,6 +63,7 @@ pub use hash::{Differences, DigestRows, FieldDifference, Hashers, RegionDigest, 
 pub use input::{
     InputApplier, PlayerSample, RegionBundle, SessionApplier, SessionEvent, StagedState, TickInput,
 };
+pub use readiness::{PlayerReadiness, ReadinessChange};
 pub use region::{
     AssetFailureEvent, LoadFailure, RegionAtlas, RegionCell, RegionControl, RegionExport,
     RegionLifecycle, RegionPolicy, RegionRequest, SessionFailure, StreamingAnchor, Within,
@@ -102,4 +104,17 @@ const _: () = {
     send_sync::<RegionUrgency>();
     send_sync::<StreamingTarget>();
     send_sync::<journal::Journal>();
+    // The session surface (D201): a journal's parts cross to the IO pool and to a replay
+    // tool's threads, the reader is driven from a task, and the readiness record is a
+    // service of a world that moves between workers.
+    send_sync::<journal::JournalHeader>();
+    send_sync::<journal::Checkpoint>();
+    send_sync::<journal::SessionState>();
+    send_sync::<journal::JournalFrame>();
+    send_sync::<journal::JournalLoad>();
+    send_sync::<journal::JournalReader>();
+    send_sync::<journal::JournalEnd>();
+    send_sync::<journal::SessionId>();
+    send_sync::<PlayerReadiness>();
+    send_sync::<ReadinessChange>();
 };

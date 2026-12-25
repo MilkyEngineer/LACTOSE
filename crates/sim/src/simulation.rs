@@ -18,6 +18,8 @@ use lactose_reflect::Registry;
 
 use crate::hash::{Hashers, RegionDigest, TypeTable};
 use crate::input::{InputApplier, SessionApplier, StagedState, TickInput};
+use crate::journal::SessionState;
+use crate::readiness::PlayerReadiness;
 use crate::region::{RegionControl, RegionExport, RegionLifecycle, RegionPolicy};
 use crate::schedule::Registration;
 use crate::systems::{NoInputs, NoSessions, NothingStaged, SAVE_COPY};
@@ -125,7 +127,7 @@ impl SimulationBuilder {
     /// On a load these are the binds of the saved world: one for every entity of every
     /// saved region, loaded or kept, that has a predicted origin, read from the regions'
     /// records (`lactose_persist::Loader::binds`); a replay from a checkpoint passes
-    /// [`Journal::binds`](crate::journal::Journal::binds). A save writes an owner as its
+    /// [`Checkpoint::binds`](crate::journal::Checkpoint::binds). A save writes an owner as its
     /// `NetId`, and a load stores the origin key that `NetId` names in the world it loads
     /// into. Without the owner's bind that is the `Net` key, where the world that saved
     /// holds the predicted origin, and the two hash apart until the owner's region loads;
@@ -339,6 +341,9 @@ impl SimulationBuilder {
         world.insert_service(Box::new(LifecycleSlot(RegionLifecycle::new(self.control))));
         world.insert_service(Box::new(TickInputSlot(None)));
         world.insert_service(Box::new(SaveSlot(None)));
+        // Empty until a frame's readiness names a player (`README.md`, "Readiness"): a
+        // service, so it is in no hash, save or snapshot.
+        world.insert_service(Box::new(PlayerReadiness::default()));
 
         for setup in self.setups {
             setup(&mut world)?;
@@ -483,12 +488,44 @@ impl Simulation {
 
     /// The world, for direct access between runs: a snapshot or restore by
     /// `lactose-predict`, [`set_rollback_horizon`](World::set_rollback_horizon), a service
-    /// hook replaced after build, a region created directly by a test. Everything written
-    /// here is an unjournaled edit: `app` never writes simulation state this way, and the
-    /// [`RegionPolicy`] is the one resource it changes here. Removing a resource or service
-    /// a registered system names makes the next run fail with the simulation handed back.
+    /// hook replaced after build, a region created directly by a test or by a replay driver
+    /// from a journal's checkpoint. Everything written here is an unjournaled edit. `app`
+    /// writes simulation state this way in one place: its replay driver rebuilds the
+    /// regions of a journal's checkpoint here before its first step
+    /// ([`Checkpoint`](crate::journal::Checkpoint)), an edit the journal itself holds. The
+    /// [`RegionPolicy`] is the one resource `app` changes here, and never while a journal
+    /// is being written, since no frame carries the change
+    /// ([`JournalHeader::policy`](crate::journal::JournalHeader::policy)). Removing a
+    /// resource or service a registered system names makes the next run fail with the
+    /// simulation handed back.
     pub fn world_mut(&mut self) -> &mut World {
         &mut self.world
+    }
+
+    /// The session state the world holds, as a checkpoint records it: every `ClaimedBy`,
+    /// [`StreamingAnchor`](crate::StreamingAnchor) and
+    /// [`StreamingTarget`](crate::StreamingTarget) row in ascending key order, the
+    /// [`PlayerReadiness`] record, and the lifecycle's held joins and requested regions. Called
+    /// between runs by a journal's recorder; it changes nothing. Not built: lane `journal`.
+    pub fn session_state(&mut self) -> SessionState {
+        todo!()
+    }
+
+    /// Restores the session state a checkpoint recorded, once, after the checkpoint's
+    /// regions are loaded and before the first step: writes `ClaimedBy`, `StreamingAnchor`
+    /// and `StreamingTarget` on the rows `state` names, replaces the [`PlayerReadiness`] record,
+    /// and hands the held joins and requested regions to
+    /// [`RegionLifecycle::restore_session_state`]. Like a write through `world_mut`, it is
+    /// not journaled. Fails with `NotFound`, having written nothing, if a row `state` names
+    /// is not in the world; state that contradicts the world otherwise (a requested region
+    /// that is loaded, a held join outside the atlas) is not checked. On a world that is
+    /// not `Server` it fails with `Unsupported`. Not built: lane `journal`.
+    #[allow(
+        unused_variables,
+        reason = "facade: todo!() until lane `journal` builds it, which removes this"
+    )]
+    pub fn restore_session(&mut self, state: &SessionState) -> Result<()> {
+        todo!()
     }
 
     /// The per-type hashers of this simulation's types.

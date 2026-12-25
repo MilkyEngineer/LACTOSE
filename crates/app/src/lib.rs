@@ -28,6 +28,9 @@ mod client;
 mod crash;
 mod game;
 mod headless;
+mod hold;
+mod journal;
+mod net_server;
 mod policy;
 mod runtime;
 mod save;
@@ -40,6 +43,15 @@ pub use client::{Client, ClientError, ClientFrame, ClientOutput, build_client};
 pub use crash::install_crash_hook;
 pub use game::{CrateRegistration, Game};
 pub use headless::{Headless, HeadlessConfig, RunReport};
+pub use hold::{HOLD_LIMIT, RegionFault, RegionOut};
+pub use journal::{
+    JournalConfig, JournalRead, JournalStart, JournalState, JournalStop, MAX_WAITING_SEGMENTS,
+    Replay, ReplayMismatch, ReplayReport, boundary_build_id, handshake, read_journal, replay,
+};
+pub use net_server::{
+    DOCUMENT_DELAY_TICKS, NetFrame, NetOutput, NetPace, NetServer, NetServerConfig, NetServerError,
+    NetStats, NetStop, RequestState, Seat, serve,
+};
 pub use policy::{ErrorPolicy, LOG_TARGET, Response, Source};
 pub use runtime::{CATCH_UP_CAP, LOG_RETENTION, TICK_PERIOD, Workers, start_executor};
 pub use save::{SaveEncode, SavedWorld, load};
@@ -170,4 +182,44 @@ const _: () = {
     // long enough for a recorded session's loads, and short enough that a load which
     // never ends fails with its region named before a test runner gives up on the process.
     assert!(SETTLE_LIMIT.as_secs() == 60 && SETTLE_LIMIT.as_nanos() > TICK_PERIOD.as_nanos());
+
+    // The session (D201). A server with clients is owned by the timer root's task as a
+    // `Server` is, and so are its run futures and its output; its failure converts into
+    // `lactose_core::Error` as a server's does. A journal's futures move with the task
+    // that awaits them, and the one that reads borrows nothing, so a tool may spawn it.
+    // The configurations, a seat, the states and a replay's report are plain data; a
+    // configuration of a server with clients is copied into the task that builds it.
+    send::<NetServer>();
+    send::<NetFrame<'_>>();
+    send::<NetStop<'_>>();
+    send::<NetOutput>();
+    send::<NetServerError>();
+    send::<JournalStart<'_>>();
+    send::<JournalStop<'_>>();
+    moved::<JournalRead>();
+    send::<Replay<'_>>();
+    send_sync::<JournalConfig>();
+    copy::<NetServerConfig>();
+    copy::<NetPace>();
+    copy::<NetStats>();
+    copy::<Seat>();
+    copy::<RequestState>();
+    copy::<JournalState>();
+    copy::<ReplayReport>();
+    copy::<ReplayMismatch>();
+    copy::<RegionFault>();
+    copy::<RegionOut>();
+    // A hold ends before a transport gives its client up, and lasts longer than a frame;
+    // a recorded document is handed over in a later tick than its cut, so the diff has a
+    // tick at the least to run in.
+    assert!(HOLD_LIMIT.as_secs() == 5 && HOLD_LIMIT.as_nanos() > TICK_PERIOD.as_nanos());
+    assert!(HOLD_LIMIT.as_nanos() < lactose_net_host::transport::CONNECTION_TIMEOUT.as_nanos());
+    assert!(DOCUMENT_DELAY_TICKS >= 1);
+    // A journal's writer gives a disk up when the full segments that wait hold the ticks
+    // of as long as the transport lets a silent client stay: the most segments whose ticks
+    // fit in that time.
+    let segment = lactose_sim::journal::SEGMENT_TICKS as u128 * TICK_PERIOD.as_nanos();
+    let timeout = lactose_net_host::transport::CONNECTION_TIMEOUT.as_nanos();
+    assert!(MAX_WAITING_SEGMENTS as u128 * segment <= timeout);
+    assert!((MAX_WAITING_SEGMENTS as u128 + 1) * segment > timeout);
 };

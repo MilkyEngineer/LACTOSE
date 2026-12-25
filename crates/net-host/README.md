@@ -532,8 +532,8 @@ and changes nothing the crate ships.
     beside the `Relevant`, and a store that answers at once loads in the step that pops
     both, before the hook applies the tombstone; and two documents of different stamps
     place one entity, a full frame's that the client holds back for its store and a later
-    region's that the entity moved into meanwhile. Each costs one resync and counts
-    nothing against a region (milestone 4's plan, decision 5.2).
+    region's that the entity moved into meanwhile. Each costs one resync, and a client
+    counts it as any refusal (D201; `crates/app/README.md`, *Every refusal counts*).
   - A step that pops several frames applies an entry of an earlier one after the step's
     loads. `crates/net-api/README.md`, "A step that pops several frames", states the rule
     that keeps such an entry from raising a ghost or overwriting what a newer document

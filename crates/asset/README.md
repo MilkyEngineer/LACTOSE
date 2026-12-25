@@ -26,6 +26,11 @@ replace), `crates/task/README.md` (tasks, `block_on`, shutdown), `crates/bundle/
 (the baseline) and `crates/core/README.md` (errors, `AllocTag`) are the contracts this
 crate builds on and never restates.
 
+**`AssetResidency::hold_table` (D201) is not built here:** its body is `todo!()` until lane
+`table-hold` builds it, as one step under the store's lock, with the own loads of a hold on
+a table published beside those of a hold on a set
+(`crates/asset-api/README.md`, "Residency", *A hold on a table*).
+
 **Residency (D173).** `Store` is a `lactose_asset_api::AssetResidency` and has
 `Store::retire`; "Residency" below states what they add, and the table at its end names
 the tests that prove it.
@@ -189,9 +194,10 @@ is this crate's (D136), written by `PackBuilder` alone and read by `Store::mount
 - An asset is **followed by a request** once its newest version has been asked for by
   `request_newest`, or as a declared dependency of a load a request accepted or claimed,
   and stays so until the last handle to the store is dropped. It is **followed by a
-  hold** while a live hold names it or reaches it as a dependency, and an asset a hold
-  alone follows stops being followed at the release. It is **followed** if either is
-  so.
+  hold** while a live hold on a set names it or reaches it as a dependency, and an asset
+  a hold alone follows stops being followed at the release. A hold on a table
+  (`hold_table`) follows nothing, neither the assets its table names nor what their
+  versions declare. It is **followed** if either is so.
 - The **newest failure** of an asset is what `newest` answers with while the asset has no
   current version; "Lookups" below says when it is recorded.
 
@@ -669,8 +675,13 @@ region's set reaching a renderer and leaving it". This section states what this 
 adds, and a dependent crate may rely on every sentence of it.
 
 **Following, with holds.** An asset is followed by a request for the store's life, as
-above, and by a hold for as long as the hold is live and names it or reaches it as a
-dependency. The mount rule of "Hot reload" asks again for what is followed in either way;
+above, and by a hold on a set for as long as the hold is live and names it or reaches it
+as a dependency. A hold on a table follows nothing, neither its entries nor what they
+declare, so no mount and no retirement asks for a version on its account
+(`crates/asset-api/README.md`, "Residency", *What it does not follow*). The mount rule is
+this store's own, which the conformance suite does not run, so the test of that sentence
+is this crate's and lane `table-hold` writes it. The mount rule of "Hot reload" asks
+again for what is followed in either way;
 it asks at `LoadPriority::default()`, and the load it accepts is wanted at the highest
 priority among the claims and holds that reach it, through a current version's dependencies
 as through a load's. A load in flight when a mount or a retirement

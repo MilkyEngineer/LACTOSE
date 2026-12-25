@@ -44,7 +44,9 @@ pub struct CrateRegistration {
 /// (`README.md`, "Registration").
 #[derive(Clone, Copy, Debug)]
 pub struct Game {
-    /// For the log.
+    /// For the log, and a journal's word for which game recorded it: the xxh64, seed zero,
+    /// of these bytes is `JournalHeader::game`, which a replay compares (D201). So two
+    /// games one binary holds have two names, and a name is not reused for other rules.
     pub name: &'static str,
     /// The game crates, in call order. At milestone 5 `game-sim`, `game-ai` and
     /// `game-content`; until then `game-sim`'s sketch game, which the headless binary runs,

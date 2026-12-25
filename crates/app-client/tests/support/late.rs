@@ -76,6 +76,10 @@ impl AssetResidency for Late {
         self.inner.hold(set, priority)
     }
 
+    fn hold_table(&self, table: &VersionTable, priority: LoadPriority) -> HoldId {
+        self.inner.hold_table(table, priority)
+    }
+
     fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>> {
         let answer = self.inner.pinned(hold);
         let mut state = lock(&self.state);

@@ -1273,7 +1273,7 @@ impl Side {
         self.queued_none();
         match policy.decide(Source::Render, &error) {
             Response::Stop => Err(error),
-            Response::Log | Response::Resync => Ok(Rendered::Torn),
+            Response::Log | Response::Resync | Response::Disconnect => Ok(Rendered::Torn),
         }
     }
 
@@ -1297,7 +1297,7 @@ impl Side {
                 self.below = false;
                 match policy.decide(Source::Render, &error) {
                     Response::Stop => Err(error),
-                    Response::Log | Response::Resync => Ok(()),
+                    Response::Log | Response::Resync | Response::Disconnect => Ok(()),
                 }
             }
         };

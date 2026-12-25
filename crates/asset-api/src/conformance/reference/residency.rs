@@ -9,7 +9,7 @@ use crate::handle::PinnedTable;
 use crate::id::AssetId;
 use crate::residency::{AssetResidency, HoldId, ResidencyStats};
 use crate::store::Readiness;
-use crate::version::{AssetSet, AssetVersion};
+use crate::version::{AssetSet, AssetVersion, VersionTable};
 
 impl AssetResidency for ReferenceStore {
     fn hold(&self, set: &AssetSet, priority: LoadPriority) -> HoldId {
@@ -17,6 +17,11 @@ impl AssetResidency for ReferenceStore {
         let hold = state.hold(set, priority);
         state.finish_step();
         hold
+    }
+
+    /// Not built (D201): lane `table-hold` builds it with the suite's checks of it.
+    fn hold_table(&self, _: &VersionTable, _: LoadPriority) -> HoldId {
+        todo!()
     }
 
     fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>> {

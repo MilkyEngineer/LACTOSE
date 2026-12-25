@@ -857,6 +857,10 @@ impl AssetResidency for Contract {
         HoldId::from_bits(name).expect("counted from one")
     }
 
+    fn hold_table(&self, _table: &VersionTable, _priority: LoadPriority) -> HoldId {
+        unimplemented!("the sketch's consumers hold sets alone")
+    }
+
     fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>> {
         let set = self.state().holds.get(&hold.to_bits())?.clone();
         Some(match self.resolve(&set) {

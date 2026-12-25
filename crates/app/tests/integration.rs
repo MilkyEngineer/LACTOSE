@@ -17,12 +17,14 @@
 mod protocol;
 
 mod characters;
+mod content;
 mod cost;
 mod cycle;
 mod frame;
 mod headless;
 mod packed;
 mod schema_record;
+mod session;
 mod shown;
 mod spike;
 mod stream;
