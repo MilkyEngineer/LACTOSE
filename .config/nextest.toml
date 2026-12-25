@@ -13,6 +13,13 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 filter = 'test(/^spike::ten_minutes_/)'
 slow-timeout = { period = "60s", terminate-after = 10 }
 
+# The two short joins beside those lists, which every push runs: 5 s and less in the dev
+# profile at a load average of 18 on an M1, 14 s at 40, so they keep the default's five periods.
+# Before the lists' own, since the first that names a test holds.
+[[profile.default.overrides]]
+filter = 'test(/^spike::departure::order::traversal_joined_.*_in_short$/)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # The lists of the order of a pair (`crates/app/tests/spike/departure/order.rs`), eight runs of
 # ten minutes of ticks to a test in release: 375 to 856 s each with four of them run together,
 # at load averages of 20 to 55 on an M1. That is one run and no timing measurement. Thirty

@@ -1,14 +1,18 @@
 //! The lists the order of a pair is read on (D203): the traversal of the terrain by a client
 //! that joins or resyncs somewhere on the route, ten minutes from there on, drawn from one seed
 //! before the first of them was run. The numbers are the list's own; its runs 104 to 111 had the
-//! character stand against a box and are not here, and 136 to 143 are the same joins past boxes
-//! it gets by.
+//! character stand against a box and are not here, 136 to 143 are the same joins past boxes it
+//! gets by, and 144 to 151 are those once more with the boxes `Fixed` bodies.
 //!
 //! The lists on the bare ground at full pace are held to milestone 4's bound, fewer than ten
 //! corrections in ten minutes, and so are those of a changing pace and of a drifting clock
 //! without a stall. The others, a stall, a slow walk, a join pressed along boxes that stand and
 //! crates that are pushed, are held to the counts this build gives, so that a change of one is
 //! seen: they are recorded, not met. The counts are of the seeds, not of how fast a machine runs.
+//!
+//! Only someone who runs the lists sees it. No workflow runs this package's ignored tests, so
+//! they are run by hand, after a change of the vendored solver or of what orders a pair, and
+//! have been run on macOS alone. What every push runs is the two short tests at the end.
 //!
 //! A run takes some twenty seconds in release. `crates/app/tests/spike/departure.rs` says how to
 //! run them.
@@ -126,7 +130,7 @@ const PACES: [(u32, u32); 8] = [
     (135, 14_221),
 ];
 
-/// Runs 136 to 143: the seed of the boxes' keys, and the join.
+/// Runs 136 to 143, and 144 to 151: the seed of the boxes' keys, and the join.
 const STATICS: [(u64, u32); 8] = [
     (3_111_731_270, 14_040),
     (4_136_799_486, 6_527),
@@ -191,6 +195,10 @@ fn run_number(number: usize) -> Run {
         136..144 => {
             let (seed, join) = STATICS[number - 136];
             ("statics", joined(join, Way { beside: Beside::Statics(seed), ..way }))
+        }
+        144..152 => {
+            let (seed, join) = STATICS[number - 144];
+            ("fixed", joined(join, Way { beside: Beside::Fixed(seed), ..way }))
         }
         _ => panic!("no run {number}"),
     };
@@ -264,6 +272,9 @@ fn recorded(numbers: impl Iterator<Item = usize>, expected: [usize; 8]) {
     assert_eq!(counts, expected);
 }
 
+/// The corrections along the boxes, the same whether a box is a `Fixed` body or a collider alone.
+const ALONG_BOXES: [usize; 8] = [24, 3, 50, 36, 2, 1, 33, 38];
+
 macro_rules! lists {
     ($($(#[$doc:meta])* $name:ident: $check:expr;)*) => {
         $(
@@ -294,7 +305,8 @@ lists! {
     pushing_crates: recorded(112..120, [1, 1, 50, 19, 6, 6, 132, 64]);
     at_a_metre_a_second: recorded(120..128, [25, 20, 26, 4, 16, 8, 9, 1]);
     at_a_changing_pace: held(128..136);
-    along_boxes_that_stand: recorded(136..144, [24, 3, 50, 36, 2, 1, 33, 38]);
+    along_boxes_that_stand: recorded(136..144, ALONG_BOXES);
+    along_boxes_with_a_fixed_body: recorded(144..152, ALONG_BOXES);
 }
 
 /// The slow walk's joins at half of the pace, two metres a second: between the quarter, which is
@@ -350,4 +362,28 @@ fn traversal_joined_past_a_border_in_short() {
     let ticks: Vec<u32> = outcome.mismatches.iter().map(|tick| tick.0).collect();
     assert!(outcome.resyncs.is_empty());
     assert!(ticks.len() < 3, "corrected at {ticks:?}");
+}
+
+/// The short join along the boxes, and its last tick.
+const SHORT_ALONG_BOXES: (u32, u32) = (301, 1_000);
+
+/// The short form of the pressed joins, on every push, with the boxes `Fixed` bodies and with
+/// them colliders alone: what stands is first in a pair on both ends, claimed or not, so the
+/// two are corrected at the same ticks. A client that takes a `Fixed` body no claim holds for a
+/// kinematic one orders its pairs by key, which the server does not, and is corrected ten times
+/// and more.
+#[test]
+fn traversal_joined_along_fixed_boxes_in_short() {
+    let (seed, _) = STATICS[0];
+    let corrected = |beside| {
+        let way = Way { beside, ..Way::PLAIN };
+        let (join, last) = SHORT_ALONG_BOXES;
+        let probe = Probed { join, way, ..Probed::of(Scene::Traversal, last) };
+        let (_, outcome, _) = probed(&probe);
+        assert!(outcome.resyncs.is_empty());
+        outcome.mismatches.iter().map(|tick| tick.0).collect::<Vec<u32>>()
+    };
+    let fixed = corrected(Beside::Fixed(seed));
+    assert!(fixed.len() < 3, "corrected at {fixed:?}");
+    assert_eq!(fixed, corrected(Beside::Statics(seed)));
 }

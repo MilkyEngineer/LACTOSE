@@ -178,12 +178,16 @@ impl SessionApplier for OnTerrain {
                 world.despawn(key)?;
             }
         }
-        match terrain::way().beside {
+        let beside = terrain::way().beside;
+        match beside {
             Beside::Nothing => {}
-            Beside::Statics(seed) => {
+            Beside::Statics(seed) | Beside::Fixed(seed) => {
                 for (index, (at, half)) in (0..).zip(terrain::boxes()) {
-                    let row = (at, Collider::new(Shape::cuboid(half)));
-                    world.spawn(beside_key(index, seed), REGION, row)?;
+                    let key = beside_key(index, seed);
+                    world.spawn(key, REGION, (at, Collider::new(Shape::cuboid(half))))?;
+                    if matches!(beside, Beside::Fixed(_)) {
+                        world.insert(key, RigidBody::fixed())?;
+                    }
                 }
             }
             Beside::Crates(seed) => {
@@ -453,7 +457,7 @@ fn probed(probe: &Probed) -> (Plan, Outcome, Looked) {
         }
         (Scene::Traversal, _) => match probe.way.beside {
             Beside::Crates(_) => &WATCHED_PUSHED,
-            Beside::Nothing | Beside::Statics(_) => &WATCHED_TERRAIN,
+            Beside::Nothing | Beside::Statics(_) | Beside::Fixed(_) => &WATCHED_TERRAIN,
         },
         (Scene::Kinematic, _) => &WATCHED_KINEMATIC,
         (Scene::Claim, _) => &WATCHED_CRATES,

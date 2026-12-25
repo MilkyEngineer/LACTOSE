@@ -53,8 +53,10 @@ pub(super) struct Way {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Beside {
     Nothing,
-    /// The boxes of [`boxes`], which stand.
+    /// The boxes of [`boxes`], which stand: a collider each and no more.
     Statics(u64),
+    /// The same with a `RigidBody` each that is `Fixed`.
+    Fixed(u64),
     /// Three crates the character pushes, its player's by claim.
     Crates(u64),
 }
