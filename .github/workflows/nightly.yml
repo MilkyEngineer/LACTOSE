@@ -70,6 +70,14 @@ jobs:
           - name: net-host
             key: net-host
             args: '-p lactose-net-host --test integration -- interpolation::'
+          # The network thread of lactose-net: its stop flag and the slot its half comes back
+          # through, the half's mailbox and the loopback's queues, under four seeds; and beside
+          # them its handshake, caps, impaired link and parser, on one thread each. A test that
+          # opens a socket is ignored under Miri, which has none.
+          - name: net
+            key: net
+            args: -p lactose-net
+            miriflags: -Zmiri-many-seeds=0..4
           # The null RHI backend's threads: its races, its drops that wait for a pending submit
           # and its wakes. As one job it took 24 minutes on a loaded M1, too near the timeout on
           # a runner of unknown speed, so it runs in four: the suite's cases, which take most

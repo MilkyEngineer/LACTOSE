@@ -357,7 +357,7 @@ mod tests {
         // group.
         let last = "        if: matrix.os != 'windows-latest' && matrix.group == 'base'\n        \
                     run: cargo nextest run -p lactose-math -p lactose-input -p lactose-input-host \
-                    --release --locked\n";
+                    -p lactose-net --release --locked\n";
         let physics_on_hold = "    continue-on-error: ${{ matrix.group == 'physics' }}\n";
         let cases = [
             ("the matrix drops a group", edited("group: [base, physics]", "group: [base]")),

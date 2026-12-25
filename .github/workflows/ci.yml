@@ -59,6 +59,7 @@ env:
 #   (clippy 0.3, the test step 3.1 to 4.0, the release golden vectors 1.0 to 1.6; it links with
 #   lld) and 4.0 to 8.4 on macOS (the test step 4.9 to 5.4, the release golden vectors 1.6 to
 #   2.1, clippy 0.5 to 0.6).
+#   Every figure of a release step here is from before lactose-net's tests joined it.
 # - policy, 0.5 to 0.6: building the CI driver 0.1, the checks under 0.1 each.
 # A job that passes 10 of its 15 warm is the signal to split it, before a cold run times out.
 #
@@ -154,14 +155,16 @@ jobs:
           | test(=measure::tests::the_classes_agree_with_the_topology)
           | test(=measure::tests::the_apple_numbering_is_the_device_trees)
           | test(=platform::tests::detected_topology_is_usable)'
-      # Release codegen differs from debug; the golden table must hold in both. It runs with
-      # the group that holds the three packages. Windows runs it in the windows-lint-release
-      # job.
-      - name: Math golden vectors (release)
+      # Release codegen differs from debug; the golden table must hold in both, and so must
+      # what lactose-net's parser refuses, where an overflow wraps in release and panics in
+      # debug. It runs with the group that holds the four packages. Windows runs it in the
+      # windows-lint-release job.
+      - name: Golden vectors and the network's tests (release)
         if: matrix.os != 'windows-latest' && matrix.group == 'base'
-        run: cargo nextest run -p lactose-math -p lactose-input -p lactose-input-host --release --locked
+        run: cargo nextest run -p lactose-math -p lactose-input -p lactose-input-host -p lactose-net --release --locked
 
-  # Clippy and the release golden vectors for Windows, beside the Windows debug test build.
+  # Clippy, the release golden vectors and lactose-net's tests in release for Windows, beside
+  # the Windows debug test build.
   # Windows clippy matters on its own: cfg-gated code (the executor's core-type query, thread
   # classes) differs from the other two platforms. This job's cache is
   # `v0-rust-windows-lint-release-...` and the check jobs' `v0-rust-<group>-check-...`, so none
@@ -182,9 +185,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Runs even if clippy found something, so one run reports both.
-      - name: Math golden vectors (release)
+      - name: Golden vectors and the network's tests (release)
         if: success() || failure()
-        run: cargo nextest run -p lactose-math -p lactose-input -p lactose-input-host --release --locked
+        run: cargo nextest run -p lactose-math -p lactose-input -p lactose-input-host -p lactose-net --release --locked
 
   # The rules that are facts about manifests and files: crate-tiers.toml, the boundary's
   # static checks, the feature trees and cargo-deny. Each step runs even if an earlier one
