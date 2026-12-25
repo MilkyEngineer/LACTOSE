@@ -251,14 +251,19 @@ pub trait AssetResidency: AssetCatalog {
     /// hold never fails: what cannot be loaded is a failure value in the answers. A hold
     /// on an empty table keeps nothing and is still a hold.
     ///
-    /// The hold has no set and follows nothing. Its table is the one it was given for as
-    /// long as it is live. A change of the index renames none of its entries' loads and
-    /// has the store ask for nothing again on its account, and the ask at a step's end
+    /// The hold has no set and follows nothing, neither the assets its table names nor
+    /// what their versions declare: a store that asks again for what it follows when its
+    /// index changes asks for nothing on its account. Its table is the one it was given
+    /// for as long as it is live. A change of the index renames none of its entries' loads
+    /// and has the store ask for nothing again on its account, and the ask at a step's end
     /// ([`AssetResidency::hold`]) is never made for it: it reaches and lacks nothing. The
     /// dependencies of its loads follow the index, as those of every wanted load do, and
     /// a dependency is kept by a version that is current alone. So a caller that needs a
     /// dependency at an exact version, whatever the index names, has it in the table, as a
-    /// table [`AssetCatalog::resolve`] gave has.
+    /// table [`AssetCatalog::resolve`] gave has. And a load of an entry waits for what the
+    /// entry declares at the versions the index names, so it can fail for a version the
+    /// table does not name while the one it names is resident (`README.md`, "Residency",
+    /// *What a table hold does not pin*).
     ///
     /// A second hold on the same table asks again, and retries what failed. The first can
     /// then be released with nothing unloaded or cancelled that the second keeps or wants,

@@ -444,8 +444,9 @@ that does not declare all it did ("What holds each rule" names the check).
 
 **A hold on a table (D201).** `hold_table(table, priority)` takes a hold on exact versions
 and returns its name. It is for a caller that is given a region's table and lets the region
-go again, which a client is: its server names the versions, and nothing it shows may follow
-its own index.
+go again, which a client is: its server names the versions, and no version it shows may be
+one its own index chose. What the store's index still decides for such a hold is a limit
+(*What a table hold does not pin*, below).
 
 - *Its step.* In one step, for every entry of the table in ascending `AssetId` order, it
   does what `request` of the entry does at the hold's priority, the retry of a version that
@@ -461,9 +462,24 @@ its own index.
   current version of everything its set reached.
 - *What it does not follow.* It has no set, so it reaches nothing and lacks nothing: the ask
   at a step's end is never made on its account, a change of the index renames none of its
-  entries' loads, and the store asks for nothing again for it ("Renaming"). The table it
+  entries' loads, and the store asks for nothing again for it ("Renaming"). It follows
+  nothing, neither the assets its table names nor what their versions declare: a store
+  that asks again for what it follows when its index changes, as `lactose-asset` does at
+  a mount and at a retirement, asks for nothing on a table hold's account. The table it
   was given is its table for as long as it is live. The dependencies of its loads follow
   the index, as those of every wanted load do.
+- *What a table hold does not pin.* The versions its loads wait for. A load of an entry
+  waits for what the entry's version declares at the versions the store's own index
+  names, as every load does, and not at the versions the table names for those assets. So
+  with a table of A at version 1 and D at version 1, where A declares D and the index
+  names D at version 2, a failure of D at version 2, a budget's refusal among them, fails
+  the load of A at version 1 while D at version 1 is resident and kept, and a hold taken
+  to retry fails the same way for as long as the index names that version. The limit is
+  of loads: an entry that is published already is kept as it is. It needs the store's
+  index to name, for something an entry declares, another version than the table does. A
+  client's cooked data are its server's at the handshake (`crates/app/README.md`, "The
+  session"), so it is first met where a program mounts a pack after its start, which none
+  does before milestone 5.
 - *Its own loads.* A load is the hold's **own** when, at the end of the step that took the
   hold, it was in flight as the load of a version the table names, whether that step
   accepted it or found it in flight. The load that renews one of its own is its own in that
@@ -694,7 +710,9 @@ passes between them is this crate's `UntypedHandle`.
    to retry, until the retry ends ("Residency", *A hold's own loads*). When a `Failed` is
    acted on is the driver's rule (`crates/app/README.md`, "Streaming", *Failures*).
 3. `PinnedTable::handles()` is that set as a slice, in ascending `AssetId` order, one handle
-   for each entry of the table and closed under declared dependencies. It is what
+   for each entry of the table and closed under declared dependencies, as the table of a
+   hold on a set is; the table of a hold on a table is the one its caller gave, closed
+   only where the caller made it so. It is what
    `RegionArrival { region, assets }` borrows for `Renderer::admit`. The renderer clones the
    handles it means to keep. A refused admission is that region's alone: the driver keeps
    the `PinnedTable` it was given and offers the region again in a later frame, and the
