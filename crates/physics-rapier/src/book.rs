@@ -93,6 +93,14 @@ impl Desc {
         }
     }
 
+    /// Whether the body stands, for the order of its collider's pairs (`README.md`, "The order
+    /// of a pair"): a collider alone or a fixed body, by the row. A frozen body does not, since
+    /// it thaws, nor a kinematic one, since the same body is dynamic on the server and
+    /// kinematic on a client that does not predict it.
+    pub(crate) fn stands(&self) -> bool {
+        self.body.is_none_or(|Plain(body)| body.body_type == BodyType::Fixed)
+    }
+
     /// The mass the body is given, as [`MassPlan`].
     pub(crate) fn mass_plan(&self) -> MassPlan {
         let mass = self.body.map(|Plain(body)| body.mass);

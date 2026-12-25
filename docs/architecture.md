@@ -983,9 +983,11 @@ leaves the owner's machines.
   there, and a prediction world holds at most 64 fixed colliders and proxies together as
   rows (section 10).
   In the prediction world a proxy with a `RigidBody` is a kinematic body moved along its
-  per-tick history kept in the snapshot ring rather than teleporting, whatever its declared
-  type, and becomes its declared type when the player claims it; a `Collider`-only row is a
-  fixed collider in every world, so a replicated entity that moves carries a `RigidBody`.
+  per-tick history kept in the snapshot ring rather than teleporting, unless its declared type
+  is `Fixed`, and becomes its declared type when the player claims it; a `Fixed` row is fixed
+  in every world, claimed or not, and placed where its `Transform` says (D203), and a
+  `Collider`-only row is a fixed collider in every world, so a replicated entity that moves
+  carries a `RigidBody` that is not `Fixed`.
   Predicted entities collide with static geometry, other predicted entities and proxies, are
   pushed by proxies and never push them, and a predicted interaction with a proxy is
   presented tentatively until confirmed.
@@ -1477,12 +1479,28 @@ contact, by rounding for a body on static geometry and by whole outcomes for bod
 with each other, and a client's solver reaches such a state after a correction, a claim of a
 body in contact and a rebuild. The backend's results are also a function of the world's row
 history (D119): with one awake island and world-wide constraint order, far-away awake bodies
-and freed arena slots can change a body's bits in a large contact graph (a 150-body pile;
-nothing in scenes of a few or fifty bodies). Bit equality therefore holds between two worlds
+can change a body's bits in a large contact graph (a 150-body pile; nothing in scenes of a few
+or fifty bodies), and so can the bodies a world has held and removed, though no longer by the
+order of a new pair (below). Bit equality therefore holds between two worlds
 only when their row histories and solver states are identical, the server and its replay or a
-run and its re-simulation, never the server and a client's prediction world. The backend does
+run and its re-simulation, never the server and a client's prediction world. One cache no
+snapshot carries breaks it today: a world restored on the tick after a jointed body is frozen
+steps apart in the last bits (`docs/verification.md`). The backend does
 not canonicalise per island: the pinned Rapier cannot, and no solve order carries the solver
-state across. The difference is kept out of the comparison instead (section 9.4). An empty
+state across. One part of that history is taken out (D203): a pair of colliders is ordered by
+key, what stands first, and never by its colliders' places in the backend's arenas, by a patch
+of the pinned Rapier (section 8.2) and the key the adapter writes on each collider. What
+stands is a collider with no body, a region's collision and a fixed body's. A body in a
+`Frozen` region does not stand: the order goes by its row and not by the solver's type of it,
+since it moves again. A contact on what stands is then remembered in that collider's frame on
+every end, and at the netcode spike's four metres a second, 6.7 centimetres a tick against the
+two within which the backend keeps a contact's memory, one correction leaves the two ends
+inside the tolerance, and not equal. A contact that outlives a tick, under a slow or a resting
+body or between two that move, keeps its memory on each end, and no correction gives it back;
+at two metres a second, 3.3 centimetres a tick, some runs still need ten corrections or more.
+A body whose row says `Fixed` stands on every end, claimed or not. A kinematic body is ordered
+by key, and a body changed between fixed and dynamic keeps its pairs' order until they part.
+That difference is kept out of the comparison instead (section 9.4). An empty
 solver is a fresh solver: `physics-api` keeps the bytes the backend wrote at setup; a sync
 whose structural log since its last pass, the pending entries a restore carried included,
 despawned every body the solver held removes them all, restores those bytes and creates from

@@ -12,8 +12,10 @@
 //! `cargo test --release -p lactose-app --test integration -- --ignored --exact --nocapture
 //! spike::departure::<name>`.
 
-use super::solver::{self, End, Levers, Rebuild, Touch, watch};
-use super::terrain::Anchor;
+mod order;
+
+use super::solver::{self, End, Levers, Touch, watch};
+use super::terrain::{Anchor, Beside, Way};
 use super::*;
 
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -90,9 +92,11 @@ static SPIKE_WANDER: CrateRegistration = CrateRegistration {
     migrations: None,
 };
 
-/// Steers the character as the spike does, and neither puts it back at home nor hops.
+/// Steers the character as the spike does, never puts it back at home, and hops when the run's
+/// way says so.
 #[system(name = "spike::traverse", worlds = [server, prediction])]
 fn traverse(
+    ctx: Ctx,
     dt: Res<TickDelta>,
     input: &PlayerInput,
     body: &RigidBody,
@@ -100,7 +104,43 @@ fn traverse(
     transform: Mut<Transform>,
     velocity: Mut<Velocity>,
 ) {
+    let mut hop = hop;
+    let every = terrain::way().hop;
+    if every != 0 && ctx.tick().0.is_multiple_of(every) {
+        hop.set_if_neq(Hop(HOP_PENDING));
+    }
     walk(*dt, input, body, hop, transform, velocity);
+}
+
+/// The crates of [`Beside::Crates`].
+const PUSHED: u32 = 3;
+
+/// The key of box or crate `index` beside the route.
+fn beside_key(index: u32, seed: u64) -> StableKey {
+    StableKey::Net(NetId::cooked(xxh64(&index.to_le_bytes(), seed)))
+}
+
+/// Where crate `index` is dropped ahead of a character at `from`: one behind the other on its
+/// line, and the second and third a little aside of it.
+fn ahead(index: u32, from: &Transform) -> Transform {
+    let aside = scalar([0.0, 0.25, -0.2][index as usize]);
+    let far = scalar(3.0) + scalar(1.1) * Scalar::from_u32(index);
+    let local = Vec3::new(aside, Scalar::ONE, -far);
+    Transform::new(from.translation + from.rotation * local, from.rotation)
+}
+
+/// Every cycle's first tick drops the crates again ahead of the character, on both ends.
+#[system(name = "spike::drop_again", worlds = [server, prediction], after = traverse,
+    writes = [Transform, Velocity])]
+fn drop_again(ctx: Ctx, _: &Hop, transform: &Transform, commands: Commands) {
+    if let Beside::Crates(seed) = terrain::way().beside
+        && ctx.tick().0.is_multiple_of(CYCLE)
+    {
+        for index in 0..PUSHED {
+            commands.set(beside_key(index, seed), ahead(index, transform));
+            commands.set(beside_key(index, seed), Velocity::ZERO);
+        }
+    }
 }
 
 static SPIKE_TRAVERSE: CrateRegistration = CrateRegistration {
@@ -113,7 +153,18 @@ static SPIKE_TRAVERSE: CrateRegistration = CrateRegistration {
     migrations: None,
 };
 
-/// The arena's character alone, at the start of the route: the ground is the solver's.
+static SPIKE_PUSH: CrateRegistration = CrateRegistration {
+    name: "spike",
+    types: register_types,
+    setup: None,
+    systems: |registration| {
+        registration.stage(Stage::Simulation).add(&TRAVERSE).add(&DROP_AGAIN);
+    },
+    migrations: None,
+};
+
+/// The arena's character at the start of the route, with what the run has beside it: the ground
+/// is the solver's.
 struct OnTerrain(Arena);
 
 impl SessionApplier for OnTerrain {
@@ -125,6 +176,32 @@ impl SessionApplier for OnTerrain {
                 world.insert(key, terrain::start())?;
             } else {
                 world.despawn(key)?;
+            }
+        }
+        let beside = terrain::way().beside;
+        match beside {
+            Beside::Nothing => {}
+            Beside::Statics(seed) | Beside::Fixed(seed) => {
+                for (index, (at, half)) in (0..).zip(terrain::boxes()) {
+                    let key = beside_key(index, seed);
+                    world.spawn(key, REGION, (at, Collider::new(Shape::cuboid(half))))?;
+                    if matches!(beside, Beside::Fixed(_)) {
+                        world.insert(key, RigidBody::fixed())?;
+                    }
+                }
+            }
+            Beside::Crates(seed) => {
+                for index in 0..PUSHED {
+                    let row = (
+                        ClaimedBy { player },
+                        Pushable(index),
+                        ahead(index, &terrain::start()),
+                        Velocity::ZERO,
+                        RigidBody::dynamic(),
+                        Collider::new(Shape::cuboid(Vec3::splat(scalar(0.4)))),
+                    );
+                    world.spawn(beside_key(index, seed), REGION, row)?;
+                }
             }
         }
         Ok(())
@@ -247,6 +324,13 @@ static WATCHED_TERRAIN: Game = Game {
     order: None,
     sessions: Some(on_terrain),
 };
+/// The same with crates to push.
+static WATCHED_PUSHED: Game = Game {
+    name: "watched-pushed",
+    crates: &[SPIKE_PUSH, WATCHED_ALONE],
+    order: None,
+    sessions: Some(on_terrain),
+};
 watched!(WATCHED_CONTESTED, contested, SPIKE_CONTESTED, lone_crate);
 
 /// One probe's run.
@@ -265,6 +349,14 @@ struct Probed {
     /// The ticks between two baselines of the server's solver state, and the first's tick.
     baseline: Option<(u32, u32)>,
     levers: Levers,
+    /// How the character goes round the terrain.
+    way: Way,
+    /// The seeds of the link and of the drifting clock, and the first frame of its stall.
+    link_seed: u64,
+    clock_seed: u64,
+    stall: u32,
+    /// The frames from which the client resyncs, once from each.
+    snaps: &'static [u32],
 }
 
 impl Probed {
@@ -282,6 +374,11 @@ impl Probed {
             contest: None,
             baseline: None,
             levers: Levers::NONE,
+            way: Way::PLAIN,
+            link_seed: LINK_SEED,
+            clock_seed: CLOCK_SEED,
+            stall: STALL.start,
+            snaps: &[],
         }
     }
 
@@ -358,7 +455,10 @@ fn probed(probe: &Probed) -> (Plan, Outcome, Looked) {
         (Scene::Capsule | Scene::Thrown | Scene::Proxies | Scene::Overlapping, _) => {
             &WATCHED_DYNAMIC
         }
-        (Scene::Traversal, _) => &WATCHED_TERRAIN,
+        (Scene::Traversal, _) => match probe.way.beside {
+            Beside::Crates(_) => &WATCHED_PUSHED,
+            Beside::Nothing | Beside::Statics(_) | Beside::Fixed(_) => &WATCHED_TERRAIN,
+        },
         (Scene::Kinematic, _) => &WATCHED_KINEMATIC,
         (Scene::Claim, _) => &WATCHED_CRATES,
         (Scene::Approach, false) => &WATCHED_APPROACH,
@@ -367,11 +467,19 @@ fn probed(probe: &Probed) -> (Plan, Outcome, Looked) {
     let plan = Plan {
         ticks: probe.ticks,
         clock: probe.clock,
-        probe: Probe { game: Some(game), lossless: probe.lossless, join: probe.join },
+        link_seed: probe.link_seed,
+        probe: Probe {
+            game: Some(game),
+            lossless: probe.lossless,
+            join: probe.join,
+            stall: probe.stall,
+            clock_seed: probe.clock_seed,
+            snaps: probe.snaps,
+        },
         ..Plan::recorded(probe.scene)
     };
     solver::pull(Levers { cells: probe.scene == Scene::Traversal, ..probe.levers });
-    terrain::begin();
+    terrain::begin(probe.way);
     let mut anchor = Anchor::default();
     for (slot, (phase, player)) in CONTEST.iter().zip(probe.contest.into_iter().flatten()) {
         slot[0].store(phase, Ordering::Relaxed);
@@ -444,7 +552,7 @@ fn figures(probe: &Probed, plan: Plan, outcome: &Outcome, looked: &Looked) -> St
     format!(
         concat!(
             "{{\"probe\":\"{}\",\"clock_script\":{},\"lossless\":{},\"ticks\":{},\"join\":{},",
-            "\"sleepless\":{},\"wander\":{},\"baseline\":\"{:?}\",\"rebuild\":\"{:?}\",",
+            "\"sleepless\":{},\"wander\":{},\"baseline\":\"{:?}\",",
             "\"at_phase\":\"{:?}\",\"contest\":\"{:?}\",",
             "\"uneven\":{},\"mismatches\":{},\"mismatches_per_minute\":{:.2},",
             "\"in_join_cycle\":{},\"first_after_join_cycle\":{},\"mismatches_per_cycle\":{:?},",
@@ -461,7 +569,6 @@ fn figures(probe: &Probed, plan: Plan, outcome: &Outcome, looked: &Looked) -> St
         probe.sleepless,
         probe.wander,
         probe.baseline,
-        probe.levers.rebuild,
         probe.levers.at_phase,
         probe.contest,
         probe.levers.uneven,
@@ -511,97 +618,59 @@ fn in_cycle_of(mismatches: &[u32], tick: u32) -> usize {
 
 const PROBED: u32 = 12_000;
 
-/// Asserts the defect: the colours that removed bodies leave taken fill up on both ends in the
-/// second half of this run, and the contacts that find none are solved in an order that
-/// follows the broad phase's frame counter, which the client's solver starts at its join. Red
-/// once either is cured; assert `None` then.
+/// A client that joins at the first tick agrees through forty throws: what each removed set
+/// leaves behind is the same on both ends.
 #[test]
 #[ignore = "a probe of minutes of ticks, in release"]
 fn thrown_joined_at_the_first_tick() {
     let probe = Probed::of(Scene::Thrown, PROBED);
-    assert!(departed(&print(&probe), 1).is_some_and(|tick| tick > PROBED / 2));
+    assert_eq!(departed(&print(&probe), 1), None);
 }
 
-/// Asserts the defect: the server's colours and free places are of throws the client never
-/// saw. Red once a removed body frees its colours: both joins follow an even number of throws,
-/// which leaves the places in their first order. Assert `None` then, and nothing at
-/// `join + 127`.
+/// A client that joins after ten throws and after twenty it never saw agrees with a server that
+/// solved them, from the throw of the join's own cycle on.
 #[test]
 #[ignore = "a probe of minutes of ticks, in release"]
 fn thrown_joined_later() {
     for join in [3_001, 6_001] {
         let probe = Probed { join, ..Probed::of(Scene::Thrown, join + 2_999) };
         let mismatches = print(&probe);
-        // The throw of the join's own cycle is the first after the join.
-        assert!(mismatches.iter().any(|&tick| tick == join + 127));
-        assert!(departed(&mismatches, join).is_some());
+        assert!(!mismatches.iter().any(|&tick| tick == join + 127));
+        assert_eq!(departed(&mismatches, join), None);
     }
-}
-
-/// The server's solver emptied of its past while it holds none of the thrown bodies, a tick
-/// before the client joins: the two ends agree as if the client had joined at the first tick.
-#[test]
-#[ignore = "a probe of minutes of ticks, in release"]
-fn thrown_joined_later_on_a_server_that_forgot() {
-    let mut probe = Probed { join: 3_001, ..Probed::of(Scene::Thrown, 6_000) };
-    probe.levers.rebuild = Some(Rebuild { only: Some(Side::Server), first: 3_000, every: None });
-    let mismatches = print(&probe);
-    assert!(in_cycle_of(&mismatches, 3_001) <= 2);
-    assert_eq!(departed(&mismatches, 3_001), None);
-}
-
-/// The client's solver alone emptied of its past: a client that agreed departs at the next
-/// throw. Asserts the defect: red once a solver's past changes no result; assert `None` then.
-#[test]
-#[ignore = "a probe of minutes of ticks, in release"]
-fn thrown_on_a_client_that_forgot() {
-    let mut probe = Probed::of(Scene::Thrown, 6_000);
-    probe.levers.rebuild = Some(Rebuild { only: Some(Side::Client), first: 3_059, every: None });
-    let departure = departed(&print(&probe), 1);
-    assert!(departure.is_some_and(|tick| (3_060..3_300).contains(&tick)));
 }
 
 /// A second set thrown while the first is up, so that the solver is never without one, and a
 /// client that joins between the throws, the player standing until the second so that it
-/// lands on the first: what to read a lever against. A lever that only makes a removed body
-/// leave nothing behind does not cure this one: the client takes the live set in key order at
-/// its join while the server holds it wherever it was put, and each next set goes to other
-/// places on the two ends for good. As it is, the client departs and stays departed, which is
-/// the defect: red once a lever makes the two solvers equal at a join or after it; hold the
-/// first run to a bound of its own then. The second has both ends rebuilt from the rows once
-/// a cycle, and leaves under a quarter.
+/// lands on the first. It departs for good: bodies that lie on each other keep the memory of
+/// their contacts, which the order of a pair does not give the client (D203). Red once a
+/// lever holds it; it then asserts `None`.
 #[test]
 #[ignore = "a probe of minutes of ticks, in release"]
 fn thrown_over_a_set_still_up() {
     let join = 3_390;
     let probe = Probed { join, ..Probed::of(Scene::Overlapping, join + 2_999) };
     let last = join + 2_700;
-    let without = in_cycle_of(&print(&probe), last);
-    assert!(without > 10);
-    let mut rebuilt = probe;
-    rebuilt.levers.rebuild = Some(Rebuild { only: None, first: 0, every: Some(CYCLE) });
-    assert!(in_cycle_of(&print(&rebuilt), last) * 4 < without);
+    assert!(in_cycle_of(&print(&probe), last) > 10);
 }
 
-/// The levers of the thrown bodies, under the clock script's stall and the link's faults:
-/// each leaves under a tenth of what the run without one has. Red once the solver's own fix
-/// lands, since the run without a lever then has no more than they do; hold that run to a
-/// bound of its own then.
+/// The levers of the thrown bodies, under the clock script's stall and the link's faults. What
+/// is corrected without one is of the stall, in its cycle and the next, and no later throw is.
 #[test]
 #[ignore = "a probe of minutes of ticks, in release"]
 fn thrown_with_each_lever() {
     let link = |probe| Probed { lossless: false, clock: ClockScript::Drifting, ..probe };
     let plain = Probed::of(Scene::Thrown, PROBED);
-    let without = print(&link(plain)).len();
+    let mismatches = print(&link(plain));
+    assert_eq!(departed(&mismatches, 2 * CYCLE), None);
+    let without = mismatches.len();
     // One baseline after the stall's resync, and one a second.
     let once = link(plain.with_baseline(PROBED, 600));
     let often = link(plain.with_baseline(60, 60));
-    let mut rebuilt = link(plain);
-    rebuilt.levers.rebuild = Some(Rebuild { only: None, first: 0, every: Some(CYCLE) });
-    for lever in [once, often, rebuilt] {
+    for lever in [once, often] {
         // A baseline makes the correction that takes it, at its own tick.
         let own = print(&lever).into_iter().filter(|&tick| !is_baseline(tick)).count();
-        assert!(own * 10 < without, "{own} of {without}");
+        assert!(own <= without, "{own} of {without}");
     }
 }
 
@@ -625,29 +694,6 @@ fn capsule_joined_later_and_never_home() {
         probe.levers.uneven = true;
         assert!(print(&probe).len() < 10);
     }
-}
-
-/// The traversal of milestone 4 with a client that joins once the walk has crossed borders: the
-/// dynamic capsule round the terrain's outer cells, those three away let go and taken again as
-/// it goes. Asserts the defect. The server's solver took the capsule before the cells it met
-/// since, and a client's takes every cell first, so at the next border the capsule and the new
-/// cell are paired the other way round on the two ends: no lever that makes a removed collider
-/// leave nothing behind reaches it. From there the client corrects every second or so for a minute
-/// and more at a time, far past milestone 4's bound, fewer than ten corrections in ten minutes.
-/// Red once a lever makes the two solvers equal at a join or after it; hold the first run to the
-/// second's bound then. The second has both ends rebuilt from the rows once a cycle.
-#[test]
-#[ignore = "a probe of minutes of ticks, in release"]
-fn traversal_joined_past_a_border() {
-    let join = 3_101;
-    let probe = Probed { join, ..Probed::of(Scene::Traversal, join + MEASURED - 1) };
-    assert!(print(&probe).len() > 50);
-    // More than a lap, or the character is not where the route goes.
-    assert!(terrain::passed() > 4);
-    let mut rebuilt = probe;
-    rebuilt.levers.rebuild = Some(Rebuild { only: None, first: 0, every: Some(CYCLE) });
-    assert!(print(&rebuilt).len() < 10);
-    assert!(terrain::passed() > 4);
 }
 
 /// The claim on approach as it is, then with each lever: the crate woken on both ends as the
@@ -698,11 +744,9 @@ fn approach_claimed_by_two() {
 /// What a solver keeps of the bodies it no longer holds, with no world and no link: one pile
 /// dropped into a solver that held none before, and into solvers that held one, two or ten, each
 /// lifted apart before it was removed or removed as it lay. Prints the first step at which
-/// each differs from the first solver, counted from the drop. A body put in takes the place
-/// freed last, so one removed pile turns the order of the places round and a second turns it
-/// back; a pile removed as it lay leaves its colours taken. The two it asserts to differ are
-/// the defect: the first is `None` once places are given out in one order whatever was
-/// removed, the last once a removed body frees its colours.
+/// each differs from the first solver, counted from the drop: none does. A body put in takes
+/// the place freed last, so one removed pile turns the order of the places round, which orders
+/// no pair (D203); a pile removed as it lay had its colours taken, which are given back.
 #[test]
 #[ignore = "a probe, in release"]
 fn a_pile_after_a_pile() {
@@ -742,8 +786,7 @@ fn a_pile_after_a_pile() {
         shown(ten),
         shown(lying),
     );
-    assert!(one.is_some() && lying.is_some());
-    assert_eq!((two, ten), (None, None));
+    assert_eq!([one, two, ten, lying], [None; 4]);
 }
 
 /// A solver on its own over a fixed floor.

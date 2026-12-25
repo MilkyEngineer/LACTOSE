@@ -3,9 +3,10 @@
 //! snapshot's size and the time to write and to restore it for 50 bodies beside 0 to 1,000
 //! fixed colliders, the step of 2,000 awake bodies on one and four solver threads, and the
 //! spread of whole runs of a small scene on one and four threads (the tail a step that waits
-//! on another pool thread would show). Each time is the median of its repetitions unless it
-//! says otherwise; the machine's load is printed with them. Run it alone, with `--release`, on
-//! an idle machine for numbers that mean anything.
+//! on another pool thread would show), and each step of 288 to 2,000 crates that fall
+//! together. Each time is the median of its repetitions unless it says otherwise; the
+//! machine's load is printed with them. Run it alone, with `--release`, on an idle machine for
+//! numbers that mean anything.
 
 #![forbid(unsafe_code)]
 
@@ -148,4 +149,41 @@ fn the_tail_of_a_small_scene_on_one_and_four_threads() {
             worst_step.as_micros(),
         );
     }
+}
+
+/// Every step of crates that fall together and settle, on one solver thread: the first ones
+/// begin most of the pairs, which the vendored patch sorts (D203). None may sleep, or most of
+/// the steps would be of a world at rest.
+#[test]
+#[ignore = "a measurement, in release"]
+fn each_step_of_a_falling_pile() {
+    println!("{}", load());
+    for count in [288_u32, 500, 2_000] {
+        let mut b = backend(1);
+        create(&mut *b, key(1), None, Some(floor()), Transform::IDENTITY);
+        for i in 0..count {
+            let [x, z, y] = [i % 12, i / 12 % 12, i / 144].map(f64::from);
+            let shape = lactose_physics_api::Collider::new(Shape::cuboid(v(0.4, 0.4, 0.4)));
+            let place = at(0.81 * x - 4.5, 0.45 + 0.81 * y, 0.81 * z - 4.5);
+            let mut body = RigidBody::dynamic();
+            body.can_sleep = false;
+            create(&mut *b, key(10 + u64::from(i)), Some(body), Some(shape), place);
+        }
+        let mut each: Vec<_> = (1..=600)
+            .map(|tick| {
+                timed(|| {
+                    step(&mut *b, tick, &[]);
+                })
+            })
+            .collect();
+        let whole: Duration = each.iter().sum();
+        let first = each[0];
+        each.sort_unstable();
+        let [median, late, most] = [each[300], each[594], each[599]];
+        println!(
+            "{count} crates: first step {first:?}, median {median:?}, 99th {late:?}, \
+             most {most:?}, all 600 {whole:?}"
+        );
+    }
+    println!("{}", load());
 }

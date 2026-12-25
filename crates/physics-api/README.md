@@ -197,12 +197,15 @@ system there. `app` orders any other exclusive `Stage::Post` system against
   below), so a replicated entity that moves carries a `RigidBody`. In a `Prediction` world a row
   with `RigidBody` and no `ClaimedBy` is a *proxy*: the sync hands the backend the
   *effective* body, the row's `RigidBody` with `body_type = Kinematic`, at creation and in
-  every later `set_body`, and the backend holds no world-kind rule. The sync treats
+  every later `set_body`, and the backend holds no world-kind rule. A row that says `Fixed`
+  is handed as it is, claimed or not: what stands on the server stands on a client too, so a
+  backend that orders a pair by what stands (D203) orders it alike on both, and a write of
+  its `Transform` places it there as here, with no sweep. The sync treats
   `ClaimedBy` added to or removed from a body row as a change of its `RigidBody`:
-  `set_body(key, Some(&effective))`, kinematic while unclaimed, the row's type while
-  claimed; the structural log records component additions and removals, so a claim or a
-  release is seen in log order like any other presence change. A proxy is moved along its
-  per-tick history by `lactose-predict`'s staged-state writes to its `Transform` row,
+  `set_body(key, Some(&effective))`, kinematic while unclaimed unless it is `Fixed`, the
+  row's type while claimed; the structural log records component additions and removals, so a
+  claim or a release is seen in log order like any other presence change. A proxy is moved along
+  its per-tick history by `lactose-predict`'s staged-state writes to its `Transform` row,
   which the sync pushes like any row write; predicted entities collide with static
   geometry, other predicted entities and proxies, are pushed by proxies and never push
   them (architecture section 9.4). A row with `RigidBody` or `Collider` and no `Transform`
@@ -271,10 +274,10 @@ system there. `app` orders any other exclusive `Stage::Post` system against
   The row's was another solver's (a save's, a region's before its reload), or this one's
   from before the freeze or the change, and `Velocity` is persistent, replicated and hashed:
   a row that kept it would part the world from the one it was saved from, or from one loaded
-  from its own save, until the body moves again. A proxy is such a body: on the tick it
-  enters a prediction world, before anything has swept it, its row reads zero and not the
-  server's velocity, as it reads the sweep's whenever a step reports it. The rule goes no
-  further. A fixed body, a collider alone and a body in a frozen region keep their rows'
+  from its own save, until the body moves again. A proxy is such a body unless its row says
+  `Fixed`: on the tick it enters a prediction world, before anything has swept it, its row reads
+  zero and not the server's velocity, as it reads the sweep's whenever a step reports it. The
+  rule goes no further. A fixed body, a collider alone and a body in a frozen region keep their rows'
   velocities unreported, the frozen dynamic one's for its thaw. A kinematic body the solver
   steps keeps in its row, until a step reports it or a resume puts it in again, a velocity
   that came any other way: one a game writes, one a frame writes to a proxy it does not
@@ -1291,7 +1294,7 @@ Rapier, and the size and time of Rapier's snapshot bytes.
 | What | How |
 |---|---|
 | Bodies follow rows | `bodies.rs`: spawn, `cmd.set` of `RigidBody` and `Collider`, their removal, despawn, a move into a frozen region, a thaw, unload and load reach the backend as `create_body`, `set_body`, `set_collider`, `remove_body`, `set_frozen` and `set_velocity` in the stated order, handle rows present exactly meanwhile; the same calls under every `layout_mode` capacity, three seeds, one and four workers and two pool sizes; a refused body is retried when its row changes; a row without a `Transform` is skipped; a mode change freezes and thaws every body of the region once |
-| The prediction rule | `bodies.rs`: a proxy is created kinematic, a claimed row with its type, a `Collider` row fixed; a claim and a release are `set_body` with the effective body; a proxy's body change is handed kinematic; a server world hands the row's type |
+| The prediction rule | `bodies.rs`: a proxy is created kinematic, a claimed row with its type, a `Collider` row fixed and a `Fixed` one `Fixed`; a claim and a release are `set_body` with the effective body; a proxy's body change is handed kinematic; a `Fixed` row is handed `Fixed` through a claim, a release and a change of type to it, and placed by a `Transform` write; a server world hands the row's type |
 | Row writes | `rows.rs`: a `Mut<Velocity>` write and an impulse in one tick are `set_velocity`, then the step with the command; a `Transform` write sweeps a kinematic body and places a dynamic one; the write-back is never pushed back (probe F with 200 bodies here, 2,000 in `cost.rs`); a `Stage::Post` write is pushed at the next tick, a sleeping body's write to its last pose included; a body without `Velocity` gains one; a `Stage::Physics` write is overwritten for a body the step reports and pushed at the next sync for one it does not; a standing row with a velocity, spawned or thawed as kinematic or made so, holds zero after the next step, and a fixed, a bare and a frozen row keep theirs until then |
 | A kinematic body's velocity | `validity.rs`: `conformance::kinematic_velocity` with the test backend under two pool sizes, and ten backends that each break the rule one way (a body put in, thawed or made kinematic not reported, the last of every body, of a collider alone, of a dynamic one, or of one put in with no velocity; every body put in or thawed reported, the velocity it was given reported, what it was given left out of the bytes) each failing it; `lactose-physics-rapier`'s `conformance.rs`: the same run with Rapier, and its `reload.rs`: a world saved on the tick its kinematic body stops, reloaded in place or loaded by a fresh process, hashes at every tick as the one that went on, and so does a fresh process that loads a world whose thrown, fixed or bare body was made kinematic, saved on that tick or later |
 | Commands | `commands.rs`: command order (execution order, source key, sequence) under three capacities, two seeds and one and four workers; a `ChannelWriter<PhysicsCommands>` in `Stage::Physics` after the step or in `Stage::Post` fails the build with `ChannelAfterTaker` naming the system, the sync and the channel; a command for a non-body or a missing key is dropped, one for a fixed collider reaches the backend; a dropped spawn's command is dropped (probe B without an input tick); a bound predicted body is named by its `Net` key from the physics sync point on, in commands, `is_body` and `QueryFilter::exclude` |

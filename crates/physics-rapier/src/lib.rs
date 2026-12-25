@@ -31,6 +31,8 @@ mod cost;
 mod density;
 mod mesh;
 #[cfg(test)]
+mod pairs;
+#[cfg(test)]
 mod parallel;
 mod query;
 mod snapshot;

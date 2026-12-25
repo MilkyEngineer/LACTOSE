@@ -27,10 +27,10 @@ use rapier3d_f64::pipeline::{ActiveEvents, EventHandler, PhysicsWorld};
 use rayon::ThreadPool;
 
 use crate::book::{BodyEntry, Book, Desc, JointEntry, Key, Live, MassPlan, Plain};
-use crate::collision::{Bound, Collisions};
+use crate::collision::{Bound, Collisions, Unbound};
 use crate::convert::{
-    key_code, key_from_code, pose, rotation, same, same_pose, same_vector, shared_shape, transform,
-    vec3, vector,
+    collider_code, collider_key, key_code, key_from_code, pose, rotation, same, same_pose,
+    same_vector, shared_shape, transform, vec3, vector,
 };
 use crate::mesh::Structure;
 use crate::query;
@@ -272,7 +272,7 @@ impl PhysicsBackend for Rapier {
             .restitution(surface.restitution.to_f64())
             .collision_groups(groups(surface.groups))
             .mass_properties(MassProperties::default())
-            .user_data(key_code(key))
+            .user_data(collider_code(key, true))
             .build();
         let handle = self.world.insert_collider(collider, None);
         let bound = Bound { version, mesh: Arc::clone(mesh), collider: handle, settled: false };
@@ -285,10 +285,17 @@ impl PhysicsBackend for Rapier {
             tracing::debug!(target: CONTRACT_TARGET, ?key, "unbind_collision for a key the backend does not hold");
             return;
         };
-        // Removed now, as a fixed collider is; the next step ends its pairs and wakes what
-        // rested on it, and names it by this key in the `Stopped` it reports.
-        self.world.remove_collider(bound.collider);
-        self.collisions.unbound.insert(bound.collider.into_raw_parts(), key);
+        // Removed now, as a fixed collider is, its contacts ended and what rested on it woken
+        // with it. The next step reports each `Stopped`.
+        let handle = bound.collider.into_raw_parts();
+        let collector = Collector {
+            removed: BTreeMap::new(),
+            collisions: BTreeSet::from([handle]),
+            events: Mutex::default(),
+        };
+        take_out(&mut self.world, bound.collider, &collector);
+        let parted = collector.into_events().iter().filter_map(Raw::body_parted).collect();
+        self.collisions.unbound.insert(handle, Unbound { key, parted });
     }
 
     fn step(&mut self, input: &StepInput<'_>, output: &mut StepOutput) {
@@ -299,8 +306,12 @@ impl PhysicsBackend for Rapier {
             return;
         }
         let mut moved = Moved::default();
-        let collisions = self.collisions.colliders();
-        let removed = self.flush(&mut moved);
+        let mut collector = Collector {
+            removed: BTreeMap::new(),
+            collisions: self.collisions.colliders(),
+            events: Mutex::default(),
+        };
+        self.flush(&mut moved, &mut collector);
         let forced = self.apply_commands(input.commands, &mut moved);
         if !same_vector(self.world.gravity, vector(input.gravity)) {
             self.world.gravity = vector(input.gravity);
@@ -308,11 +319,6 @@ impl PhysicsBackend for Rapier {
         self.world.integration_parameters.dt = input.dt.to_f64();
 
         let mut candidates = self.moving();
-        let collector = Collector {
-            removed: &removed,
-            collisions: &collisions,
-            events: Mutex::new(Vec::new()),
-        };
         // Entered here, Rapier's own `install` runs inline on the solver thread that steps,
         // so the check reads that thread, not the caller (`README.md`, "Known gaps").
         let world = &mut self.world;
@@ -327,7 +333,7 @@ impl PhysicsBackend for Rapier {
         for bound in self.collisions.bound.values_mut() {
             bound.settled = true;
         }
-        let events = collector.events.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let events = collector.into_events();
 
         for handle in forced {
             let unforced = self.world.bodies.get(handle).is_none_or(|body| {
@@ -448,17 +454,24 @@ impl Rapier {
     }
 
     /// Applies the bookkeeping's waiting work to the solver: joint removals, body removals,
-    /// then every dirty body, then the waiting joints, each in ascending key order. Returns
-    /// the colliders it removed and those unbound since the last step, by handle, so the
-    /// step's events can name them.
-    fn flush(&mut self, moved: &mut Moved) -> BTreeMap<(u32, u32), StableKey> {
+    /// then every dirty body, then the waiting joints, each in ascending key order. Gives
+    /// `collector` the colliders it removed and those unbound since the last step, by handle,
+    /// so the step's events can name them, and the `Stopped` of each contact that ended with
+    /// one.
+    fn flush(&mut self, moved: &mut Moved, collector: &mut Collector) {
         for (_, handle) in std::mem::take(&mut self.book.doomed_joints) {
             self.world.impulse_joints.remove(handle, true);
         }
-        let mut removed = std::mem::take(&mut self.collisions.unbound);
+        for (handle, unbound) in std::mem::take(&mut self.collisions.unbound) {
+            for body in unbound.parted {
+                collector.push(Raw::parted(unbound.key, body));
+            }
+            collector.removed.insert(handle, unbound.key);
+        }
         for (key, live) in std::mem::take(&mut self.book.doomed_bodies) {
             if let Some(collider) = live.collider {
-                removed.insert(collider.into_raw_parts(), key.0);
+                collector.removed.insert(collider.into_raw_parts(), key.0);
+                take_out(&mut self.world, collider, collector);
             }
             self.world.remove_body(live.body);
         }
@@ -466,7 +479,7 @@ impl Rapier {
             let Some(mut entry) = self.book.bodies.remove(&key) else { continue };
             match entry.live {
                 None => self.insert(key, &mut entry, moved),
-                Some(live) => self.update(key, live, &mut entry, moved, &mut removed),
+                Some(live) => self.update(key, live, &mut entry, moved, collector),
             }
             self.book.bodies.insert(key, entry);
         }
@@ -482,7 +495,6 @@ impl Rapier {
             let data = generic_joint(&joint.joint.0, key_code(key.0));
             joint.handle = Some(self.world.impulse_joints.insert(a.body, b.body, data, true));
         }
-        removed
     }
 
     /// Puts a body the solver does not hold yet into it.
@@ -492,9 +504,9 @@ impl Rapier {
             // The snapshot reader refuses bytes that break this, and the calls cannot.
             unreachable!("a body waiting for the solver has the transform it was created with");
         };
-        let code = key_code(key.0);
         let body_type = wanted.body_type();
-        let mut builder = RigidBodyBuilder::new(body_type).pose(pose(&at)).user_data(code);
+        let mut builder =
+            RigidBodyBuilder::new(body_type).pose(pose(&at)).user_data(key_code(key.0));
         if let Some(Plain(body)) = wanted.body {
             builder = builder
                 .linear_damping(body.linear_damping.to_f64())
@@ -519,6 +531,7 @@ impl Rapier {
         }
         let body = self.world.insert_body(builder);
         let collider = wanted.collider.map(|Plain(collider)| {
+            let code = collider_code(key.0, wanted.stands());
             let built = build_collider(code, &collider, wanted.mass_plan());
             self.world.insert_collider(built, Some(body))
         });
@@ -533,10 +546,10 @@ impl Rapier {
         live: Live,
         entry: &mut BodyEntry,
         moved: &mut Moved,
-        removed: &mut BTreeMap<(u32, u32), StableKey>,
+        collector: &mut Collector,
     ) {
         let (held, wanted) = (live.held.unwrap_or(entry.wanted), entry.wanted);
-        let code = key_code(key.0);
+        let code = collider_code(key.0, wanted.stands());
         let handle = live.body;
         let mut collider = live.collider;
         let mut wake = false;
@@ -545,8 +558,8 @@ impl Rapier {
         let mut built = false;
         match (held.collider, wanted.collider, collider) {
             (Some(_), None, Some(old)) => {
-                self.world.remove_collider(old);
-                removed.insert(old.into_raw_parts(), key.0);
+                collector.removed.insert(old.into_raw_parts(), key.0);
+                take_out(&mut self.world, old, collector);
                 collider = None;
                 wake = true;
             }
@@ -563,6 +576,13 @@ impl Rapier {
                 wake = true;
             }
             _ => {}
+        }
+        // A pair the solver holds keeps its order until it ends (`README.md`, "Known gaps").
+        if !built
+            && held.stands() != wanted.stands()
+            && let Some(solver) = collider.and_then(|h| self.world.colliders.get_mut(h))
+        {
+            solver.user_data = code;
         }
 
         // The type, parking a frozen body's velocity and giving it back on thawing.
@@ -834,6 +854,23 @@ impl Rapier {
     }
 }
 
+/// Removes a collider, its contacts ended first: Rapier gives a pair's solver colour back to its
+/// bodies when the pair ends, but not when one of its colliders is removed, so the body that
+/// stays would have it taken for good (`README.md`, "A collider that leaves"). A collider made a
+/// sensor has every contact ended by the narrow phase, which `events` hears of as `Stopped` and
+/// the bodies wake for. The collider is gone when this returns, so no step, query or snapshot
+/// sees it a sensor. A sensor holds no contact, and its overlaps end at the step, as Rapier ends
+/// them.
+fn take_out(world: &mut PhysicsWorld, handle: ColliderHandle, events: &Collector) {
+    let solid = world.colliders.get(handle).is_some_and(|collider| !collider.is_sensor());
+    if solid && let Some(collider) = world.colliders.get_mut(handle) {
+        collider.set_sensor(true);
+        let PhysicsWorld { narrow_phase, islands, colliders, bodies, .. } = world;
+        narrow_phase.handle_user_changes(Some(islands), &[handle], &[], colliders, bodies, events);
+    }
+    world.remove_collider(handle);
+}
+
 fn contact_order(event: &ContactEvent) -> (StableKey, StableKey, ContactPhase, [u64; 7]) {
     let bits = |s: Scalar| s.to_canonical_bits();
     let [px, py, pz] = event.point.to_array().map(bits);
@@ -1037,21 +1074,46 @@ pub(crate) enum Raw {
     Trigger { a: Side, b: Side, phase: ContactPhase },
 }
 
+impl Raw {
+    /// The end of the contact between an unbound collision and `body`, whose only facts a
+    /// `Stopped` carries are its sides.
+    fn parted(collision: StableKey, body: Key) -> Self {
+        Self::Contact {
+            a: Side { key: collision, collision: true },
+            b: Side { key: body.0, collision: false },
+            phase: ContactPhase::Stopped,
+            point: Vector::ZERO,
+            normal: Vector::ZERO,
+            impulse: 0.0,
+        }
+    }
+
+    /// The body side of a contact that ended with a region's collision.
+    fn body_parted(&self) -> Option<Key> {
+        match *self {
+            Self::Contact { a, b, phase: ContactPhase::Stopped, .. } => {
+                [a, b].into_iter().find(|side| !side.collision).map(|side| Key(side.key))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Collects the step's events. The solver may call it from its threads; the order it
 /// collects in is undone by [`Rapier::report_events`]' sort.
-struct Collector<'a> {
-    /// The colliders removed at the start of the step or unbound since the last, which the
-    /// solver reports a `Stopped` for after they are gone.
-    removed: &'a BTreeMap<(u32, u32), StableKey>,
+struct Collector {
+    /// The colliders removed at the start of the step or unbound since the last, by which the
+    /// solver's `Stopped` for a sensor's overlap, reported after they are gone, is named.
+    removed: BTreeMap<(u32, u32), StableKey>,
     /// The colliders of the region collisions, bound or unbound since the last step.
-    collisions: &'a BTreeSet<(u32, u32)>,
+    collisions: BTreeSet<(u32, u32)>,
     events: Mutex<Vec<Raw>>,
 }
 
-impl Collector<'_> {
+impl Collector {
     fn key(&self, colliders: &ColliderSet, handle: ColliderHandle) -> Option<Side> {
         let key = match colliders.get(handle) {
-            Some(collider) => key_from_code(collider.user_data),
+            Some(collider) => collider_key(collider.user_data),
             None => self.removed.get(&handle.into_raw_parts()).copied(),
         }?;
         Some(Side { key, collision: self.collisions.contains(&handle.into_raw_parts()) })
@@ -1059,6 +1121,10 @@ impl Collector<'_> {
 
     fn push(&self, raw: Raw) {
         self.events.lock().unwrap_or_else(PoisonError::into_inner).push(raw);
+    }
+
+    fn into_events(self) -> Vec<Raw> {
+        self.events.into_inner().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -1074,7 +1140,7 @@ fn deepest(colliders: &ColliderSet, pair: &ContactPair) -> (Vector, Vector) {
     }
 }
 
-impl EventHandler for Collector<'_> {
+impl EventHandler for Collector {
     fn handle_collision_event(
         &self,
         _bodies: &RigidBodySet,

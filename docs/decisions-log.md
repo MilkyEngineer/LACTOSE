@@ -17263,3 +17263,33 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   baseline, by the pair's order; D199's reading of criterion 3 from the join alone; D199's stall and
   the sixty frames after it counted apart whole; D199's "built at milestone 5" for the solver's
   lever; §16's "the pinned Rapier cannot" for the order of a pair, which the patch gives it.
+- Addendum (lane `pair-order`, 25 December 2026): *the lever is built, and it counts what the trial
+  counted.* The patch is sixteen changed lines in the broad phase's update, 32 of 50 with the
+  earlier ones, and no second place in the vendored crate had to change; no public signature did.
+  - *The lists.* The trial's 136 runs are ignored release tests in
+    `crates/app/tests/spike/departure/order.rs`, equal run for run. The 88 at the route's pace count
+    at most 7 and 181 in sum, and the test holds them under ten; the changing pace counts at most 6.
+    What this entry leaves over the bound is pinned to its count. 23 arrangements at rest neither
+    move nor wake in 6,000 ticks.
+  - *A walk at 2 m/s is not held either.* Four runs of eight count ten or more, at most 17. The
+    entry's reading, that a point which moves over 2 cm in a tick starts cold and one correction
+    then holds, is true of the route's 4 m/s and not of 3.3 cm a tick; why is not known.
+  - *A third form of the gap, closed.* On a client a `Fixed` row that no claim covers was a
+    kinematic body, so there it went by its key and on the server it stood. The sync now hands it as
+    `Fixed` in every world: this entry's rule is that what stands is first on every end, and nothing
+    needed such a row kinematic. A write of its `Transform` places it on a client, as on the server.
+    The pressed joins along `Fixed` boxes count 187 in eight runs, run for run what they count along
+    bare colliders, where they counted 1,931; a short one runs on every push.
+  - *What the patch does not order.* Pairs that end in one step leave the contact graph by their
+    arena slots, each filled by the last pair, so a trace of the arena's history stays in the order
+    of those left. And the overlaps of a sensor that is made solid become contacts past the sort,
+    the last met first. The two ends are near and not equal, as this entry says.
+  - *What moves.* 9,717 of 20,270 recorded rows. The trial's 9,636 left out two physics streams that
+    move only by the snapshot's tag, `LPR2`, which this build changes because a collider's
+    `user_data` and an unbound collision's ended contacts are in the bytes.
+  - *The step costs what it did, as far as it was read.* Crates that fall together and may not
+    sleep, 600 steps on one solver thread in release, five rounds a side in turn on the M1, main's
+    and then this build's: the median step 2.07 and 2.07 ms for 288, 4.32 and 4.36 ms for 500, 25.05
+    and 25.14 ms for 2,000; the first step, which begins most of the pairs, 6.2 and 6.3, 12.0 and
+    12.2, 59.8 and 60.2 ms. Load averages 3.65 9.67 15.12 before and 3.00 6.47 12.67 after, with
+    another lane's stray test on one core: a steering figure and no result file.

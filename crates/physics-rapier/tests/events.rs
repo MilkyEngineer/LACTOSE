@@ -11,8 +11,8 @@ use crate::support;
 use lactose_core::StableKey;
 use lactose_math::{Scalar, Vec3};
 use lactose_physics_api::{
-    ContactEvent, ContactPhase, PhysicsCommand, RigidBody, StepOutput, Transform, TriggerEvent,
-    Velocity,
+    ContactEvent, ContactPhase, PhysicsBackend, PhysicsCommand, RigidBody, StepOutput, Transform,
+    TriggerEvent, Velocity,
 };
 use support::*;
 
@@ -164,4 +164,121 @@ fn removing_and_recreating_a_body_in_one_tick_keeps_one_body() {
         &mut hits,
     );
     assert_eq!(hits, [body]);
+}
+
+/// How a contact between the ground and the ball on it ends.
+#[derive(Clone, Copy, Debug)]
+enum End {
+    /// The ball is put elsewhere: no collider goes.
+    Parted,
+    GroundRemoved,
+    BallRemoved,
+    /// The ground's row loses its collider, and the body stays.
+    GroundBare,
+    /// Both go in one step.
+    BothRemoved,
+}
+
+/// A contact ends alike however it ends: the step reports `Stopped` once to each side when either
+/// collider has `events` then, though it had none when the contact began, and no overlap, though
+/// the solver is told that a collider on its way out is a sensor (`README.md`, "A collider that
+/// leaves"). A sensor the ball is in ends its overlap as it does without that.
+#[test]
+fn a_contact_that_ends_with_its_collider_is_reported_as_one_that_parts() {
+    use ContactPhase::Stopped;
+    let (ground, loud, zone) = (key(GROUND), key(LOUD), key(7));
+    let collider = |plain: lactose_physics_api::Collider, events: bool| {
+        if events { plain.with_events(s(1e9)) } else { plain }
+    };
+    let ends =
+        [End::Parted, End::GroundRemoved, End::BallRemoved, End::GroundBare, End::BothRemoved];
+    for end in ends {
+        for [before, after] in [[false, false], [false, true], [true, false], [true, true]] {
+            for on_ground in [false, true] {
+                let case = format!("{end:?}, events {before} then {after}, ground's {on_ground}");
+                let mut b = backend(1);
+                let bare = Some(RigidBody::fixed());
+                let first = collider(floor(), before && on_ground);
+                create(&mut *b, ground, bare, Some(first), Transform::IDENTITY);
+                let first = collider(ball(), before && !on_ground);
+                let falling = Some(RigidBody::dynamic());
+                create(&mut *b, loud, falling, Some(first), at(0.0, 0.5, 0.0));
+                create(&mut *b, zone, None, Some(ball().sensor()), at(0.0, 0.5, 0.0));
+                for tick in 1..=20 {
+                    step(&mut *b, tick, &[]);
+                }
+                if on_ground {
+                    b.set_collider(ground, Some(&collider(floor(), after)));
+                } else {
+                    b.set_collider(loud, Some(&collider(ball(), after)));
+                }
+                let settled = step(&mut *b, 21, &[]);
+                assert!(settled.contacts.iter().all(|event| event.phase != Stopped), "{case}");
+                let mut commands = Vec::new();
+                match end {
+                    End::Parted => commands.push(PhysicsCommand::Teleport {
+                        body: loud,
+                        transform: at(0.0, 9.0, 0.0),
+                    }),
+                    End::GroundRemoved => b.remove_body(ground),
+                    End::BallRemoved => b.remove_body(loud),
+                    End::GroundBare => b.set_collider(ground, None),
+                    End::BothRemoved => {
+                        b.remove_body(ground);
+                        b.remove_body(loud);
+                    }
+                }
+                let out = step(&mut *b, 22, &commands);
+                let contacts: Vec<_> =
+                    out.contacts.iter().map(|e| (e.target, e.other, e.phase)).collect();
+                let both = [(ground, loud, Stopped), (loud, ground, Stopped)];
+                assert_eq!(contacts, if after { &both[..] } else { &[] }, "{case}");
+                let triggers: Vec<_> =
+                    out.triggers.iter().map(|e| (e.target, e.other, e.phase)).collect();
+                let left = !matches!(end, End::GroundRemoved | End::GroundBare);
+                let both = [(loud, zone, Stopped), (zone, loud, Stopped)];
+                assert_eq!(triggers, if left { &both[..] } else { &[] }, "{case}");
+                // Nothing is left to say of it.
+                let next = step(&mut *b, 23, &[]);
+                assert!(next.contacts.is_empty() && next.triggers.is_empty(), "{case}");
+            }
+        }
+    }
+}
+
+/// A collider removed and created again under its key before a step is two to that step: the old
+/// one's contact stops and the new one's starts, and the ball never leaves the ground.
+#[test]
+fn a_ground_created_again_in_one_step_stops_and_starts_its_contact() {
+    use ContactPhase::{Started, Stopped};
+    let (ground, loud) = (key(GROUND), key(LOUD));
+    let mut b = backend(1);
+    create(&mut *b, ground, None, Some(floor()), Transform::IDENTITY);
+    let landed = Some(ball().with_events(s(1e9)));
+    create(&mut *b, loud, Some(RigidBody::dynamic()), landed, at(0.0, 0.5, 0.0));
+    let mut height = Scalar::ZERO;
+    let mut stepped = |b: &mut dyn PhysicsBackend, tick| {
+        let out = step(b, tick, &[]);
+        if let Some(state) = state(&out, loud) {
+            height = state.transform.translation.y;
+        }
+        assert!((height - Scalar::HALF).abs() < s(0.01), "tick {tick}: {height:?}");
+        assert!(out.triggers.is_empty());
+        out.contacts.iter().map(|e| (e.target, e.other, e.phase)).collect::<Vec<_>>()
+    };
+    for tick in 1..=300 {
+        stepped(&mut *b, tick);
+    }
+    b.remove_body(ground);
+    create(&mut *b, ground, None, Some(floor()), Transform::IDENTITY);
+    let both = [
+        (ground, loud, Started),
+        (ground, loud, Stopped),
+        (loud, ground, Started),
+        (loud, ground, Stopped),
+    ];
+    assert_eq!(stepped(&mut *b, 301), both);
+    for tick in 302..=320 {
+        assert_eq!(stepped(&mut *b, tick), []);
+    }
 }

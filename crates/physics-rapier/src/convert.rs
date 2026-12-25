@@ -36,6 +36,26 @@ pub(crate) const fn key_code(key: StableKey) -> u128 {
     }
 }
 
+/// The bit of a collider's `user_data` that says the solver moves it. It is over every bit a
+/// [`key_code`] has.
+const MOVES: u128 = 1 << 127;
+
+/// A collider's `user_data`: its key's code, with [`MOVES`] unless it `stands`
+/// (`Desc::stands`). The pinned Rapier is patched to order a step's new pairs, and the two
+/// colliders of each, by it (`README.md`, "The order of a pair"), so of two colliders the one
+/// that stands is first, and of two that move the lower key.
+pub(crate) const fn collider_code(key: StableKey, stands: bool) -> u128 {
+    let code = key_code(key);
+    if stands { code } else { code | MOVES }
+}
+
+/// The key of the collider whose `user_data` is `code`, whether it stands or not; `None` for a
+/// code no key has. Every reader of a collider's `user_data` goes through it: a body's and a
+/// joint's hold the [`key_code`] itself.
+pub(crate) fn collider_key(code: u128) -> Option<StableKey> {
+    key_from_code(code & !MOVES)
+}
+
 /// The key a [`key_code`] encodes, or `None` for a code no key has.
 pub(crate) fn key_from_code(code: u128) -> Option<StableKey> {
     let word = |shift: u32| (code >> shift) as u32;
@@ -192,6 +212,36 @@ mod tests {
         assert_eq!(key_from_code(0), None);
         assert_eq!(key_from_code(TAG_NET << TAG_SHIFT), None);
         assert_eq!(key_from_code(4 << TAG_SHIFT), None);
+    }
+
+    #[test]
+    fn what_stands_sorts_before_what_moves_whatever_the_keys() {
+        let keys = [
+            StableKey::Net(NetId::cooked(1)),
+            StableKey::Net(NetId::cooked(u64::MAX >> 1)),
+            StableKey::Predicted(PredictionKey {
+                player: PlayerId(u32::MAX),
+                input_tick: Tick(u32::MAX),
+                ordinal: u32::MAX,
+            }),
+            StableKey::Placeholder(u32::MAX),
+        ];
+        for one in keys {
+            for two in keys {
+                assert!(collider_code(one, true) < collider_code(two, false), "{one:?} {two:?}");
+                for stands in [false, true] {
+                    let codes = [one, two].map(|key| collider_code(key, stands));
+                    assert_eq!(codes[0].cmp(&codes[1]), one.cmp(&two), "{one:?} {two:?}");
+                }
+            }
+            for stands in [false, true] {
+                assert_eq!(collider_key(collider_code(one, stands)), Some(one));
+            }
+            // A body's code is not a collider's: the bit is no key's.
+            assert_eq!(key_from_code(collider_code(one, false)), None);
+        }
+        assert_eq!(collider_key(0), None);
+        assert_eq!(collider_key(MOVES), None);
     }
 
     #[test]

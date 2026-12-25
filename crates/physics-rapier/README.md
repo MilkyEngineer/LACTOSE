@@ -70,20 +70,22 @@ input holds them, then steps. Rapier's arenas, islands and broad-phase tree are 
 independent of the order of the calls between two steps (`tests/determinism.rs` builds the
 same scene in different orders, with noise, and compares the bytes), but they are a function
 of the row history (every create, remove, write and command, in order), not of the rows
-alone. A body's results depend on every body the world holds or held: far-away awake bodies
-that touch only each other can change them, and so do bodies stepped once and removed, whose
-freed arena slots later bodies take (`tests/determinism.rs` records both). Bit equality
-holds only between worlds whose row histories are identical; two worlds holding different
-body sets or histories are not bit-equal for the bodies they share. The history dependence
-is a property of large contact graphs and of a solver that has freed its slots, not of every
-body: a dynamic capsule on static geometry, one pushing a crate, one bumping a three-crate
-stack, one pressing two crates against a wall and fifty thrown bodies interacting were
-bit-equal over 900 to 1,800 ticks with far awake bodies present, arriving mid-run and awake
+alone. A body's results depend on every body the world holds: far-away awake bodies that
+touch only each other can change them (`tests/determinism.rs` records it). On bodies it held
+and removed they depend less than they did: later bodies take the freed arena slots, which
+until D203 set the order of their pairs ("The order of a pair", below), and the pile of that
+file now reports what it does without them. Bit equality is promised only between worlds
+whose row histories are identical; two worlds holding different body sets or histories are
+not bit-equal for the bodies they share ("Known gaps"). The history dependence is a property
+of large contact graphs and of a solver that has freed its slots, not of every body: a
+dynamic capsule on static geometry, one pushing a crate, one bumping a three-crate stack,
+one pressing two crates against a wall and fifty thrown bodies interacting were bit-equal
+over 900 to 1,800 ticks with far awake bodies present, arriving mid-run and awake
 throughout; the 150-body pile first differed by 2.7 mm at tick 238 and by 346 mm at tick
 400, and every body removed and recreated on the same solver differed from a fresh solver by
-0.4 mm to 7.6 m (D124). What a prediction world meets is the solver state the rows do not
-carry (warm starts, manifolds, sleep), which `lactose-predict` compares within a tolerance;
-the backend does not canonicalise.
+0.4 mm to 7.6 m (D124, read before the pairs were ordered by key). What a prediction world
+meets is the solver state the rows do not carry (warm starts, manifolds, sleep), which
+`lactose-predict` compares within a tolerance; the backend does not canonicalise.
 
 - A call with a value equal to the one recorded does nothing. Equality is bitwise on the
   canonical bits, so `0.0` and `-0.0` differ.
@@ -130,11 +132,45 @@ the backend does not canonicalise.
   in `And` mode: a pair interacts when each one's membership meets the other's filter.
 - **Keys.** Rapier's `user_data` on every body, collider and joint is the key's code: a tag
   (network, predicted, placeholder) above the key's own bits. The codes ascend as the keys
-  do and none is zero.
+  do and none is zero. A collider's has the top bit set beside the code, which no key uses,
+  unless the collider stands ("The order of a pair"); every reader here takes the key without
+  the bit (`collider_key` in `src/convert.rs`).
 - **Joints.** `Fixed`, `Spherical`, `Revolute` and `Prismatic` are Rapier's joints of the same
   name, anchored at `anchor_a` and `anchor_b` on the joint's `axis`; `limited` sets the
   `limit_min`/`limit_max` limits on the free axes (all three angular axes of a spherical
   joint).
+
+## The order of a pair
+
+The solver keeps a contact's memory in the frame of its pair's first collider and takes contacts
+in an order that follows the pairs', so which of two colliders is first, and which pair came
+first, is in the result. Rapier decides neither by anything two worlds share: the vendored patch
+(`vendor/README.md`, D203) sorts the pairs new in a step by their colliders' `user_data`, the
+lower first in each, and this crate writes there what the order is to be:
+
+- **What stands is first**, whatever the two keys are: a collider without a `RigidBody` row, a
+  region's mesh, and a body whose row says `Fixed`. The solver moves none of them, and none is
+  the one that is claimed or joined late.
+- **Of two that move, the lower key is first.** A kinematic body moves. So does a frozen one:
+  a region that freezes and thaws a body changes neither its collider nor its pairs' order.
+
+No two live colliders have one `user_data`, since each key has one collider, so the sort has no
+ties. The order is set when a pair begins and the pair keeps it until its two colliders part.
+A body changed between fixed and dynamic has its collider's `user_data` written at the next step,
+and only the pairs that begin from then on go by it.
+
+## A collider that leaves
+
+Rapier gives each touching pair a solver colour, marked as taken on both bodies, and does not
+take the mark back when one of the colliders is removed, so a body would keep a colour for every
+collider ever removed from under it, and the order its later contacts are solved in would be of
+its history. Every removal here, a body's, a bound mesh's and a replaced collider's, goes one way
+(`take_out` in `src/backend.rs`): the collider is made a sensor, the narrow phase is told, which
+ends its contacts as it ends those of two colliders that part and gives their colours back, and
+then it is removed. All of it happens inside one call, before the step's own work, so no query,
+command, copy or snapshot ever meets the sensor, and no overlap begins with it. A step reports
+the end as `physics-api` says it does: `Stopped`, once to each side, when the two touched and
+either collider has `events` at that time.
 
 ## What a step reports
 
@@ -164,14 +200,16 @@ Over the state the last step left (Rapier's broad-phase tree is updated at the e
 step). The tree finds candidates, the exact test decides, the answer is the least
 (distance, key), and `overlap` returns keys in ascending order. Sensors are skipped unless
 the filter asks for them; groups use the same `And` test as contacts; the excluded key is
-compared through `user_data`.
+compared with the one in the collider's `user_data`.
 
 ## The snapshot bytes
 
-`b"LPR1"`, then the postcard encoding of: the bookkeeping, gravity, the integration
+`b"LPR2"`, then the postcard encoding of: the bookkeeping, gravity, the integration
 parameters, the island manager, the broad phase, the narrow phase, the rigid-body set, the
 collider set, the impulse-joint set, the multibody-joint set and the soft-body set, in that
-order.
+order. Where a region's collision was unbound since the last step, its key and the bodies that
+parted from it follow, for the next step to report. The tag was `LPR1` before a collider's
+`user_data` said whether it stands (D203); bytes under it are refused.
 
 - **Shapes as values.** Rapier serialises a collider's shape through parry's
   `SharedShape`. The collider set is encoded with Rapier's own derive, decoded into an image
@@ -203,8 +241,9 @@ order.
   manager's solve groups and sleep-scan buffers, and the rigid-body set's default fixed
   body. Restoring is exact because the backend writes to Rapier only at the start of a
   step: whenever a snapshot is taken, the last step has drained every per-step queue, and
-  what is left at its default is a workspace or a cache the next step rebuilds. That
-  argument is checked by tests, not proven for every Rapier path: CCD, contact clustering,
+  what is left at its default is a workspace or a cache the next step rebuilds. One such
+  cache does not come back equal, the joint assembly after a jointed body is frozen ("Known
+  gaps"). The argument is checked by tests, not proven for every Rapier path: CCD, contact clustering,
   multibody joints and soft bodies are never used by this backend and are not covered.
 
 ## The copy
@@ -274,7 +313,8 @@ dropped and removed every few ticks, a tower of eighty boxes removed whole and r
 joints made and removed, freezes, type switches and shape swaps), the same file holds that
 a copy taken on one pool size restores on the others, that one copy restored twice into a
 backend steps the same both times and still encodes its bytes, and that a copy taken, the
-backend stepped on, and the copy restored steps as the first time.
+backend stepped on, and the copy restored steps as the first time. Neither scene freezes a body
+at a joint on a tick where that parts the two ("Known gaps").
 
 ## A region's collision
 
@@ -486,6 +526,35 @@ leaves to this backend:
 
 ## Known gaps
 
+- **A kinematic body goes by its key** ("The order of a pair"). What rests on a platform is
+  first or second in its pair as the two keys fall, so where the keys differ between two ends
+  the order does (`a_kinematic_platform_is_ordered_by_key` in `src/pairs.rs`). A `Fixed` row has
+  no such gap: `physics-api`'s sync gives a prediction world's backend a kinematic body for a
+  row no claim holds, but not for one that says `Fixed`, so it stands on both ends.
+- **A body changed between fixed and dynamic keeps its pairs' order until they part**, where a
+  world that met it as it is now has the other
+  (`a_body_that_changes_kind_keeps_its_pairs_order_until_they_part` in `src/pairs.rs`).
+- **What the patch does not order.** Pairs that end in one step leave the narrow phase in the
+  order of their arena slots, and each takes the last pair's place, so after pairs have ended
+  the order of those left can still be of the world's history, and so can the solver's islands
+  and warm starts. Two worlds with other histories are therefore near and not equal
+  (`distant_awake_bodies_change_what_the_pile_reports` in `tests/determinism.rs`). Nor are the
+  pairs of a sensor that is made solid sorted: the narrow phase turns its overlaps into
+  contacts itself, the last met first, where a collider that was solid when it met the same
+  bodies has the first met first
+  (`a_sensor_made_solid_has_its_pairs_from_the_last_met_to_the_first` in `src/pairs.rs`). Each
+  of those pairs still has its two sides in the order above.
+- **A restored world can step apart from the live one after a jointed body is frozen**, in the
+  last bits and from the next tick on. Rapier reuses the last step's joint assembly while
+  nothing it watches has changed (`reusable` in
+  `src/dynamics/solver/staged_island_solver/joints.rs` of the vendored crate), and the assembly
+  holds the frame of a joint at a fixed body in world space, from that body's pose
+  (`transform_to_solver_body_space` in `src/dynamics/joint/generic_joint.rs`). The step that
+  takes a freeze rounds the pose once more after the assembly is made, so the live world keeps a
+  frame that a restored one, which has no assembly and makes it anew, does not get. Neither the
+  bytes nor the copy carries the assembly
+  (`a_restored_world_steps_apart_after_a_jointed_body_is_frozen` in `tests/copy.rs`, ignored, and
+  `docs/verification.md`). No thaw was seen to do it.
 - **The sign of zero in `min` and `max`** (architecture section 8.2): `f64::max` and the
   `wide` SIMD lanes can return zeros of different sign on x86-64 and AArch64. No patch under
   fifty lines closes it. The conformance scene, the limited hinge, which runs the limit

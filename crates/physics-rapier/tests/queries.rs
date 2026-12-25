@@ -9,7 +9,9 @@ use crate::support;
 
 use lactose_core::StableKey;
 use lactose_math::{Scalar, Vec3};
-use lactose_physics_api::{CollisionGroups, PhysicsBackend, QueryFilter, Ray, Shape, Transform};
+use lactose_physics_api::{
+    CollisionGroups, PhysicsBackend, QueryFilter, Ray, RigidBody, Shape, Transform,
+};
 use support::*;
 
 const NEAR: u64 = 1;
@@ -124,6 +126,39 @@ fn overlap_appends_in_ascending_key_order_each_key_once() {
         let mut hits = vec![sentinel];
         b.overlap(&Shape::sphere(Scalar::ONE), &Transform::IDENTITY, &QueryFilter::ALL, &mut hits);
         assert_eq!(hits, [sentinel, key(1), key(3), key(5), key(8), key(12)], "{threads} threads");
+    }
+}
+
+/// Whatever a body is, and so whatever the solver's collider says of whether it stands (D203),
+/// each query names it by its key and leaves it out by its key.
+#[test]
+fn each_query_names_and_excludes_a_body_of_every_kind() {
+    let body = key(TIED_LOW);
+    let kinds = [None, Some(RigidBody::fixed()), Some(RigidBody::kinematic()), Some(floating())];
+    for (kind, row) in kinds.into_iter().enumerate() {
+        for frozen in [false, true] {
+            let mut b = backend(1);
+            create(&mut *b, body, row, Some(ball()), at(0.0, 0.0, 10.0));
+            b.set_frozen(body, frozen);
+            step(&mut *b, 1, &[]);
+            let forward = v(0.0, 0.0, 1.0);
+            let ray = Ray::new(Vec3::ZERO, forward, s(100.0));
+            let (probe, from) = (Shape::sphere(Scalar::HALF), Transform::IDENTITY);
+            let without = QueryFilter { exclude: Some(body), ..QueryFilter::ALL };
+            let other = QueryFilter { exclude: Some(key(NEAR)), ..QueryFilter::ALL };
+            for (filter, expected) in
+                [(QueryFilter::ALL, Some(body)), (other, Some(body)), (without, None)]
+            {
+                let case = format!("kind {kind}, frozen {frozen}, {filter:?}");
+                let hit = b.cast_ray(&ray, &filter).map(|hit| hit.body);
+                assert_eq!(hit, expected, "a ray: {case}");
+                let hit = b.cast_shape(&probe, &from, forward, s(100.0), &filter);
+                assert_eq!(hit.map(|hit| hit.body), expected, "a cast: {case}");
+                let mut hits = Vec::new();
+                b.overlap(&probe, &at(0.0, 0.0, 10.0), &filter, &mut hits);
+                assert_eq!(hits, Vec::from_iter(expected), "an overlap: {case}");
+            }
+        }
     }
 }
 

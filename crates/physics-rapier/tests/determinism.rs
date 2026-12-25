@@ -3,10 +3,10 @@
 //! steps: a pile stepped on one, two and four solver threads, and built in different orders
 //! with writes, removals and re-creations between two steps that end at the same rows,
 //! reports the same bodies and events every tick and writes the same bytes. They are not
-//! functions of a body's own rows: what the pile reports depends on every body the world
-//! holds or held, far-away awake bodies that touch only each other included, and on bodies
-//! stepped once and removed. Bit equality holds only between worlds whose row histories are
-//! identical.
+//! functions of a body's own rows: what the pile reports depends on the other bodies the world
+//! holds, far-away awake bodies that touch only each other included. Bodies stepped once and
+//! removed no longer change it. Bit equality is promised only between worlds whose row
+//! histories are identical.
 
 #![forbid(unsafe_code)]
 
@@ -234,13 +234,13 @@ fn history(threads: usize, far: &[u64], what: Far, ticks: u32) -> Vec<Seen> {
         .collect()
 }
 
-/// Review S2, `docs/verification.md`: results depend on the arenas' history. Unrelated
-/// bodies stepped once and removed leave free slots that the late balls take ahead of
-/// where they would be: the pile is equal up to then and differs after. The control keeps
-/// the same scene, which within these 120 ticks happens not to reach the pile (over longer
-/// runs it does: `distant_awake_bodies_change_what_the_pile_reports`).
+/// Review S2, and D203 for what closed it: unrelated bodies stepped once and removed leave free
+/// slots in the arenas, which the late balls take ahead of where they would be, and the pile
+/// reports what it does without them, tick for tick. The control keeps the same scene, which
+/// within these 120 ticks happens not to reach the pile (over longer runs it does:
+/// `distant_awake_bodies_change_what_the_pile_reports`).
 #[test]
-fn what_the_pile_reports_depends_on_the_arena_history() {
+fn what_the_pile_reports_does_not_depend_on_the_arena_history() {
     let above: Vec<u64> = (DISTANT..DISTANT + 7).collect();
     let below = [2, 3, 4, 6, 7, 8, 9];
     assert!(below.iter().all(|&n| n < FIRST && n != FLOOR && n != PADDLE));
@@ -249,11 +249,9 @@ fn what_the_pile_reports_depends_on_the_arena_history() {
         let kept = history(threads, &above, Far::Kept, TICKS);
         assert_eq!(first_difference(&alone, &kept), None, "{threads} threads, the control");
         for far in [&above[..], &below[..]] {
-            let removed = first_difference(&alone, &history(threads, far, Far::Removed(1), TICKS));
-            assert!(
-                removed.is_some_and(|tick| tick >= LATE),
-                "{threads} threads, {far:?} removed: {removed:?}"
-            );
+            let removed = history(threads, far, Far::Removed(1), TICKS);
+            let differs = first_difference(&alone, &removed);
+            assert_eq!(differs, None, "{threads} threads, {far:?} removed");
         }
     }
 }

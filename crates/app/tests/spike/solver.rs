@@ -1,8 +1,8 @@
 //! What the spike's probes see of the two solvers, and what they change of them: a backend
 //! that wraps the one `app` built, put in its place by a setup function of the probed games.
 //! It keeps each tick's snapshot bytes and which bodies were awake, and it can put the
-//! server's solver state into the client's at a rollback, or rebuild a solver from the rows
-//! it was given. No recorded scene uses it.
+//! server's solver state into the client's at a rollback, or put each body that may sleep
+//! into both solvers anew. No recorded scene uses it.
 
 use super::terrain::{Cell, Ground};
 use super::*;
@@ -21,34 +21,12 @@ use lactose_sim::SimulationBuilder;
 /// How many ticks of bytes and of awake bodies each end keeps.
 const KEPT: u32 = 64;
 
-/// A solver rebuilt from the rows it was given, before a step: it keeps the bodies and
-/// loses everything else its past steps left in it.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Rebuild {
-    /// The one end that does it, or both.
-    pub(super) only: Option<Side>,
-    /// The first tick, and the ticks from one to the next if there is more than one.
-    pub(super) first: u32,
-    pub(super) every: Option<u32>,
-}
-
-impl Rebuild {
-    fn is_due(self, side: Side, tick: u32) -> bool {
-        self.only.is_none_or(|only| only == side)
-            && tick.checked_sub(self.first).is_some_and(|since| {
-                since == 0 || self.every.is_some_and(|every| since.is_multiple_of(every))
-            })
-    }
-}
-
 /// What a probe changes of the solvers.
 #[derive(Clone, Copy, Default, Debug)]
 pub(super) struct Levers {
     /// The client's next rollback at or after a baseline's tick restores the server's bytes
     /// of the tick it goes back to in place of its own: the bytes every so many ticks.
     pub(super) baseline: bool,
-    /// The solvers rebuilt from the rows, and when.
-    pub(super) rebuild: Option<Rebuild>,
     /// At this phase of every cycle, before its step, what both ends do to each body that
     /// may sleep.
     pub(super) at_phase: Option<(u32, Touch)>,
@@ -61,7 +39,7 @@ pub(super) struct Levers {
 
 impl Levers {
     pub(super) const NONE: Self =
-        Self { baseline: false, rebuild: None, at_phase: None, uneven: false, cells: false };
+        Self { baseline: false, at_phase: None, uneven: false, cells: false };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -205,8 +183,6 @@ pub(super) fn watch(world: &mut World) -> Result<()> {
         .build()
         .map_err(|error| invalid(error.to_string()))?;
     let inner = lactose_physics_rapier::backend(pool);
-    let mut empty = Vec::new();
-    inner.snapshot(&mut empty)?;
     let end = Arc::new(End::default());
     let levers = *LEVERS.lock().unwrap_or_else(PoisonError::into_inner);
     let ground = if levers.uneven { Some(uneven_ground()?) } else { None };
@@ -215,7 +191,6 @@ pub(super) fn watch(world: &mut World) -> Result<()> {
         side,
         end: Arc::clone(&end),
         levers,
-        empty,
         ground,
         cells: levers.cells.then(Ground::default),
         told: BTreeMap::new(),
@@ -261,8 +236,6 @@ struct Watched {
     side: Side,
     end: Arc<End>,
     levers: Levers,
-    /// The bytes of the empty solver.
-    empty: Vec<u8>,
     /// What the floor's row is bound to in place of its own collider.
     ground: Option<Arc<dyn BuiltMesh>>,
     /// The terrain's cells it holds.
@@ -317,12 +290,6 @@ impl Watched {
         }
     }
 
-    /// The solver as a new one.
-    fn empty(&mut self) {
-        self.inner.restore(&self.empty).expect("the empty solver's own bytes");
-        self.cells = self.levers.cells.then(Ground::default);
-    }
-
     fn put(&mut self, key: StableKey, told: &Told) {
         let desc = BodyDesc {
             body: told.body,
@@ -343,16 +310,7 @@ impl Watched {
 
     /// The levers that act before the step of `tick`; the wake commands they add to it.
     fn before(&mut self, tick: Tick) -> Vec<PhysicsCommand> {
-        let rebuilt = self.levers.rebuild.is_some_and(|rebuild| rebuild.is_due(self.side, tick.0));
-        if rebuilt {
-            self.empty();
-        }
         self.settle(tick.0);
-        if rebuilt {
-            for (key, told) in self.told.clone() {
-                self.put(key, &told);
-            }
-        }
         match self.levers.at_phase {
             Some((phase, Touch::Wake)) if tick.0 % CYCLE == phase => {
                 // A command that changes nothing wakes nothing, and this force is too small
@@ -486,9 +444,7 @@ impl PhysicsBackend for Watched {
         seen.bodies.insert(tick, bodies.collect());
         seen.bodies.retain(|&at, _| at + KEPT > tick);
         let phase = self.levers.at_phase.map(|(phase, _)| phase);
-        if self.levers.rebuild.is_some_and(|rebuild| rebuild.is_due(self.side, tick))
-            || phase == Some(tick % CYCLE)
-        {
+        if phase == Some(tick % CYCLE) {
             seen.lever_us.push(micros(ready - start));
         } else {
             seen.step_us.push(micros(stepped - ready));

@@ -14,7 +14,7 @@
 //! The copy a prediction slot holds ([`WorldCopy`]) is the same parts cloned, written
 //! through the same encoder when its bytes are asked for.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -38,11 +38,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::Rapier;
 use crate::book::{Book, Key, Plain};
-use crate::collision::{Bound, Collisions};
-use crate::convert::{key_code, key_from_code, shape_of, shared_shape};
+use crate::collision::{Bound, Collisions, Unbound};
+use crate::convert::{collider_code, collider_key, key_code, shape_of, shared_shape};
 
-/// The first bytes of every snapshot: the format and its version.
-const TAG: &[u8; 4] = b"LPR1";
+/// The first bytes of every snapshot: the format and its version. The second version's
+/// colliders say in their `user_data` whether they stand, and its unbound collisions name the
+/// bodies that parted from them.
+const TAG: &[u8; 4] = b"LPR2";
 
 fn invalid(message: &'static str) -> Error {
     Error::new(ErrorKind::InvalidData, message)
@@ -212,8 +214,8 @@ struct WorldOwned {
 }
 
 /// The collisions unbound since the last step, written after the world only when there
-/// are any, as (collider index, generation, key code) in handle order.
-type Unbound = Vec<(u32, u32, u128)>;
+/// are any, as (collider index, generation, key, the bodies parted from it) in handle order.
+type UnboundList = Vec<(u32, u32, Key, BTreeSet<Key>)>;
 
 /// Rapier's encoding of `colliders`, decoded as the image, with each shape as built.
 fn image_of(colliders: &ColliderSet) -> Result<SetImage<SharedShape>> {
@@ -304,7 +306,7 @@ fn shapes_in(image: SetImage<Slot>, live: &Rapier) -> Result<(ColliderSet, Colli
             Ok(shared_shape(&shape))
         }
         Slot::Mesh(version) => {
-            let key = key_from_code(code).ok_or_else(|| invalid("a collision with no key"))?;
+            let key = collider_key(code).ok_or_else(|| invalid("a collision with no key"))?;
             let Some(bound) =
                 live.collisions.bound.get(&Key(key)).filter(|bound| bound.version == version)
             else {
@@ -434,11 +436,13 @@ fn encode(parts: &Parts<'_>, out: &mut Vec<u8>) -> Result<()> {
         multibody_joints: parts.multibody_joints,
         soft_bodies: parts.soft_bodies,
     };
-    let unbound: Unbound = parts
+    let unbound: UnboundList = parts
         .collisions
         .unbound
         .iter()
-        .map(|(&(index, generation), &key)| (index, generation, key_code(key)))
+        .map(|(&(index, generation), unbound)| {
+            (index, generation, Key(unbound.key), unbound.parted.clone())
+        })
         .collect();
     let start = out.len();
     out.extend_from_slice(TAG);
@@ -618,11 +622,12 @@ pub(crate) fn read(bytes: &[u8], live: &Rapier) -> Result<(PhysicsWorld, Book, C
     let body = bytes.strip_prefix(TAG).ok_or_else(|| invalid("not a physics snapshot"))?;
     let (image, rest): (WorldOwned, _) =
         postcard::take_from_bytes(body).map_err(|_| invalid("not the bytes of a physics world"))?;
-    let unbound: Unbound = if rest.is_empty() {
+    let unbound: UnboundList = if rest.is_empty() {
         Vec::new()
     } else {
         let after = || invalid("bytes after the physics world");
-        let (unbound, rest): (Unbound, _) = postcard::take_from_bytes(rest).map_err(|_| after())?;
+        let (unbound, rest): (UnboundList, _) =
+            postcard::take_from_bytes(rest).map_err(|_| after())?;
         // Written only when there are any.
         if unbound.is_empty() || !rest.is_empty() {
             return Err(after());
@@ -630,9 +635,9 @@ pub(crate) fn read(bytes: &[u8], live: &Rapier) -> Result<(PhysicsWorld, Book, C
         unbound
     };
     let (colliders, mut collisions) = shapes_in(image.colliders, live)?;
-    for (index, generation, code) in unbound {
-        let key = key_from_code(code).ok_or_else(|| invalid("an unbound collision with no key"))?;
-        let fresh = collisions.unbound.insert((index, generation), key).is_none();
+    for (index, generation, Key(key), parted) in unbound {
+        let unbound = Unbound { key, parted };
+        let fresh = collisions.unbound.insert((index, generation), unbound).is_none();
         if !fresh || colliders.get(ColliderHandle::from_raw_parts(index, generation)).is_some() {
             return Err(invalid("an unbound collision's collider is still in the solver"));
         }
@@ -681,6 +686,7 @@ fn check(world: &PhysicsWorld, book: &Book, collisions: &Collisions) -> Result<(
         bodies += 1;
         if let Some(handle) = live.collider {
             let collider = world.colliders.get(handle).ok_or_else(mismatch)?;
+            let code = collider_code(key.0, live.held.unwrap_or(entry.wanted).stands());
             if collider.user_data != code || collider.parent() != Some(live.body) {
                 return Err(mismatch());
             }
@@ -697,10 +703,15 @@ fn check(world: &PhysicsWorld, book: &Book, collisions: &Collisions) -> Result<(
     }
     for (key, bound) in &collisions.bound {
         let collider = world.colliders.get(bound.collider).ok_or_else(mismatch)?;
-        if collider.user_data != key_code(key.0) || collider.parent().is_some() {
+        if collider.user_data != collider_code(key.0, true) || collider.parent().is_some() {
             return Err(mismatch());
         }
         colliders += 1;
+    }
+    // A body that parted at an unbind is held, or removed since and waiting for the step.
+    let known = |key: &Key| book.bodies.contains_key(key) || book.doomed_bodies.contains_key(key);
+    if !collisions.unbound.values().all(|unbound| unbound.parted.iter().all(known)) {
+        return Err(mismatch());
     }
     for (key, entry) in &book.joints {
         if !book.bodies.contains_key(&entry.body_a) || !book.bodies.contains_key(&entry.body_b) {
@@ -882,6 +893,33 @@ mod tests {
         assert!(read(&written(&short), &backend).is_err());
     }
 
+    /// Bytes written before a collider said whether it stands (D203) are refused and change
+    /// nothing: by their tag, and by the check alone where one is forged, since each body the
+    /// solver moves lacks the bit.
+    #[test]
+    fn bytes_from_before_a_collider_said_whether_it_stands_are_refused() {
+        let mut backend = stepped();
+        let mut bytes = Vec::new();
+        backend.snapshot(&mut bytes).unwrap();
+        let mut earlier = bytes.clone();
+        earlier[..4].copy_from_slice(b"LPR1");
+        let error = backend.restore(&earlier).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+
+        let mut without = Rapier::new(Arc::clone(&backend.pool));
+        without.restore(&bytes).unwrap();
+        let handle = without.book.bodies[&Key(key(1))].live.unwrap().collider.unwrap();
+        without.world.colliders.get_mut(handle).unwrap().user_data = key_code(key(1));
+        let mut forged = Vec::new();
+        without.snapshot(&mut forged).unwrap();
+        let error = backend.restore(&forged).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+
+        let mut after = Vec::new();
+        backend.snapshot(&mut after).unwrap();
+        assert_eq!(after, bytes, "the world is as it was");
+    }
+
     /// `stepped()` with a flat square of two triangles under the bodies bound as region
     /// one's collision, not yet stepped on, and the structure and key it is bound under.
     fn bound() -> (Rapier, Arc<dyn BuiltMesh>, StableKey) {
@@ -935,7 +973,7 @@ mod tests {
             let zero = ColliderMassProps::MassProperties(Box::<MassProperties>::default());
             assert!(collider.mprops == zero, "after {tick:?}");
             assert!(collider.parent.is_none(), "a collision is attached to no body");
-            assert_eq!(collider.user_data, key_code(key));
+            assert_eq!(collider.user_data, collider_code(key, true));
             // No flag, so nothing but the hierarchy was computed.
             let collider = &backend.world.colliders[handle];
             let mesh = collider.shape().as_trimesh().expect("a collision's shape is its mesh");

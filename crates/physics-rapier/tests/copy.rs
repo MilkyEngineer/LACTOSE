@@ -453,3 +453,35 @@ fn a_copy_restored_into_the_backend_that_stepped_on_from_it_steps_as_the_first_t
         assert!(restored >= 10, "restored at {restored} points");
     }
 }
+
+/// What happens today and is to be mended, `README.md`, "Known gaps": the tick after a jointed
+/// body is frozen, a restored world steps apart from the live one in the last bits. The live
+/// solver keeps the joint assembly of the step before, with the frozen body's pose as it was
+/// when that was made; the restored one makes its own, from the pose the step left. Whether the
+/// two poses differ hangs on their rounding, so this counts the places of the second ball that
+/// show it, and holds that each shows it on that tick.
+#[test]
+#[ignore = "a known gap: the restored world is to step as the live one, and does not"]
+fn a_restored_world_steps_apart_after_a_jointed_body_is_frozen() {
+    const FROZEN: u32 = 10;
+    let small = || Some(Collider::new(Shape::sphere(s(0.3))));
+    let joint = Joint::new(JointKind::Spherical, key(1), key(2))
+        .with_anchors(v(0.0, 0.6, 0.0), v(0.0, -0.6, 0.0));
+    let apart = |place: u32| {
+        let (mut live, mut restored) = (backend(1), backend(1));
+        let x = 1.0 + f64::from(place) / 128.0;
+        create(&mut *live, key(1), Some(RigidBody::dynamic()), small(), at(0.1, 5.0, 0.2));
+        create(&mut *live, key(2), Some(RigidBody::dynamic()), small(), at(x, 5.0, 0.0));
+        live.create_joint(key(SPHERICAL), &joint, key(1), key(2)).unwrap();
+        (1..=FROZEN + 10).find(|&tick| {
+            if tick == FROZEN {
+                live.set_frozen(key(2), true);
+            }
+            let copy = live.copy().unwrap();
+            restored.restore_copy(&*copy).unwrap();
+            step(&mut *live, tick, &[]).bodies != step(&mut *restored, tick, &[]).bodies
+        })
+    };
+    let ticks: Vec<u32> = (0..200).filter_map(apart).collect();
+    assert_eq!(ticks, [FROZEN + 1; 38]);
+}
