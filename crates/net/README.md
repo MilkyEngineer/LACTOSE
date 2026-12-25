@@ -153,10 +153,12 @@ them. So `net-pack` builds on `net-api-m4`, as `net-client` does.
   no peer causes, and to drop a gathered frame would cost every client a resync, so
   neither drops: `ServerSession::backlog` reports both, and `app` runs its packer at
   least once a send interval and logs a backlog that grows. Connections and their ends wait
-  for the session and for the packer, two entries for each, and these a peer does cause: UDP
-  bounds them, since an address makes no more once `CLOSED_PER_ADDRESS_CAP` connections for
-  each its cap allows have ended in the last two `COOKIE_SECONDS`, sixteen at the default;
-  the loopback does not, whose dialler is the caller's own. A client's staged frames wait
+  for the session and for the packer, two entries for each, and these a peer does cause. UDP
+  bounds them for one address, which makes no more once `CLOSED_PER_ADDRESS_CAP` connections
+  for each its cap allows have ended in the last two `COOKIE_SECONDS`, sixteen at the default,
+  and for all of them only while at most 64 addresses do this, at the default: past that
+  nothing bounds what waits but how fast the server reads connects ("The transports"). The
+  loopback bounds none, whose dialler is the caller's own. A client's staged frames wait
   for a frame loop that does not poll (a window being dragged, a debugger); they are
   acknowledged before they are read, so the server does not slow down, and they have a
   bound: at one more than `MAX_FRAMES_UNREAD` the network half drops every frame that
@@ -301,28 +303,41 @@ test that needs datagrams to wait unread sends fewer than these.
   a connect over `connections` `Full`, over `per_address` `AddressFull`. The caps count
   keys: two live connections of one key count as one, and a third is refused `Full`. So the
   player whose link dropped takes the seat back on a full server, where the dead connection
-  stands until its timeout (decision 5.8); an address that dials twice with each of its keys
-  takes nobody's place by it; and a server holds at most twice its cap of connections. A
-  connect those caps let pass is refused `AddressFull` all the same, whatever its key, while
-  the server remembers `CLOSED_PER_ADDRESS_CAP` times `per_address` ended connections of its
-  address, sixteen at the default: each of an address's players may drop and come back four
-  times in two `COOKIE_SECONDS`, and no address makes and ends connections without end. A
-  host whose players share an address raises `per_address`, which raises both; a swarm on
-  127.0.0.1 gives it as many as it has clients. A server that has given every connection ID,
-  2^32 - 1 of them, refuses each connect `Full` until it is started again; at the default,
-  one address would take decades to use them up. An
-  address is an IPv4 address whole or the first 64 bits of an IPv6 one, and the port is no
-  part of it. An IPv4 address mapped into an IPv6 one (`::ffff:0:0/96`) is that IPv4
-  address, since a socket that serves both families reports every IPv4 peer so, and by 64
-  bits they would all be one address; no other IPv6 address that holds an IPv4 one is told
-  apart from its neighbours. A connect whose token cannot be drawn because `Entropy::fill`
-  failed, or whose token the same peer holds already, is dropped unanswered and counted
-  (`without_entropy`). `player_key` answers the credential of the connect. A dial resends
-  its current step every 250 ms of the instants given and gives up, `TimedOut`, at
-  `CONNECTION_TIMEOUT` from its first `poll`, whatever step it reached; it drops and counts
-  a cookie, an accept or a refuse that is not its dial's. `UdpPacket::parse` is the only
-  parser of what a socket yields: a refuse for a mismatch parses to the server's whole
-  handshake (`UdpRefusal`), and the client makes the trait's `Refusal` of it with
+  stands until its timeout (decision 5.8), unless its address has spent what it may end, which
+  the next sentences say; an address that dials twice with each of its keys takes nobody's
+  place by it; and a server holds at most twice its cap of connections. A connect those caps
+  let pass is refused `AddressFull` all the same, whatever its key, while the server remembers
+  `CLOSED_PER_ADDRESS_CAP` times `per_address` ended connections of its address, sixteen at
+  the default, each for two `COOKIE_SECONDS`. Those sixteen are the address's together and no
+  player's own: a neighbour that connects and leaves can spend them, and a player of that
+  address whose link dropped is then refused, the trade of its own seat with it, until enough
+  of them expire; a neighbour that goes on, and is quicker to each, keeps it out for as long.
+  The bound holds while at most `MAX_CLOSED_REMEMBERED` over `CLOSED_PER_ADDRESS_CAP` times
+  `per_address` addresses do this, 1024 / (4 * 4) = 64 at the default, since the server
+  remembers `MAX_CLOSED_REMEMBERED` ended connections of all addresses together and forgets
+  the oldest. When more of them take turns, each address's are forgotten before they count,
+  none is refused for them, and what the cap keeps out is back: connections made and ended as
+  fast as the server reads connects, two entries for the session and two for the packer each,
+  and a connect repeated for a forgotten one, which makes a connection nobody holds. So many
+  addresses need not be many hosts: a home line may hold 256 of IPv6, a /64 each. The server
+  does not refuse connects while its list is full, since whoever kept it full would then keep
+  every other address out. A host whose players share an address raises `per_address`, which
+  raises both caps and lowers the count of addresses; a swarm on 127.0.0.1 gives it as many as
+  it has clients. A server that has given every connection ID, 2^32 - 1 of them, refuses each
+  connect `Full` until it is started again; at the default, one address would take decades to
+  use them up, and more addresses than the bound holds for could do it in days. An address is
+  an IPv4 address whole or the first 64 bits of an IPv6 one, and the port is no part of it. An
+  IPv4 address mapped into an IPv6 one (`::ffff:0:0/96`) is that IPv4 address, since a socket
+  that serves both families reports every IPv4 peer so, and by 64 bits they would all be one
+  address; no other IPv6 address that holds an IPv4 one is told apart from its neighbours. A
+  connect whose token cannot be drawn because `Entropy::fill` failed, or whose token the same
+  peer holds already, is dropped unanswered and counted (`without_entropy`). `player_key`
+  answers the credential of the connect. A dial resends its current step every 250 ms of the
+  instants given and gives up, `TimedOut`, at `CONNECTION_TIMEOUT` from its first `poll`,
+  whatever step it reached; it drops and counts a cookie, an accept or a refuse that is not
+  its dial's. `UdpPacket::parse` is the only parser of what a socket yields: a refuse for a
+  mismatch parses to the server's whole handshake (`UdpRefusal`), and the client makes the
+  trait's `Refusal` of it with
   `Handshake::check`. One `poll` reads at most `MAX_DATAGRAMS_PER_POLL` datagrams and yields
   their events in the socket's order; `poll` and `send` never block, and `wait` is the one
   call that may. One server `poll` yields the connections its owner closed since the last

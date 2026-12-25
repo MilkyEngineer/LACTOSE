@@ -683,18 +683,20 @@ fn a_dial_that_nobody_answers_gives_up() {
     }
 }
 
-/// A server that gives a cookie and never an answer: the dial's ten seconds are the whole
-/// dial's.
+/// A server that gives a cookie, then a newer one, and never an answer: the connect is resent
+/// with the newer, and the dial's ten seconds are the whole dial's.
 #[test]
 fn a_dial_with_a_cookie_gives_up_as_soon() {
     let mut client = Dialler::new(1);
     let began = Instant::now();
     let nonce = client.end.dial.nonce;
     client.poll(began, &[]);
-    let cookie = bytes(&UdpPacket::Cookie { nonce, cookie: &[1; 32] });
-    let returned = client.poll(began + Duration::from_secs(9), &[(cookie, host(SERVER))]);
-    let expected = connect(nonce, &[1; 32], key(1));
-    assert_eq!(returned, Some(expected), "the first cookie is returned at once");
+    let cookie = |byte| (bytes(&UdpPacket::Cookie { nonce, cookie: &[byte; 32] }), host(SERVER));
+    let returned = began + Duration::from_secs(9);
+    let expected = |byte| Some(connect(nonce, &[byte; 32], key(1)));
+    assert_eq!(client.poll(returned, &[cookie(1)]), expected(1), "the first, returned at once");
+    assert_eq!(client.poll(returned, &[cookie(2)]), None, "the newer waits for the resend");
+    assert_eq!(client.poll(returned + DIAL_RESEND, &[]), expected(2), "the newer is resent");
     assert_eq!(client.poll(began + Duration::from_secs(10), &[]), None);
     assert!(matches!(
         client.events[..],

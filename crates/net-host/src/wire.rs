@@ -96,19 +96,29 @@
 //!   not part of it. An IPv4 address mapped into an IPv6 one (`::ffff:0:0/96`) is that
 //!   IPv4 address, since a socket that serves both families reports every IPv4 peer so;
 //!   no other IPv6 address that holds an IPv4 one is told apart from its neighbours. So
-//!   the player whose link dropped takes the seat back on a full
-//!   server, where the dead connection still stands until its timeout (decision 5.8), and
-//!   an address gains nothing by dialling twice with each of its keys: its second
-//!   connections take nobody's place. A server holds at most twice its cap of connections,
-//!   and the second of a key is one a seat's trade ends within a timeout.
+//!   the player whose link dropped takes the seat back on a full server, where the dead
+//!   connection still stands until its timeout (decision 5.8), unless its address has spent
+//!   what it may end (below), and an address gains nothing by dialling twice with each of
+//!   its keys: its second connections take nobody's place. A server holds at most twice its
+//!   cap of connections, and the second of a key is one a seat's trade ends within a timeout.
 //! - What an address may end. A connect those caps let pass is refused `3` all the same,
 //!   whatever its key, if the server remembers [`CLOSED_PER_ADDRESS_CAP`] times the cap
 //!   for one address of ended connections from the connect's address. So once that many
 //!   have ended in two [`COOKIE_SECONDS`], sixteen at the default cap, the address makes no
 //!   more, where it could else make and end thousands a second inside its caps, hand the
 //!   server's owner two events for each, and push what the server remembers of every other
-//!   address out. A host whose players share an address raises the cap for one address, and this
-//!   rises with it.
+//!   address out. They are the address's together and no player's own: a neighbour that
+//!   connects and leaves can spend them, and a player of that address whose link dropped is
+//!   then refused, the trade of its own seat with it, until enough of them expire. A host
+//!   whose players share an address raises the cap for one address, and this rises with it.
+//! - Where that bound ends. It holds while at most [`MAX_CLOSED_REMEMBERED`] divided by
+//!   [`CLOSED_PER_ADDRESS_CAP`] times the cap for one address do this, 64 addresses at the
+//!   default. When more take turns, each address's ended connections are forgotten before
+//!   they count, none is refused for them, and all that the last rule keeps out is back,
+//!   with a connect replayed for a forgotten connection, which makes one nobody holds. So
+//!   many addresses need not be many hosts: a home line may hold 256 of IPv6, a /64 each. The
+//!   server does not refuse connects while it remembers as many as it can, since whoever kept
+//!   it so would then keep every other address out.
 //! - A connect the server accepts creates the connection and draws its token from the
 //!   source of randomness. If the source gives none, or one that a connection from the
 //!   same address and port has, the connect is dropped unanswered and counted, and the
@@ -439,9 +449,12 @@ pub const MAX_CLOSED_REMEMBERED: usize = 1024;
 
 /// How many ended connections of one address, for each connection the cap for one address
 /// allows, a server remembers before it refuses that address's next connect `3`: at
-/// [`DEFAULT_CONNECTIONS_PER_ADDRESS`], sixteen ended in two [`COOKIE_SECONDS`], so that
-/// each of an address's players may drop and come back four times in that time. Above a cap
-/// for one address of 256 this passes [`MAX_CLOSED_REMEMBERED`] and bounds nothing.
+/// [`DEFAULT_CONNECTIONS_PER_ADDRESS`], sixteen ended in two [`COOKIE_SECONDS`]. That is as if
+/// each of an address's players dropped and came back four times in that time, but the sixteen
+/// are the address's together, and one of its players can spend them all. It bounds what is made
+/// and ended while at most [`MAX_CLOSED_REMEMBERED`] divided by this times the cap for one
+/// address do so, 64 addresses at the default; above a cap for one address of 256 it bounds
+/// nothing.
 pub const CLOSED_PER_ADDRESS_CAP: usize = 4;
 
 /// The most hellos a server answers in one `poll`. A hello it answers is the dearest

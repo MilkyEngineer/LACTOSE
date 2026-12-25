@@ -292,6 +292,27 @@ fn a_handle_dropped_alone_ends_the_thread() {
     assert_eq!(hear(&mut client), (Vec::new(), DisconnectReason::Remote));
 }
 
+/// The handle's share of the slot, held past the drop as a caller that is slow to let go of it
+/// holds it: the thread still drops the half itself, and leaves it to nobody who comes last.
+#[test]
+fn a_dropped_handles_half_is_dropped_by_the_thread_though_the_slot_is_held() {
+    let (mut half, _client) = loopback();
+    let (dropped, was_dropped) = channel();
+    half.dropped = Some(dropped);
+    let thread = NetworkThread::spawn(&StdPlatform, "network", half).unwrap();
+    let held = Arc::clone(&thread.shared);
+    drop(thread);
+    // The thread lets go of its share as it ends.
+    let began = Instant::now();
+    while Arc::strong_count(&held) > 1 {
+        waited(began, "the thread to end", &());
+        thread::yield_now();
+    }
+    drop(held);
+    let by = was_dropped.recv_timeout(BOUND).expect("the half is dropped");
+    assert_eq!(by.as_deref(), Some("network"));
+}
+
 /// A half that is over ends its thread with nobody asking, and is still there for `stop`,
 /// or is dropped with the handle.
 #[test]

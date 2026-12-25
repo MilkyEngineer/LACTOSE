@@ -65,7 +65,8 @@ pub trait Link {
     fn pair(&mut self, key: PlayerKey) -> (Self::Server, Self::Client);
 
     /// Another client's transport, not polled yet, whose dial presents `key` to the server
-    /// the last [`pair`](Self::pair) made.
+    /// the last [`pair`](Self::pair) made. The key may have a live connection already: that
+    /// server admits two keys and a second live connection of either, or it fails [`run`].
     fn dial(&mut self, key: PlayerKey) -> Self::Client;
 
     /// The time of the next poll of an end, never earlier than the last it answered:

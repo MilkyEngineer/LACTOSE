@@ -64,10 +64,12 @@ pub struct UdpServerConfig {
     /// It bounds what an address ends too: a connect is refused with
     /// `Refusal::AddressFull` while the server remembers
     /// `lactose_net_host::wire::CLOSED_PER_ADDRESS_CAP` times this many ended connections
-    /// of its address, which is for two `COOKIE_SECONDS`: sixteen at the default. A host
-    /// whose clients share one address gives this as many as those clients, `connections`
-    /// for a swarm's on 127.0.0.1, and each of them may then drop and come back four times
-    /// in that time.
+    /// of its address, which is for two `COOKIE_SECONDS`: sixteen at the default. They are
+    /// the address's together, so one of its clients can spend them and keep another that
+    /// dropped out until they expire, and they bound nothing once more than 64 addresses, at
+    /// the default, make and end connections at once ("The transports" in the README). A
+    /// host whose clients share one address gives this as many as those clients,
+    /// `connections` for a swarm's on 127.0.0.1.
     pub per_address: usize,
 }
 
