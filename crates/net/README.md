@@ -234,8 +234,8 @@ the one that keeps closer to the millisecond asked (`src/transport/socket.rs`).
 | Platform | `wait` | A datagram wakes it | Why |
 |---|---|---|---|
 | macOS | in the socket | yes | Measured, below: a receive timeout is as short as a sleep at the median and closer at the 99th percentile. |
-| Linux | sleeps | no | The kernel keeps `SO_RCVTIMEO` in ticks of its clock (`sock_set_timeout`, `net/core/sock.c`), and a tick is 1 to 10 ms, 4 ms by default (`time(7)`); a sleep is `clock_nanosleep` on a high-resolution timer, which `time(7)` says the tick does not bound. |
-| Windows | sleeps | no | `SO_RCVTIMEO` is whole milliseconds (Microsoft's "SOL_SOCKET Socket Options"), and before Windows 8 and Windows Server 2019 a receive waited half a second longer than asked (GNAT User's Guide, "Windows Socket Timeouts"); the standard library's `sleep` uses a high-resolution waitable timer (`library/std/src/sys/thread/windows.rs`), and `Sleep`, on the clock's tick of up to 15.6 ms, where the system has none. |
+| Linux | sleeps | no | Measured, below: a sleep is the closer. The kernel keeps `SO_RCVTIMEO` in ticks of its clock (`sock_set_timeout`, `net/core/sock.c`), and a tick is 1 to 10 ms, 4 ms by default (`time(7)`); a sleep is `clock_nanosleep` on a high-resolution timer, which `time(7)` says the tick does not bound. |
+| Windows | sleeps | no | Measured, below: a sleep is the closer. `SO_RCVTIMEO` is whole milliseconds (Microsoft's "SOL_SOCKET Socket Options"), and before Windows 8 and Windows Server 2019 a receive waited half a second longer than asked (GNAT User's Guide, "Windows Socket Timeouts"); the standard library's `sleep` uses a high-resolution waitable timer (`library/std/src/sys/thread/windows.rs`), and `Sleep`, on the clock's tick of up to 15.6 ms, where the system has none. |
 
 A wait of 1 ms on macOS 27.2.1, an M1, 25 December 2026, in the test profile:
 
@@ -250,11 +250,21 @@ waits in the socket were 1.28 ms at the median, 1.36 and 1.83 ms at the 99th per
 thread costs was not measured again: the probe of D200's fix round counted 786 wakes a
 second for 1.25% of one core on the same M1.
 
-**Linux and Windows are not measured**: no machine of either was at hand, and their rows above
-are read from the sources named. The unit test `a_wait_of_a_millisecond_is_one` prints the
-three figures of whatever machine runs it, in CI's log too (`.config/nextest.toml` has its
-output shown when it passes), and fails only if the wait in use
-is under half a millisecond or over a hundred at its median.
+On Linux and Windows the figures are those of CI's hosted machines, two runs of the test on
+25 December 2026, whose load is not known: they choose between two waits and are no record, and
+what a player's own machine keeps is not read.
+
+| Two runs, a wait of 1 ms | Median | 99th percentile | Longest |
+|---|---|---|---|
+| Linux (Ubuntu 26.04, 500 waits), in the socket | 2.01 and 2.00 ms | 3.54 and 3.66 ms | 4.35 ms |
+| Linux, asleep | 1.06 and 1.06 ms | 2.03 and 2.07 ms | 3.71 ms |
+| Windows (Server 2025, 50 waits), in the socket | 27.3 and 26.4 ms | 43.5 and 34.8 ms | 43.5 ms |
+| Windows, asleep | 1.54 and 1.12 ms | 1.99 and 1.66 ms | 1.99 ms |
+
+With 50 waits the 99th percentile is the longest. The unit test `a_wait_of_a_millisecond_is_one`
+prints the figures of whatever machine runs it, in CI's log too (`.config/nextest.toml` has its
+output shown when it passes), and fails only if the wait in use is under half a millisecond or
+over a hundred at its median.
 
 ### What waits in a socket
 

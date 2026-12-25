@@ -1027,7 +1027,12 @@ leaves the owner's machines.
   solver-written value compares by canonical bytes and is corrected when it differs, so a game
   keeps derived replicated state integer. Claimed dynamic bodies in contact with each other are
   corrected every few frames until they settle, so the claim policy claims a thrown object with
-  its throw and releases it at rest. Mispredictions against non-predicted entities are expected
+  its throw and releases it at rest. The policy is the game's, a system of a boundary crate
+  (D203): a claim is written at the tick of the input that asks for it, two asks of one body
+  are settled in the server's world alone, and the release is the server's alone. A claimed
+  body that moves slowly over what stands, or is pushed, keeps contact memory the rows do not
+  carry and is corrected more often than one that runs (section 16). Mispredictions against
+  non-predicted entities are expected
   and smoothed visually. Proxies live about half a round trip in the past relative to the local
   player; this is an accepted limitation, and predicted interactions with proxies are presented
   tentatively until confirmed. Corrections are written stamped, so a `Changed` reader in a
