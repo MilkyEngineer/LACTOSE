@@ -113,8 +113,8 @@ struct Step {
     /// The place of the frame being applied.
     at: usize,
     replaying: bool,
-    /// The entities whose claim was left out, whose exact rows are then no defect of the
-    /// sender.
+    /// The entities whose last claim was left out, whose exact rows are then no defect of
+    /// the sender.
     unmade_claims: BTreeSet<StableKey>,
     /// The entities a frame of the tick destroyed as facts, so still live and claimed: one a
     /// later frame releases is another of that key, and takes nothing of the old one.
@@ -158,6 +158,8 @@ impl Step {
         spawn: &StagedSpawn,
     ) -> bool {
         if !self.leaves_out("a spawn", world, key, Some(spawn.region)) {
+            // What this frame says of the claim stands for the frames after it.
+            self.unmade_claims.remove(&key);
             return false;
         }
         if world.contains(key) {

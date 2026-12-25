@@ -16,7 +16,7 @@ use common::*;
 use lactose_core::Tick;
 use lactose_ecs::{LayoutConfig, RegionId};
 use lactose_input::PlayerInput;
-use lactose_net_api::StagedFrame;
+use lactose_net_api::{RegionChange, StagedFrame};
 use lactose_reflect::Reflect;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Metadata, Subscriber, span};
@@ -156,4 +156,56 @@ fn a_statement_key_that_is_not_a_transient_unreplicated_component_warns() {
     let warned = warned();
     assert_eq!(warned.len(), 2, "{warned:?}");
     assert!(warned.iter().all(|message| message.contains("a statement names a key")));
+}
+
+/// One step pops a claim of the proxy into a region a later frame of the step takes out, and
+/// an exact row of it between the two. The row meets an entity that is not claimed, because
+/// the claim was left out: no defect, and no warning. The frame that takes the region out
+/// claims the entity where it stands, and the next releases it, so an exact row after that is
+/// a defect again.
+#[test]
+fn an_exact_row_behind_a_claim_the_step_left_out_does_not_warn() {
+    tracing::subscriber::set_global_default(Warnings).expect("the only subscriber");
+    let other = RegionId(5);
+    let mut rig = Rig::joined();
+    rig.step_to(20, walking);
+    let whole = || vec![data(at(-50, 0))];
+    let mut claim = StagedFrame::new(Tick(14));
+    claim.spawns.insert(net(3), claimed(other, whole()));
+    let mut row = StagedFrame::new(Tick(15));
+    exact(&mut row, proxy(), &at(-49, 0));
+    let mut leave = StagedFrame::new(Tick(16));
+    leave.regions.insert(other, RegionChange::Irrelevant);
+    leave.spawns.insert(net(3), claimed(REGION, whole()));
+    let mut release = StagedFrame::new(Tick(17));
+    release.spawns.insert(net(3), remote(REGION, 0, whole()));
+    for frame in [claim, row, leave, release] {
+        rig.push(frame);
+    }
+    rig.step(walking(21));
+    assert_eq!(warned(), Vec::<String>::new());
+    rig.reconcile();
+
+    // The same again, with an exact row behind the release.
+    let mut frames = Vec::new();
+    let mut claim = StagedFrame::new(Tick(18));
+    claim.spawns.insert(net(3), claimed(other, whole()));
+    frames.push(claim);
+    let mut leave = StagedFrame::new(Tick(19));
+    leave.regions.insert(other, RegionChange::Irrelevant);
+    leave.spawns.insert(net(3), claimed(REGION, whole()));
+    frames.push(leave);
+    let mut release = StagedFrame::new(Tick(20));
+    release.spawns.insert(net(3), remote(REGION, 0, whole()));
+    frames.push(release);
+    let mut defect = StagedFrame::new(Tick(21));
+    exact(&mut defect, proxy(), &at(-48, 0));
+    frames.push(defect);
+    for frame in frames {
+        rig.push(frame);
+    }
+    rig.step(walking(22));
+    let warned = warned();
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains("an exact row of an unclaimed entity"), "{warned:?}");
 }

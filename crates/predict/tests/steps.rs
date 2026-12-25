@@ -1,7 +1,7 @@
 //! A step that pops several frames (`lactose_net_api::StepChanges`; `crates/net-api/
 //! README.md`, "The staged frame"): what one step leaves of them is what a step for each
-//! leaves, for a proxy and for an entity the local player has claimed, and a re-simulation
-//! of that one step leaves out what its first run left out.
+//! leaves, for a proxy and for an entity the local player has claimed, and so does a
+//! re-simulation of that one step.
 
 #![forbid(unsafe_code)]
 
@@ -461,4 +461,47 @@ fn a_replay_ends_an_entity_claimed_and_destroyed_that_a_document_placed() {
             assert!(!client.rig.world().contains(it()), "{what}: after a later rollback");
         }
     }
+}
+
+/// The server's echo of the player's own spawn names a region that a later frame of the step
+/// takes out, while the entity stands where the player's world spawned it. The spawn is left
+/// out and its bind is not: the acknowledgement of that input beside it would otherwise end
+/// the entity as one the server never echoed.
+#[test]
+fn a_left_out_echo_of_the_players_own_spawn_still_binds_it() {
+    let mut ends = Vec::new();
+    for clumped in [false, true] {
+        let mut client = Client::new(None);
+        client.rig.step(throwing());
+        client.rig.reconcile();
+        let thrown = |key: &StableKey| matches!(key, StableKey::Predicted(_));
+        let ball = client.rig.world().claimed(PLAYER).find(thrown).expect("the throw");
+        let StableKey::Predicted(origin) = ball else { unreachable!() };
+        assert_eq!(client.rig.world().region_of(ball), Some(REGION));
+        client.step_to(25);
+
+        let echo = |region| lactose_net_api::StagedSpawn {
+            origin: Some(origin),
+            ..claimed(region, vec![data(Health(1))])
+        };
+        let mut into_r = StagedFrame::new(Tick(21));
+        into_r.acked_input = Some(Tick(22));
+        into_r.spawns.insert(net(40), echo(R));
+        // `R` leaves as the entity moves out of it, so the server sends the entity whole.
+        let mut out_of_r = StagedFrame::new(Tick(22));
+        out_of_r.regions.insert(R, RegionChange::Irrelevant);
+        out_of_r.spawns.insert(net(40), echo(REGION));
+        client.rig.push(into_r);
+        if !clumped {
+            client.step();
+        }
+        client.rig.push(out_of_r);
+        client.step();
+        assert_eq!(client.rig.world().alias(origin), Some(net(40)), "clumped: {clumped}");
+        assert_eq!(client.rig.p().stats().unechoed_spawns, 0, "clumped: {clumped}");
+        client.step_to(40);
+        assert_eq!(client.rig.world().region_of(ball), Some(REGION));
+        ends.push(client.held());
+    }
+    assert_eq!(ends[0], ends[1]);
 }
