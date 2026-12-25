@@ -24,9 +24,15 @@ lever is now the order of a pair in the pinned Rapier, by a patch of sixteen lin
 ruling which is the owner's (section 9). Lane `solver-rebuild` becomes `pair-order`. The pass also
 takes every correction `net-facade`'s four rounds asked of section 3 and what `net-transport` and
 `net-api-m4` settled for the lanes after them (decision 5.17), and it says what criterion 3's
-reading holds and what it does not (decision 5.4). The floor stays 192 runs. No reviewer has read
-this pass. Its texts for `docs/verification.md` and the architecture are the coordinator's to apply
-and are not in section 6, which stays the record of what the plan's own merge applied.
+reading holds and what it does not (decision 5.4). The floor stays 192 runs. The pass was reviewed
+once, against main at `d0c2d1cf`. The review found no fault in the lever and eight in the text, and
+this text mends them. What the lever leaves was sized from a run of a form the decision rules out,
+and told as a spacing where it comes in bursts. The rebuild's better counts on what is left were not
+said. The case against the patch was thinner than an opponent's. The reading of criterion 3 is
+looser than the criterion's words and was not called so. The swarm's rule did not keep criterion
+1(c)'s 2 s. Two questions go to the owner where one did (section 9). Its texts for
+`docs/verification.md` and the architecture are the coordinator's to apply and are not in section 6,
+which stays the record of what the plan's own merge applied.
 
 What the tree holds at `2337c537`, read from the code at `a8bf5bc4`. Between the two only lane
 `metal-loss` changed code, in the Metal and Vulkan backends, `lactose-platform` and the client
@@ -85,7 +91,7 @@ owner, who took the plan's on 24 December 2026 (section 9).
 | 1(b) | The server tick under 16 ms | `net-32`: the server binary in release and the swarm in a second process, UDP over loopback, ten minutes. The tick's 99th percentile over all ticks is under 16 ms, and so is every tick that applies a join or a leave, the tick that cuts a join's documents counted as one of them (decision 5.17), with the one repeat decision 5.2 allows. The plan's own hold: the tick less its step under 9 ms at the 99th percentile (decision 5.2) | The M1, in its quiet window. On x86-64: not read, and carried to milestone 5 (decision 5.5) | `docs/results/net-32-apple-m1-<date>.md` | `swarm`, then the quiet window |
 | 1(c) | Each joining client converged within 2 s, on its own clock | The same run: at least 128 joins, each timed from the bot's first datagram to its full frame decoded whole; the longest is under 2 s. A whole client's join, with its regions loaded from its pack and its full frame applied, is timed ten times in `net-solo` and once beside thirty-one bots, and held to the same | The M1 | `net-32` and `net-solo` | `swarm`, `client-bin` |
 | 2 | A recorded server session replayed on aarch64 hashes equal | The server binary's journal of a session with eight bots, 3,600 ticks, written on linux-x64 with the world hash of every tick, and replayed from its start on aarch64: equal at every tick. In process, `journal`'s recorded test replays one from its start and from a checkpoint taken with contacts live (row 116) | Recorded on CI's linux-x64 runner, which is an x86 recording (decision 5.3). Replayed on the hosted linux-arm64 runner nightly and on the M1 at the exit | The nightly's `session` jobs; the M1's replay of that run's artifact, its run id in the row | `journal`, `session-ci` |
-| 3 | Solo traversal over static geometry at 100 ms round trip with 1% loss: fewer than one correction a minute | `net-solo`: the server binary and one whole client, both worlds, in two processes over the link, the player's character running `walkers`' cooked terrain around its twelve outer regions for ten minutes, across at least twelve borders. Fewer than ten corrections in each of three runs, for a kinematic character and for a dynamic capsule: a correction is a reconciliation that re-simulates, counted from the tick the join's full frame is applied, and a resync after the join counts as one whether or not it re-simulates (decision 5.4). A fourth run of each character asks for one resync after its first border and is held to the same, since a full frame applied past a border is where the capsule failed (decisions 5.4 and 5.16). `net-replay` holds the same traversals in one process, and each again with a resync at three places of the route, on the server's clock and under the spike's clock script, where only what the script's one stall caused is counted apart; its count is a function of its seeds, which decision 5.4 names. The route is run at 4 m/s. A walk at 1 m/s is static geometry too and is not held: `net-replay` records the capsule's, and the exit states it beside the criterion (decisions 5.4 and 5.16) | The M1 for `net-solo`. The M1 and CI's x86 runners for `net-replay`'s count, which is no timing | `net-solo`, `net-replay`; `net-replay`'s short form is a recorded test | `pair-order`, `client-bin`, `predict-budget` |
+| 3 | Solo traversal over static geometry at 100 ms round trip with 1% loss: fewer than one correction a minute | `net-solo`: the server binary and one whole client, both worlds, in two processes over the link, the player's character running `walkers`' cooked terrain around its twelve outer regions for ten minutes, across at least twelve borders. Fewer than ten corrections in each of three runs, for a kinematic character and for a dynamic capsule: a correction is a reconciliation that re-simulates, counted from the tick the join's full frame is applied, and a resync after the join counts as one whether or not it re-simulates (decision 5.4). A fourth run of each character asks for one resync after its first border and is held to the same, since a full frame applied past a border is where the capsule failed (decisions 5.4 and 5.16). `net-replay` holds the same traversals in one process, and each again with a resync at three places of the route, on the server's clock and under the spike's clock script, where only what the script's one stall caused is counted apart; its count is a function of its seeds, which decision 5.4 names. The route is run at 4 m/s. A walk at 1 m/s is static geometry too and is not held: `net-replay` records the capsule's, and the exit states it beside the criterion. That reading is looser than the criterion's words, so the best verdict open at the exit is "met as restated", and the restatement is the owner's (decisions 5.4 and 5.16, section 7) | The M1 for `net-solo`. The M1 and CI's x86 runners for `net-replay`'s count, which is no timing | `net-solo`, `net-replay`; `net-replay`'s short form is a recorded test | `pair-order`, `client-bin`, `predict-budget` |
 
 | Delivered (section 22, and sections 19 and 22.1) | The proof it owes | Closed by |
 |---|---|---|
@@ -170,11 +176,13 @@ server stamps reaches a client through `TickInput::failures` (`crates/sim/README
 
 Four rows are new since the plan's merge and have no line number here. D200 adds two: a hook's step
 that pops several frames, which `net-api-m4` closes in both hooks, and what a platform keeps of the
-network thread's wait, which `net-transport` reads from CI's log for Linux and for Windows (decision
-5.17). D203 adds two. What the pair order leaves, a slow walk, a join pressed along a static, pushed
-crates and the two gaps of the form, is gated at 5 and owned by no lane of this plan. How far a
-correction moves a character is gated at 4: `client-worlds` records it in `net-replay`, and
-`client-bin` sizes its blend against it (decision 5.16).
+network thread's wait. `net-transport` merged with each platform's wait chosen, and the row's open
+part is Linux's and Windows' figures, which the coordinator reads from CI's log after the push
+(decision 5.17). D203 adds two. What the pair order leaves, a slow walk, a join pressed along a
+static, pushed crates and the two gaps of the form, is gated at 5 and owned by no lane of this plan.
+How far a correction moves a character, and how close together corrections come, is gated at 4:
+`client-worlds` records each correction's tick and jump in `net-replay`, and `client-bin` sizes its
+blend for a burst of them (decision 5.16).
 
 ## 3. The lanes
 
@@ -195,9 +203,9 @@ second `reviewer` briefed as decision 5.8 says, and adds one run as any second r
 | `net-input` | Both ends of input: the packet of eight samples, the server's per-client queue, the jitter window, substitution, the client's clock estimator, and the spike's clock script as a fixture of its own tests, by the spike's constants. With `reviewer-concurrency` | `net-wire` | Row 97; an input reaches the tick it names or is substituted, never applied twice; over the clock script and the link, for the spike's pair of seeds and for link seed n with clock seed n, n from 1 to 24: outside the stall's window no input is substituted and the clock does not snap, the last input substituted for the stall falls within sixty frames of the stall's end, and the stall costs one resync at the most (decision 5.4) | 8 |
 | `server-net` | `lactose-app`'s `Server` over `lactose-net`: the staged buffer handed to the packer, relevance on a background task, a region's document cut at the tick its `Relevant` is stamped with and shared only between clients of that stamp (decision 5.2), joins, leaves, timeouts and `Server::forget`, the handshake's three values, the join cap, the network-drop path. In a recorded run it calls the packer's task at a fixed point of its frame and hands each region's document over a fixed number of ticks after its cut, waiting for the work if it is not done, so that what a client is sent is a function of the recording; and it passes the packer nothing of claims or of predicted spawns' keys, which the packer reads from the gathered frame; and it records the tick `cut` returns as a tick that applies a join (decision 5.17). A player key names a seat while the server holds it: a timeout is a `Leave` in the next frame, and a connection that presents the key of a held seat takes its `PlayerId` and its character with no session event in the tick. The old connection ends in that moment, with its input queue, clock, handles and interest, without a `Leave` and with no timeout to come, and its client is told why; the new one is answered as a join is, and the player's readiness is withdrawn through the frame (decision 5.8). A join held in a region whose load ended is ended by a `Leave` in the next frame and its client told why, and the driver gains a query of a request's state, so that a later join into such a region is ended too (decision 5.15). With `reviewer-concurrency` | `net-pack`, `net-input`, `session-design`; `server-regions` merged | Rows 109, 136, 160 (3); a leave returns every table to its size; a reconnect inside the timeout keeps its character, which still stands once the old connection's timeout has passed, and one after the timeout joins as a new player; of two clients that present one key the later holds the seat and the earlier is told; a join into a region whose set names an asset no pack holds is ended and its client told, and once a pack that holds it is mounted a second join loads the region; a recorded session whose packer's task and documents are made on other threads sends the same datagrams under SOUR's workers mode, which criterion 1(a)'s hash of every datagram rests on | 8 |
 | `server-bin` | `lactose-app-server`: the binary, its deployment parameters (the join cap, the cap for one address, which also sets how many of an address's ended connections are remembered, the address it is bound to, the send budget, the join budget and how many clients hold it at once, the region policy), the journal on and no save written, so that its next start is a new world (decision 5.8), the foreground task role taken and printed, its place in `crate-tiers.toml` and `[feature_roots]`, a short session on every pull request | `server-net`, `journal` | The binary runs the session's short form on linux-x64 in CI; the denylist holds; the transport's counters printed at its stop, the hellos left unanswered among them, and one line when the connection IDs run out (decision 5.17) | 7 |
-| `client-worlds` | `Client` holds the replicated world beside the prediction world, built by `build_client` from the hook, with the solver pool `session-design` decides; streaming in a client world from the tables it is sent; a failure the server stamped, fed from `StagedFrame::failures` to both worlds' `TickInput::failures` in the frame the receiver staged it with, which is its tick's when the message had arrived by then, and the replicated world's hook given its reporter, if the hook still takes one (decision 5.17); the spike's four scenes re-based on `lactose-net`, with the spike's own packer, input task, estimator and link deleted and its scripted claim systems kept in the test; the count of corrections, by cause, a resync after the join counted as one, for each correction the distance the character's present position jumps, and for each resync the ticks the character stood and the distance it was set back, at the join budget's delay (decision 5.4); the lists `pair-order` committed, re-based with the scenes and each count recorded again (decision 5.16). Two rules of the fold (decision 5.15): the replicated world's catch-up loop folds before every step, as lane `client-fold` mended the prediction world's on main, and `Client` keeps a `Relevant` or `Assets` change whose lookup answers `Pending` and folds it at the first step whose lookup answers `Ready`, unless a later `Irrelevant` or a full frame cancels it; a kept `Relevant` takes with it every later `Assets` and `Mode` change of its region, folded behind it in their order (decision 5.17). And the hold of decision 5.2: `Client` keeps a full frame, and the frames staged behind it, out of both inboxes until each region the frame names has answered, loads them from those answers, acknowledges each once it is in both worlds, and asks for a resync once for a region that failed, whether by its lookup, the limit, its bundle or a world's sync point, on a count kept by region across the resync. That request comes after the admission's frame and is not delayed, and a client that asks twice within five seconds waits the second time (decision 5.17). A load refused for an entity the client still holds elsewhere asks for its resync and is not counted. A region left out by the limit asks once more when its lookup answers, a full frame staged behind a held one replaces it, and a `JoinAccepted` empties the hold. With `reviewer-concurrency`; a third round expected | `net-client`, `net-input`, `session-design`; `predict-claims`' spike and `pair-order` merged | Rows 104 (catch-up), 133, 164, 204, 292; `net-replay`'s eight replays; a stamped failure applied by both worlds with no correction; a frame whose `Irrelevant` is due at the second tick of a two-tick client frame unloads its region in the replicated world; over a store with nothing resident, a `Relevant` loads its region in both worlds, and a join and a resync each converge, the hold's length recorded; a client whose store fails one region is sent two full frames and no third, and plays without the region, and the same for a region whose overlay is refused at the sync point; a region whose load is refused twice for an entity the client still holds elsewhere is not out; a hold that reaches its limit ends, and a region it left out loads by one more resync when its store answers; `Stop` at a second failure of the player's own region, saying whether a failure or the limit ended it; a second full frame staged during a hold replaces the first; a `Mode` and an `Assets` change staged behind a `Relevant` whose lookup is pending are applied after it, in their order; each resync, the ticks the character stood and its set-back, and each correction's jump, recorded in `net-replay`; the second request of a client whose store fails one region not delayed, and the wait of one that asks twice within five seconds recorded apart from a resync's stand | 10 |
+| `client-worlds` | `Client` holds the replicated world beside the prediction world, built by `build_client` from the hook, with the solver pool `session-design` decides; streaming in a client world from the tables it is sent; a failure the server stamped, fed from `StagedFrame::failures` to both worlds' `TickInput::failures` in the frame the receiver staged it with, which is its tick's when the message had arrived by then, and the replicated world's hook given its reporter, if the hook still takes one (decision 5.17); the spike's four scenes re-based on `lactose-net`, with the spike's own packer, input task, estimator and link deleted and its scripted claim systems kept in the test; the count of corrections, by cause, a resync after the join counted as one, for each correction its tick and the distance the character's present position jumps, so that a burst of them is read as one, and for each resync the ticks the character stood and the distance it was set back, at the join budget's delay (decision 5.4); the lists `pair-order` committed, re-based with the scenes and each count recorded again (decision 5.16). Two rules of the fold (decision 5.15): the replicated world's catch-up loop folds before every step, as lane `client-fold` mended the prediction world's on main, and `Client` keeps a `Relevant` or `Assets` change whose lookup answers `Pending` and folds it at the first step whose lookup answers `Ready`, unless a later `Irrelevant` or a full frame cancels it; a kept `Relevant` takes with it every later `Assets` and `Mode` change of its region, folded behind it in their order (decision 5.17). And the hold of decision 5.2: `Client` keeps a full frame, and the frames staged behind it, out of both inboxes until each region the frame names has answered, loads them from those answers, acknowledges each once it is in both worlds, and asks for a resync once for a region that failed, whether by its lookup, the limit, its bundle or a world's sync point, on a count kept by region across the resync. That request comes after the admission's frame and is not delayed, and a client that asks twice within five seconds waits the second time (decision 5.17). A load refused for an entity the client still holds elsewhere asks for its resync and is not counted. A region left out by the limit asks once more when its lookup answers, a full frame staged behind a held one replaces it, and a `JoinAccepted` empties the hold. With `reviewer-concurrency`; a third round expected | `net-client`, `net-input`, `session-design`; `predict-claims`' spike and `pair-order` merged | Rows 104 (catch-up), 133, 164, 204, 292; `net-replay`'s eight replays; a stamped failure applied by both worlds with no correction; a frame whose `Irrelevant` is due at the second tick of a two-tick client frame unloads its region in the replicated world; over a store with nothing resident, a `Relevant` loads its region in both worlds, and a join and a resync each converge, the hold's length recorded; a client whose store fails one region is sent two full frames and no third, and plays without the region, and the same for a region whose overlay is refused at the sync point; a region whose load is refused twice for an entity the client still holds elsewhere is not out; a hold that reaches its limit ends, and a region it left out loads by one more resync when its store answers; `Stop` at a second failure of the player's own region, saying whether a failure or the limit ended it; a second full frame staged during a hold replaces the first; a `Mode` and an `Assets` change staged behind a `Relevant` whose lookup is pending are applied after it, in their order; each resync, the ticks the character stood and its set-back, and each correction's tick and jump, recorded in `net-replay`; the second request of a client whose store fails one region not delayed, and the wait of one that asks twice within five seconds recorded apart from a resync's stand | 10 |
 | `hold` | The readiness hold: `TickInput`'s readiness field applied in `lactose-sim`, keyed by player and region (decision 5.9); the server's hold at a border, by the clamp `net-scene` builds for a region the server has not loaded; the client's acknowledgement once its region is loaded. The world's readiness follows `ClientInterest::ready`'s rule through the frame: the server withdraws a region when it leaves that client's relevance, at a resync, and when a new connection takes the player's seat (decisions 5.8 and 5.15) | `server-net`, `client-worlds`, `net-scene` | Criterion 1(a)'s `session`, which counts each load refused for an entity the client still holds elsewhere, by its two orders (decision 5.2); rows 104 (hold), 137; a recorded test in which a region leaves a client's relevance and returns, and its player is held at the border until the client acknowledges it again; a `Leave` and a readiness entry for one player in one tick, after which the player is gone and the world holds no readiness of it; a player whose seat a new connection took stands where it is until that connection's client acknowledges | 7 |
-| `client-bin` | `lactose-app-client` connects: the network thread, both worlds through one render side, remote entities from the interpolation buffer, the blend of a correction, sized against the jumps and the set-backs `net-replay` records (decisions 5.4 and 5.16), a reconnect after a drop and none after its seat was taken (decision 5.8), and a connect refused for its address told to the player apart from a full server (decision 5.17). `net-solo`, with its fourth run of each character, which asks for a resync after the first border, its count of corrections by cause, its count of the holds a lap meets and its record of each resync, the ticks the character stood and its set-back (decision 5.4), and the whole client that joins beside thirty-one bots (decision 5.1). With `reviewer-gpu` | `client-worlds`, `hold`; `swarm` merged | Client `app` of section 1; rows 137 (the count), 204; the reconnect path | 8 |
+| `client-bin` | `lactose-app-client` connects: the network thread, both worlds through one render side, remote entities from the interpolation buffer, the blend of a correction, sized for a burst of corrections a tick or two apart and not for one alone, against the jumps, their spacing and the set-backs `net-replay` records (decisions 5.4 and 5.16), a reconnect after a drop and none after its seat was taken (decision 5.8), and a connect refused for its address told to the player apart from a full server (decision 5.17). `net-solo`, with its fourth run of each character, which asks for a resync after the first border, its count of corrections by cause, its count of the holds a lap meets and its record of each resync, the ticks the character stood and its set-back (decision 5.4), and the whole client that joins beside thirty-one bots (decision 5.1). With `reviewer-gpu` | `client-worlds`, `hold`; `swarm` merged | Client `app` of section 1; rows 137 (the count), 204; the reconnect path | 8 |
 | `predict-budget` | The ring's depth from the re-simulation budget, the slot's record, prediction over a bound collision, the tolerance's defaults, the traversals in `net-replay`, each character's as it joins and with a resync at three places of the route, the capsule's walk at 1 m/s, recorded and held to nothing, and the twenty-four seed pairs under the script, each held to fewer than ten mismatches (decision 5.4), and `measure.yml`'s legs that read their count on linux-x64 and windows-x64, a workflow change pushed alone | `client-bin`, `net-scene`, `session-ci` | Criterion 3; rows 112 (the defaults), 148, 163, 169, 302 | 7 |
 
 **Track S: CI, the session's pieces, and what waits on nothing of the network.**
@@ -212,9 +220,9 @@ second `reviewer` briefed as decision 5.8 says, and adds one run as any second r
 | `server-regions` | A server with thirty-two scripted anchors in the headless binary: what a resident region and a step that takes one in or lets one go cost it, the server's two budget numbers, the host budget's share, and the bound of decision 5.10 if its figure asks for one. The measure tool cuts `--out`'s directory and the build's target directory from what a file quotes. A third round expected if the bound is built | `save-paths` merged | Rows 288, 317, 318, 319, 321; result file `server-regions`, which no hand edits | 9 |
 | `net-scene` | `game-sim`: a player's character moved by its input over the terrain's collision, in the walk's form, and a dynamic capsule for the solo traversal (decision 5.4); a session applier that spawns the crowd once, gives each join a new character, fails a `Join` for a player who has one and despawns the character at the leave; a `Server`-world system that despawns a character no player claims, so that a world started from a save doubles none (decision 5.8); the mover's two border rules: a character's row moves to the neighbour region only once its position is a margin past the border (decision 5.2), and a character whose destination region is not loaded is stopped at the border, row and position both, until the region enters (decision 5.15), by a test of the region under its position, so that one already past the border is not moved back, goes no further and changes no row (decision 5.2); `RegionPolicy`'s doc and `crates/sim/README.md`, which say a neighbour within the streaming radius is loaded, corrected to requested; the seeded routes the swarm and the traversals walk, the solo route at 4 m/s and, for the capsule's walk that `net-replay` records, at 1 m/s (decision 5.4). A third round expected | `session-design` | A recorded test of thirty-two characters walking their routes, joining and leaving, in which a leave leaves no row of its player; the routes cross every border of `walkers`; a character that stands on a border moves no row; a character whose neighbour is withheld stops at the border and crosses once it enters; one that stands past the border, inside the margin, when its region is withheld is not moved back, goes no further and changes no row; a world started from a save point taken with players joined holds none of their characters after the first tick their regions are simulated | 9 |
 | `predict-claims` | A spike that names what makes a client's solver history depart and reads the claimed body's sleep state, with a result file. Then the planner's decision, D203: the lever of row 113, the sleep-state rule, and the claim policy's rules and the crate that declares it (decisions 5.11 and 5.16). The spike builds nothing, and commits the test `pair-order` turns: a capsule joined past a border, 429 corrections in ten minutes as the tree stands. The decision was taken twice, the second time after its review and a trial of four rounds, and names that one build | Nothing | Rows 113 and 114, their decisions; the text of the claim policy's row | 10 |
-| `pair-order` | The lever of decision 5.16, on the owner's ruling (section 9). In the vendored Rapier, sixteen changed lines in the broad phase's update that sort a step's new pairs by their colliders' `user_data`, the lower first in each: the patch file, 32 changed lines of fifty with the two patches main carries, each change marked, and `vendor/README.md`'s record of the reason, the link and what drops it. In `lactose-physics-rapier`: a collider's `user_data` is its key with one bit set for a collider the solver moves, so what stands is first in a pair, and a collider's solver colours are given back before it is removed, with no patch. No public signature changes. The READMEs of `lactose-physics-rapier` and `lactose-predict` state the rule and its two gaps, a kinematic platform and a body that changes between fixed and dynamic. In the spike's tests, under the spike's exception: the test's own rebuild switch goes, `traversal_joined_past_a_border` is held to fewer than ten, a resync past a border joins it, and the trial's lists are committed. The trial's branch merges nothing, and the lane writes the change again. Reviewed as a determinism review (section 8.2). On criterion 3's chain. A third round expected | `predict-claims` merged; the owner's ruling | Row 113's part at 4. `cargo xtask vendor` passes the patch. What stands is first in a pair whatever the two keys are, and two movers go by key. What a pile reports no longer depends on the arena's history, by the test that asserts today that it does. A body under which 200 colliders are removed one after another has no colour taken. Each gap as a test of what happens today. The 23 arrangements at rest for 6,000 ticks: none moves and none wakes. The capsule joined past a border and the one resynced past it, fewer than ten each over the whole ten minutes. The trial's 136 runs and its eight pressed joins as ignored tests in release: fewer than ten in each of the 88 on the terrain, the eight of a changing pace and the eight clocks without a stall, and for the stalls, the slow walk, the pressed join and the crates the counts its own build gives, beside the trial's. A short form of one join in the pull request's run. The spike's eight replays, their counts beside the baseline's, and its claim and thrown scenes counted. Every recorded test under SOUR's modes and in architecture mode, with the list of streams that moved, 9,636 of 20,270 rows in the trial. The step's cost at 288, 500 and 2,000 bodies beside main's, a steering figure | 9 |
+| `pair-order` | The lever of decision 5.16, on the owner's ruling (section 9). In the vendored Rapier, sixteen changed lines in the broad phase's update that sort a step's new pairs by their colliders' `user_data`, the lower first in each: the patch file, 32 changed lines of fifty with the two patches main carries, each change marked, and `vendor/README.md`'s record of the reason, the link and what drops it. In `lactose-physics-rapier`: a collider's `user_data` is its key with one bit set for a collider the solver moves, so what stands is first in a pair, and a collider's solver colours are given back before it is removed, with no patch. No public signature changes. The READMEs of `lactose-physics-rapier` and `lactose-predict` state the rule and its two gaps, a kinematic platform and a body that changes between fixed and dynamic. In the spike's tests, under the spike's exception: the test's own rebuild switch goes, `traversal_joined_past_a_border` is held to fewer than ten, a resync past a border joins it, and the trial's lists are committed. The trial's branch merges nothing, and the lane writes the change again. Reviewed as a determinism review (section 8.2). On criterion 3's chain. A third round expected | `predict-claims` merged; the owner's ruling | Row 113's part at 4. `cargo xtask vendor` passes the patch. What stands is first in a pair whatever the two keys are, and two movers go by key. What a pile reports no longer depends on the arena's history, by the test that asserts today that it does. A body under which 200 colliders are removed one after another has no colour taken. Each gap as a test of what happens today. The 23 arrangements at rest for 6,000 ticks: none moves and none wakes. The capsule joined past a border and the one resynced past it, fewer than ten each over the whole ten minutes. The trial's 136 runs and its eight pressed joins as ignored tests in release: fewer than ten in each of the 88 on the terrain, the eight of a changing pace and the eight clocks without a stall, and for the stalls, the slow walk, the pressed join and the crates the counts its own build gives, beside the trial's. Each list prints every correction's tick and its size in tolerances, with the scalar it was read on, which the trial's log does not name. One list is added to the trial's: the capsule's walk at 2 m/s, eight runs, counted and held to nothing, since the trial read no steady pace between 1 and 4 m/s. A short form of one join in the pull request's run. The spike's eight replays, their counts beside the baseline's, and its claim and thrown scenes counted. Every recorded test under SOUR's modes and in architecture mode, with the list of streams that moved, 9,636 of 20,270 rows in the trial. The step's cost at 288, 500 and 2,000 bodies beside main's, a steering figure | 9 |
 | `bin-report` | `lactose-renderer`'s report of a light bin's overflow, which D194 asks of this plan: a counter the binning adds to atomically for each bin it lists more than 31 lights in, and a word of the region's report buffer beside the cull's counts, read where the cull's report is read (`crates/renderer/README.md`). Before it, as the lane's first commit, the M1's gate as the owner ruled it on 24 December 2026: `cargo xtask gpu` with no `--driver` runs the Metal step and the Vulkan step under KosmicKrisp, `--driver moltenvk` stays, the drivers a measurement runs under stay as they are, and `tools/xtask/README.md`'s texts on the gate follow. Small, with `reviewer-gpu`. Off every criterion's chain (decision 5.12) | The ruling's record on main, D154's addendum of 24 December 2026 | Row 298: the device test of forty lights over one bin reports that bin, a frame of 31 reports none, and a frame under `scene-500k`'s 256 lights reports what its bin table read back counts. The tool's unit test of what a run with no `--driver` gates on. The M1's gate as the lane leaves it, the Vulkan step under MoltenVK by hand, since the lane changes the binning's pass, and CI's lavapipe | 6 |
-| `swarm` | `tools/swarm`, package `lactose-swarm`, a leaf: the bots of decision 5.1 with their scripted resync, failure report and change of pace, `cargo xtask measure net-32`, and a reader of a process's performance-core time and of its runnable time in `lactose-task`'s `measure` module, since a leaf forbids `unsafe`; the server binary reads it once a tick under the measurement (decision 5.2). `net-32` sets the server's cap for one address to its count of clients, which raises the cap on that address's ended connections with it, and prints the hellos the server left unanswered (decision 5.17). The bots' script brings in no more than eight within a frame's sending time, the first joins among them, and `net-32` prints the most that waited for a place at once (decision 5.2). Its first figure is a bot's cost for a datagram | `net-client`, `net-input`, `net-scene`, `server-bin` | Criteria 1(b) and 1(c) in short form on the M1 under load; row 99's span; the two figures that void a run, printed; a tick's runnable time shown to rise by a scripted pause and to stay low without one; thirty-two bots on one address, each leaving and joining again, with no dial refused for its address | 7 |
+| `swarm` | `tools/swarm`, package `lactose-swarm`, a leaf: the bots of decision 5.1 with their scripted resync, failure report and change of pace, `cargo xtask measure net-32`, and a reader of a process's performance-core time and of its runnable time in `lactose-task`'s `measure` module, since a leaf forbids `unsafe`; the server binary reads it once a tick under the measurement (decision 5.2). `net-32` sets the server's cap for one address to its count of clients, which raises the cap on that address's ended connections with it, and prints the hellos the server left unanswered (decision 5.17). The bots' script keeps at most eight frames wanted and not yet delivered at once, resyncs among them, and brings the first joins in by that rule. `net-32` prints the most wanted at once, the most that waited for a place, and for each join its time beside the fragments the channel sent again for its frame (decision 5.2). Its first figure is a bot's cost for a datagram | `net-client`, `net-input`, `net-scene`, `server-bin` | Criteria 1(b) and 1(c) in short form on the M1 under load; row 99's span; the two figures that void a run, printed; a tick's runnable time shown to rise by a scripted pause and to stay low without one; thirty-two bots on one address, each leaving and joining again, with no dial refused for its address; under the link, bursts of eight frames wanted at once, each join's time read beside its frame's resends, which keeps the script's number at eight or sets it to four (decision 5.2) | 7 |
 | `session-ci` | The nightly's `session` jobs, record on linux-x64 and replay on linux-arm64, with the journal and the cooked packs it was recorded over uploaded as one artifact (decision 5.3); the Haswell-masked run, nightly, over the baseline of the recording tests; `measure.yml`'s legs for the server's x86 figures. A workflow change, pushed alone | `sour-arch`, `journal`, `server-bin`, `swarm` | Criterion 2 across machines; row 147; rows 85, 141, 146, 289 as a runner's figures | 7 |
 
 **Order.**
@@ -229,9 +237,11 @@ expect about 440. Until the fifth pass the floor was 181 and the expected count 
 runs came with that pass: nine for the lever's lane, a lane with a third round expected, and two for
 `net-api-m4`, a lane of seven where it was a small lane of five (decisions 5.16 and 5.17). The sixth
 pass moves neither figure: `pair-order` is nine runs, as `solver-rebuild` was. What D203 cost beyond
-the floor is the trial's four rounds and its second text with that text's review, about six runs,
-which the expected count covers. With the lane that is about fifteen, inside the ten to seventeen
-that the owner's answer on the two characters was given on (section 9). The history of the 181
+the floor is the trial's four rounds, its second text, that text's review and the mending of it with
+one more reading, about eight runs, which the expected count covers. With the lane that is about
+seventeen, the top of the ten to seventeen that the owner's answer on the two characters was given
+on (section 9). If the owner answers that milestone 4 must hold the slow walk and the pressed join,
+the floor rises by four runs and a build whose size is not known (section 9). The history of the 181
 follows.
 
 The owner was told 171 and about 390 on 24 December 2026, the third draft's
@@ -383,9 +393,9 @@ whole client's frame. Its row is written as milestone 3's is, row 323.
 
 | Measurement | Workload | Read against |
 |---|---|---|
-| `net-32` | The session: the server binary on `walkers`, the swarm's thirty-two bots, the link, ten minutes, each bot leaving and joining again at least three times, and once each asking for a resync, reporting an asset failure and shifting its pace. Records each tick and its spans (inputs and sessions, the step, the gather, the hand-off), which ticks applied a join or a leave, the tick that cut a join's documents among them (decision 5.17), the server's runnable time over each tick, each join's time, the packer's send intervals, each bot's lateness, both processes' CPU time and the swarm's on performance cores, and each process's task role and thread count. Then five minutes with thirty-one bots and one whole client on the null device | Criterion 1(b): P99 of the tick under 16 ms, and every tick that applied a join or a leave under 16 ms, with the one repeat decision 5.2 allows. The plan's hold: P99 of the tick less its step under 9 ms. Criterion 1(c): the longest join under 2 s, the whole client's among them. Recorded: the maximum, each tick over 16 ms with its spans, the same session with one bot that never leaves, and the tick beside the whole client, held to nothing |
-| `net-solo` | The server binary and one whole client on the null device, the link in the client's transport, the region policy of decision 5.2, the traversal for ten minutes, three runs for each of the two characters and a fourth of each that asks for a resync after the first border (decision 5.4). Ten joins of the whole client. Records the holds each lap met and the longest, each correction's jump, and each resync with the ticks the character stood and its set-back | Criterion 3: fewer than ten corrections in each run, the fourth among them, a resync after the join counted as one and the count reported by cause. The route is run at 4 m/s, and a slow walk is not read here (decision 5.4). Criterion 1(c): the longest join under 2 s. Row 137: a hold after the join is a region that arrived late, recorded and held to nothing here |
-| `net-replay` | In one process over the loopback pair under the link: `spike-net`'s eight replays re-based on `lactose-net`; the two traversals on the server's clock and under the clock script, each as it joins and with a resync after its first border, at the tick its row moves region and after its sixth border; and, under the script, each character for 1,500 ticks over link seed n with clock seed n, n from 1 to 24; and the capsule's walk of the route at 1 m/s, as it joins and with a resync after its first border (decision 5.4) | Criterion 3's bound for every ten-minute traversal at the route's pace. Under the script a correction that a substituted input or a resync caused inside the stall's window is counted apart, and a mismatch counts wherever it falls. Each resync and each correction's jump recorded as `net-solo` records them, and the count reported by cause. For the twenty-four pairs, no correction outside the window that a substituted input or a resync caused, and fewer than ten mismatches in each. The walk at 1 m/s is recorded and held to nothing, and the exit states its counts beside the criterion (section 7). For the eight, the baseline written after `pair-order`'s merge (row 164); until then `docs/results/spike-net-apple-m1-2026-11-16.md` at `8941997` |
+| `net-32` | The session: the server binary on `walkers`, the swarm's thirty-two bots, the link, ten minutes, each bot leaving and joining again at least three times, and once each asking for a resync, reporting an asset failure and shifting its pace. The script keeps at most eight frames wanted and not yet delivered at once, resyncs among them, from its first joins on (decision 5.2). Records each tick and its spans (inputs and sessions, the step, the gather, the hand-off), which ticks applied a join or a leave, the tick that cut a join's documents among them (decision 5.17), the server's runnable time over each tick, each join's time with the frames wanted when it asked and the fragments its frame had sent again, the packer's send intervals, each bot's lateness, both processes' CPU time and the swarm's on performance cores, and each process's task role and thread count. Then five minutes with thirty-one bots and one whole client on the null device | Criterion 1(b): P99 of the tick under 16 ms, and every tick that applied a join or a leave under 16 ms, with the one repeat decision 5.2 allows. The plan's hold: P99 of the tick less its step under 9 ms. Criterion 1(c): the longest join under 2 s, the whole client's among them. Recorded: the maximum, each tick over 16 ms with its spans, the same session with one bot that never leaves, and the tick beside the whole client, held to nothing |
+| `net-solo` | The server binary and one whole client on the null device, the link in the client's transport, the region policy of decision 5.2, the traversal for ten minutes, three runs for each of the two characters and a fourth of each that asks for a resync after the first border (decision 5.4). Ten joins of the whole client. Records the holds each lap met and the longest, each correction's tick and jump, and each resync with the ticks the character stood and its set-back | Criterion 3: fewer than ten corrections in each run, the fourth among them, a resync after the join counted as one and the count reported by cause. The route is run at 4 m/s, and a slow walk is not read here (decision 5.4). Criterion 1(c): the longest join under 2 s. Row 137: a hold after the join is a region that arrived late, recorded and held to nothing here |
+| `net-replay` | In one process over the loopback pair under the link: `spike-net`'s eight replays re-based on `lactose-net`; the two traversals on the server's clock and under the clock script, each as it joins and with a resync after its first border, at the tick its row moves region and after its sixth border; and, under the script, each character for 1,500 ticks over link seed n with clock seed n, n from 1 to 24; and the capsule's walk of the route at 1 m/s, as it joins and with a resync after its first border (decision 5.4) | Criterion 3's bound for every ten-minute traversal at the route's pace. Under the script a correction that a substituted input or a resync caused inside the stall's window is counted apart, and a mismatch counts wherever it falls. Each resync and each correction's tick and jump recorded as `net-solo` records them, and the count reported by cause. For the twenty-four pairs, no correction outside the window that a substituted input or a resync caused, and fewer than ten mismatches in each. The walk at 1 m/s is recorded and held to nothing, and the exit states its counts, its bursts and its jumps beside the criterion (section 7). For the eight, the baseline written after `pair-order`'s merge (row 164); until then `docs/results/spike-net-apple-m1-2026-11-16.md` at `8941997` |
 | `server-regions` | The headless binary with thirty-two scripted anchors walking `field-500k` apart and together, ten minutes, no network | Decision 5.10's figure; the server's two budget numbers |
 
 A run of `net-32` or `net-solo` is no reading in four cases. The machine was loaded. A process
@@ -674,11 +684,34 @@ places are given in the order of asking. A connection whose place makes no progr
 `UNREPORTED_STALL_SECONDS` is ended. A place held that long and three times its frame's sending
 time, from the frame's queueing, is given back with the connection kept. A connection's requests for
 a frame are spaced by `RESYNC_SPACING_TICKS`, and an admission's frame and a full gather's neither
-wait nor count (decision 5.17). So at these figures eight clients that join in one instant are the
-most the 2 s of criterion 1(c) allows: the fifth to the eighth wait 0.7 s and take 0.7 s, 1.6 s with
-the handshake and before any resend, and a ninth would wait 1.4 s. The swarm's script brings in no
-more than eight within a frame's sending time, its first joins among them, and `net-32` prints the
-most that waited for a place at once. Both numbers are deployment parameters of the server binary.
+wait nor count (decision 5.17). So at these figures eight frames wanted at once are the most the 2 s
+of criterion 1(c) allows: the fifth to the eighth wait 0.7 s and take 0.7 s, 1.6 s with the
+handshake and before any resend, and a ninth would wait 1.4 s.
+
+The bound is on what is wanted at one time, and not on what joins in one instant. The sixth pass
+wrote "no more than eight within a frame's sending time", and its review showed that rule to miss
+the 2 s by the plan's own figures. Four places deliver four frames in 0.7 s. Eight clients that join
+0.7 s after eight others find four frames still wanted, and the longest join is 2.3 s. The
+thirty-two first joins brought in eight every 0.7 s would reach 3.7 s. A resync's frame takes a
+place as a join's does: D200's "neither wait nor count" is of the spacing of one connection's
+requests and not of places (`crates/net/README.md`, "The join budget"). So the swarm's script keeps
+at most eight frames wanted and not yet delivered at once, resyncs among them, and brings its first
+joins in by that rule. It starts a join or a scripted resync only while fewer than eight of its bots
+wait for a frame. `net-32` prints the most wanted at once and the most that waited for a place.
+
+Eight leaves almost no room for a resend at 1% loss. A fragment is sent again one and a half round
+trips and a receipt interval after it left, 0.2 s on the link. A join of the second four ends at
+1.8 s if one resend delays it and at 2.0 s if two do, and a resend of the frame that held its place
+before it delays it as one of its own does. The review's model of eight at once under 1% loss put
+2% to 26% of such bursts past 2 s for a frame of 49 kB, by the payload it assumed, and 1% to 2% at
+45 kB. Nothing has measured it. `swarm` finds out before the quiet window. Its short form on the M1
+brings bursts of eight in under the link and reads each join's time beside the fragments the channel
+sent again for its frame (`ChannelCounters::resent`). A join past 2 s whose frame, or the frame
+before it in its place, was sent a fragment again sets the script's number to four, which is 0.9 s
+before any resend by the same arithmetic. The file states the number the run used, and the owner is
+told it if it is not eight.
+
+Both numbers of the join budget are deployment parameters of the server binary.
 `net-pack`'s first figure is the session's full frame under the link, in bytes and in ticks from the
 join to its last fragment handed off, alone and with eight clients joining at once, and the count of
 four moves on that figure if it must.
@@ -1046,10 +1079,11 @@ spacing of decision 5.17, and that wait is recorded apart from a resync's stand.
 nine in a run. A resync's full frame is 0.7 to 1.4 s old when it is applied, so by the project
 review's arithmetic a character running at 4 m/s stands about 3 to 6 m back until the first frame at
 or after the restart corrects it. Nothing has measured it. `client-bin` sizes its blend against the
-distance `net-replay` records, and against each correction's jump, which `net-replay` records as
-well (decision 5.16). The link's loss causes no resync by itself. A clock snap, a frame behind the
-ring or too old for it, and a region that failed each cause one, and each is then a correction of
-the criterion.
+distance `net-replay` records, and against each correction's tick and jump, which `net-replay`
+records as well. Corrections that remain come in bursts a tick or two apart and not one at a time,
+so the blend is sized for a burst (decision 5.16). The link's loss causes no resync by itself. A
+clock snap, a frame behind the ring or too old for it, and a region that failed each cause one, and
+each is then a correction of the criterion.
 
 **The capsule is read where it failed: after a full frame applied past a border.** `predict-claims`'
 spike found the case this decision's first reading missed. A client that joins as the session starts
@@ -1114,23 +1148,34 @@ path, and the hold is on it. A walker is no static geometry, and a touch against
 misprediction section 9.4 expects. The route never enters the crowd's cell, and no outer cell is
 more than two from it, so the crowd is neither touched nor released.
 
-**The criterion's words hold more than this reading does, and the record says so.** The words are
-"solo traversal over static geometry". The reading is one route over cooked terrain at 4 m/s. A walk
-at 1 m/s over the same terrain is a solo traversal over static geometry too, and so is the walk of a
-capsule that joined pressed along a static box. The kinematic character touches no contact and is
-held at any pace. The dynamic capsule misses the bound in both, with the lever of decision 5.16
-built: the trial read at most 26 corrections in ten minutes for the slow walk, with four runs of
-eight at ten or more, and 50 for the pressed join, with five of eight. Nothing built in milestone 4
-holds them, and the one candidate that does breaks play (decision 5.16). So the reading is not
-widened to a bound the plan knows it would miss, and it is not passed off as the criterion whole.
+**The criterion's words hold more than this reading does, and the reading is looser than they are.**
+The words are "solo traversal over static geometry", and D199's reading of them in section 22 names
+no pace. The reading here is one route over cooked terrain at 4 m/s. A walk at 1 m/s over the same
+terrain is a solo traversal over static geometry too, and so is the walk of a capsule that joined
+pressed along a static box. The kinematic character touches no contact and is held at any pace. The
+dynamic capsule misses the bound in both, in some runs, with the lever of decision 5.16 built. The
+trial read at most 26 corrections in ten minutes for the slow walk, with four runs of eight at ten
+or more, and 50 for the pressed join, with five of eight. They come in bursts: ten to eighteen
+within a few seconds in most slow walks that miss, and up to fifty in the five seconds after a
+pressed join (decision 5.16). Nothing built in milestone 4 holds them, and the one candidate that
+holds both breaks play. So the reading is not widened to a bound the plan knows it would miss, and
+it is not passed off as the criterion whole. A reading at one pace, taken after a slower pace was
+seen to miss, is looser than the words it reads, and this plan says so wherever it states the
+reading.
+
 `net-solo` and `net-replay` hold both characters at the route's pace, as joined and after a resync.
 `net-replay` also reads the capsule's walk of the route at 1 m/s, as it joins and with a resync
-after its first border, and records the counts, held to nothing. `walkers` holds no static box, so
-the pressed join is not read again, and the record carries the trial's figures for it. The exit
-states both beside criterion 3's verdict and puts them to the owner, whatever the route's verdict is
-(section 7). The owner is told now, in this plan's words (section 9). Pushed crates are no static
-geometry and no criterion's: section 9.4 expects a claimed body in contact to be corrected, and they
-are owed with the rest at milestone 5.
+after its first border, and records the counts, the bursts and each jump, held to nothing. `walkers`
+holds no static box, so the pressed join is not read again, and the record carries the trial's
+figures for it. The best verdict open at the exit is therefore "met as restated", and the
+restatement is the owner's ruling and no reviewer's (section 7). Plain "met" is not open for
+criterion 3, whatever the route counts. The sentence that would write the pace into section 22's
+reading is held: no merge of this plan applies it, and it goes in at the exit if the owner restates
+the criterion there. The owner is told now, in this plan's words, and is asked one thing: whether
+milestone 4 may end with the two cases recorded and owed at milestone 5, ruled on at the exit with
+the figures, or must hold them too (section 9). Pushed crates are no static geometry and no
+criterion's: section 9.4 expects a claimed body in contact to be corrected, and they are owed with
+the rest at milestone 5.
 
 **The criterion is read twice.** `net-solo` reads it with real clocks, two processes and the UDP
 transport. `net-replay` reads it in one process, where the count is a function of the seeds and
@@ -1139,8 +1184,10 @@ is the same number on every platform, which is how its x86 half is read without 
 That both characters are held is the owner's answer of 24 December 2026 (section 9). That a resync
 counts, and that each character is read again with one, are this plan's readings, stricter than the
 one the owner answered on, and the owner is told of both (section 9). That the route's pace is the
-reading, with a slow walk recorded and not held, is this plan's reading too. It is no stricter, and
-the owner is told of it in the same place, with the figures. The first draft named what would change
+reading, with a slow walk recorded and not held, is this plan's reading too. It is looser than the
+criterion's words, and so it is no reading the plan may take by itself: the owner is told of it in
+the same place, with the figures, is asked whether the milestone may end on it, and rules on the
+restatement at the exit. The first draft named what would change
 the rest: a count at or over ten for the dynamic capsule alone, a finding about the solver's history
 in the prediction world (row 113), which brings that lever's build into this milestone.
 `predict-claims` found it before any lane read the criterion, and decision 5.16 builds the lever.
@@ -1148,7 +1195,9 @@ What would change the rest now: a count at or over ten for the capsule at the ro
 lever built, which opens decision 5.16 again; a count at or over ten for the kinematic character,
 which the exit reports as it finds it; a seed pair for which no estimator inside the facade's gain
 ends the window in sixty frames, which `net-input` reports with the pair, and a planner's decision
-follows, three runs.
+follows, three runs; the owner answering that milestone 4 must hold the slow walk and the pressed
+join, which brings a probe, a planner's decision and a build of unknown size into this milestone
+(section 9).
 
 ### 5.5 Machines: what is read, and what is carried
 
@@ -1331,9 +1380,14 @@ this is what it defends and what it does not.
   mapped into IPv6 or not, or the first 64 bits of an IPv6 one. A connect is refused as well while
   the server remembers four ended connections for each one its address may hold, sixteen at the
   default, each for sixteen seconds, so that one address cannot make and end connections without
-  limit. A host whose players share an address behind a NAT raises the cap, which raises both
-  bounds. `net-32` sets it to thirty-two, since every bot is on the loopback address, and prints it
-  (decision 5.17).
+  limit. That bound holds for 64 addresses at the default and no more: the server remembers 1,024
+  ended connections of all addresses together, and 65 addresses that take turns are each forgotten
+  before they count. D200's addendum accepts it, since a server that refused connects while the list
+  was full would let whoever fills it keep every other address out. The sixteen are an address's
+  together, so a neighbour that connects and leaves can spend them and keep out a player of that
+  address who dropped. A host whose players share an address behind a NAT raises the cap, which
+  raises both bounds. `net-32` sets it to thirty-two, since every bot is on the loopback address,
+  and prints it (decision 5.17).
 - *Hostile bytes.* The parsers are required to hold under any input: none may panic, read past
   its datagram or allocate beyond a named cap. A panic aborts the server, so one datagram that
   panics a parser ends every player's session. This is a requirement on code not yet written,
@@ -1767,7 +1821,13 @@ This is D203, the decision `predict-claims`' spike brought due, in its second te
 rebuilt every world's solver at a period, and fell to its review and to a trial of four rounds,
 `pair-order-spike`, whose branch merges nothing. The figures here are that trial's, from its four
 reports and its branch's head, unless another source is named. Each is a count of corrections in one
-process, a function of its seeds, and no timing.
+process, a function of its seeds, and no timing. The sizes and the bursts are from the trial's logs,
+read again after this text's review. A log prints the ticks of a run's first eighty corrections and
+the sizes of its first forty. A size is how far the two ends' predicted bodies were apart before the
+correction, in tolerances: the largest of translation, rotation, linear velocity and angular
+velocity, each as a multiple of its default tolerance, 2 mm, 0.002 of a quaternion's component,
+2 cm/s and 0.02 rad/s (`crates/predict/src/compare.rs`). The log prints the multiple and not which
+of the four it was. A burst is a run of corrections with no gap over 300 ticks.
 
 **What departs.** The pinned Rapier keeps state that no row carries and no full frame sends. The
 trial read from the bytes of the two ends which of it reaches a count.
@@ -1785,9 +1845,10 @@ trial read from the bytes of the two ends which of it reaches a count.
 - *The solver colours.* `NarrowPhase::remove_collider` leaves the colours of a removed collider's
   pairs taken on the bodies it touched. That does not reach the capsule on the terrain. It reaches
   thrown sets: one joined at tick 3,001 counts 669 with the pairs ordered and the colours left, and
-  2 with both mended. The fifth pass gave "63 with it and 63 without" as the colours' figure on the
-  capsule. That was the second review's run of the colours and the free places mended together, and
-  the colours alone were never read there.
+  2 with both mended. The 669 was read under the trial's first rule, the lower key first whatever
+  stands, and never under the final one; the 2 is the same under both. The fifth pass gave "63 with
+  it and 63 without" as the colours' figure on the capsule. That was the second review's run of the
+  colours and the free places mended together, and the colours alone were never read there.
 - *The broad phase's count of its own steps.* It changes no count, alone or beside the others, and
   nothing is done about it.
 
@@ -1802,16 +1863,20 @@ cell is the most corrections in any run, then the runs that counted ten or more.
 | A walk at 1 m/s | 8 | 1,065, 8 | 26, 4 | 42, 3 (8) | 1, 0 (8) |
 | A join pressed along a static box | 8 | 727, 8 | 50, 5 | 2, 0 (8) | 1, 0 (8) |
 | Pushed crates | 8 | 6,850, 8 | 132, 4 | 30, 2 (8) | 10, 1 (8) |
-| The clock script, eight seeds with a stall and eight without | 16 | 665, 8 | 32, 3 | 2, 0 (2) | not read |
+| The clock script, eight seeds with a stall and eight without | 16 | 665, 8 | 32, 3 | 2, 0 (2, neither with a stall); the three stalls that miss, cut 400 ticks after the stall in runs apart, read 25, 34 and 5 | not read |
 | At rest: 23 arrangements of stacks, walls and heaps, 6,000 ticks | 23 | none moves | none moves | a stack of ten moves 6.5 mm a period, and one of fifteen falls | 17 fall when every body is claimed |
 
-Three notes on the table. The pressed joins are weaker than the rest: the eight first drawn read
+Four notes on the table. The pressed joins are weaker than the rest: the eight first drawn read
 nothing, since the probe stood the capsule against its first post, and they were run again with the
 boxes changed after the other results were seen. The three stalls at 20 to 32 are substituted input
 and no finding about the solver: the server holds the last steering input while it substitutes for
 those the stall lost, an offset that is there even in the air, and every one of those corrections
-falls within 400 ticks of its stall. `net-input` owes the estimator's proof (decision 5.4). And all
-eight runs under loss corrected at the ticks of their lossless joins, so 1% loss tested little.
+falls within 400 ticks of its stall. The rebuild reads the same three at 25, 34 and 5, so it mends
+nothing there, and its 2 in the table is of two clocks without a stall. `net-input` owes the
+estimator's proof (decision 5.4). All eight runs under loss corrected at the ticks of their lossless
+joins, so 1% loss tested little. And on the three kinds the pair order misses, the rebuild counts
+fewer. Summed over each kind's eight runs, the pair order and then the rebuild: the slow walk 109
+and 82, the pressed join 187 and 13, the crates 279 and 57.
 
 **The lever is the pair's order.** A patch of sixteen changed lines in `broad_phase_bvh/update.rs`
 of the vendored Rapier sorts a step's new pairs by their two colliders' `user_data` and puts the
@@ -1823,9 +1888,15 @@ function of the rows on both ends. Nothing is sent, nothing is agreed, and nothi
 period.
 
 It holds the route because of the 2 cm. With the ground first a contact is remembered in the
-ground's frame. At 4 m/s the capsule moves 6.7 cm a tick over the ground, so no point matches, every
-tick starts cold on both ends, and one correction leaves them within 1e-13 of each other. The trial
-read 11 of 200 steps within 2 cm with the ground first and 84 of 194 with the capsule first.
+ground's frame. At 4 m/s the capsule moves 6.7 cm a tick over the ground, so almost no point
+matches, almost every tick starts cold on both ends, and one correction leaves them within 1e-13 of
+each other. The trial read 11 of 200 steps within 2 cm with the ground first and 84 of 194 with the
+capsule first. Within 1e-13 is not equal. Motion over the terrain spreads what a correction leaves
+about tenfold in 95 ticks, by the trial's third report, and the review of this text read one join's
+bytes unequal on 35,991 of 36,000 ticks after its two corrections. The lever keeps the two ends
+inside the tolerance and does not make them equal. And 2 cm a tick is 1.2 m/s at sixty ticks a
+second. The trial read steady paces of 1 and 4 m/s and a pace that changes, and none between, so a
+brisk walk near that limit is unread. Lane `pair-order` adds the walk at 2 m/s to its lists.
 
 It costs nothing the trial could measure. Nothing at rest moves: 23 of 23 arrangements at 0.000 mm,
 none awake, none fallen, as with nothing. A heap of 100 and a wall of 80 held awake for 36,000
@@ -1836,28 +1907,55 @@ a claim at 1,089 and 267, and thrown sets read 3, 2 and 2 at three joins where n
 662 and 637. With the sixteen lines main carries the patch is 32 changed lines of section 8.2's
 fifty, and `cargo xtask vendor` passes it.
 
-**No rebuild at a period.** The fifth pass's lever was a rebuild of every world's solver from its
-rows every 300 ticks. It is dropped whole, for what its review and the trial found.
+**No rebuild at a period, though it counts fewer on what is left.** The fifth pass's lever was a
+rebuild of every world's solver from its rows every 300 ticks. It is not taken. The reason is what
+it does to bodies at rest, and it stands here beside what the rebuild does better, which this pass's
+first text left out.
 
-- It moves what rests. A rebuild is a cold start for every contact. A straight stack of ten moves
-  6.5 mm a period, one of fifteen is down inside a thousand ticks, ten crates each set 5 cm over
-  the one below stand without it and fall with it, and every body is awake for 31 to 38 ticks of
-  each 300. So its default for every world could only be never.
-- It does not make the two ends equal. Each end rebuilds from its own rows, which prediction leaves
-  apart inside the tolerance. A world saved and loaded was unequal to the one that went on at 901 of
-  901 ticks after the rebuild, with bodies in contact. The capsule's two ends differed on 1,793 to
-  4,989 ticks of a run, where the fifth pass said 280 to 700.
-- It could not be built as written. The reload's path through the sync shows a game the rebuild:
-  contact events repeat, `Teleported` is lost and a kinematic body's `Velocity` jumps. It builds
-  only as a call of the backend's, which amends a frozen facade.
-- It costs more than the fifth pass said. As written it adds about 0.9 ms to the whole physics tick
-  at 288 walkers that touch nothing and 1.4 ms at 500, where the fifth pass said 0.2 and 0.33 ms and
-  did not say whether its trigger of 1 ms was the whole tick or the rebuild's part.
-- It holds one of the three kinds the pair order misses. A slow walk reads 42 and pushed crates 30,
-  with three and two runs of eight at ten or more.
+- *What it does better.* On the route the two are alike: at most 6 in the 23 runs read under the
+  rebuild, at most 7 in 88 under the pair order. On each kind the pair order misses, the rebuild
+  counts fewer. It holds the join pressed along a static, at most 2 in eight runs against 50 with
+  five runs at ten or more. Pushed crates read 30 with two runs at ten or more, against 132 with
+  four. The slow walk reads 42 with three runs, against 26 with four, and the lower sum, 82 against
+  109. Thrown sets that overlap read 172 and 98, against 939 and 835. And it needs no patch of the
+  library and no ruling.
+- *It moves what rests, and that is why it is not taken.* A rebuild is a cold start for every
+  contact. A straight stack of ten moves 6.5 mm a period, one of fifteen is down inside a thousand
+  ticks, ten crates each set 5 cm over the one below stand without it and fall with it, and every
+  body is awake for 31 to 38 ticks of each 300. So its default for every world could only be never,
+  and it is a lever for a world that holds nothing at rest. `walkers` is such a world and a game is
+  not: milestone 5's slice holds physics objects (section 22). A lever built for the test world
+  alone leaves the cause in every world a player will stand in, and a world that cannot turn the
+  rebuild on reads as with nothing, up to 807. The pair order moves nothing at rest and is on in
+  every world.
+- *It does not make the two ends equal.* The fifth pass claimed that for it. Each end rebuilds from
+  its own rows, which prediction leaves apart inside the tolerance. A world saved and loaded was
+  unequal to the one that went on at 901 of 901 ticks after the rebuild, with bodies in contact, and
+  the capsule's two ends differed on 1,793 to 4,989 ticks of a run, where the fifth pass said 280 to
+  700. The pair order does not make them equal either. So this tells the two levers apart in
+  nothing. It takes from the rebuild the one thing that was claimed for it alone.
+- *It builds only as a call of the backend's.* The reload's path through the sync shows a game the
+  rebuild: contact events repeat, `Teleported` is lost and a kinematic body's `Velocity` jumps. The
+  form its review left is one defaulted method of `PhysicsBackend`, which amends a frozen facade,
+  with a period in `PhysicsConfig`, in the journal's header and in what a client must agree with its
+  server.
+- *What it costs.* In that form a rebuild's tick costs about 0.27 ms more than a plain one at 288
+  walkers that touch nothing, 0.38 ms at 500 and 1.4 ms at 2,000, one tick in 300. Those are its
+  first review's probe: 0.63 to 0.90 ms, 0.91 to 1.29 ms and 3.92 to 5.35 ms for the whole physics
+  tick, and a steering figure. As the fifth pass wrote it, through the reload, it added about 0.9 ms
+  at 288 and 1.4 ms at 500, where that pass said 0.2 and 0.33. The pair order showed no cost above
+  the noise.
 
-With the pair order in, a rebuild adds one thing, the join pressed along a static, 2 against 50, and
-no world of milestone 4 holds a static box. So `PhysicsConfig` gains no period,
+Whether the stacks are reason enough is a judgment, and it is this: the two levers differ by degree
+on what is left, where both still miss a slow walk and pushed crates in some runs, and by kind at
+rest, where one may be on in every world and the other in none that a game ships. On milestone 4's
+own test the rebuild is no worse, since `walkers` holds no stack. The owner's first question says so
+(section 9).
+
+The two were never run together on the three kinds. That a rebuild beside the pair order would add
+the join pressed along a static, 2 against 50, and something on the crates, is inferred from the
+runs of each alone. No world of milestone 4 holds a static box or a crate. So `PhysicsConfig` gains
+no period,
 `lactose-physics-api` is not amended, the journal's header records none, the handshake has none to
 compare, and `net-32` reports no rebuild ticks. The fifth pass's sentences on five periods read at
 one join, on a second route's 11 corrections and on a correction eight ticks after a rebuild go with
@@ -1880,21 +1978,32 @@ sets the frame a contact's memory is kept in. The rule's own example is of this 
 transcendental from the platform library is no fault by its author's lights. It is a defect because
 it breaks a rule of section 8.2, so "defect" there is read against this engine's rules and not
 against upstream's promise. The second leg holds as well: the order blocks criterion 3, 807 against
-fewer than ten, and the one lever that meets the bound with no patch moves what rests. The change
-adds no call and nothing a caller can see. It makes a result a function of the rows where it was a
-function of their history.
+fewer than ten, and the one lever that meets the bound with no patch moves what rests. Section 16
+accepted the dependence because "the pinned Rapier cannot" canonicalise, and sixteen lines show that
+for the order of a pair it can. The change adds no call, no type and no setting. A caller of the
+library can see it, since the two colliders of a contact pair come in another order, and what it
+sees is a result that is a function of the rows where it was a function of their history.
 
 *Against.* Section 16 has ruled on this already. It says the backend's results are "a function of
-the world's row history (D119)", that bit equality holds "never the server and a client's prediction
-world", that the backend does not canonicalise because "the pinned Rapier cannot", and that the
-difference "is kept out of the comparison instead". A property the architecture accepted is no
-defect. Section 8.2's sentence on indices is written of the ECS's own chunks, rows and workers,
-which its API hides, and Rapier's handles never leave the adapter either. Rapier promises equal
-results for equal sequences of calls and keeps the promise, so its authors would read the report as
-a request. An order by a caller's key is then a feature, which the rule refuses by name. The
-criterion is not strictly blocked, since a rebuild that a world asks for meets it on the route with
-no patch. And a patch is carried: applied again at every bump and reviewed as a determinism change
-each time, with 9,636 recorded rows moved once by it and again if it is dropped.
+the world's row history (D119)" and names "freed arena slots" among what they follow, that bit
+equality holds "never the server and a client's prediction world", that the backend does not
+canonicalise because "the pinned Rapier cannot", and that the difference "is kept out of the
+comparison instead". A property the architecture accepted by name is no defect. A yes makes every
+other dependence that section accepts arguable as a defect too: the one awake island, the world-wide
+constraint order, the far-away awake bodies. Section 8.2's sentence names four indices, the chunk,
+the row, the worker and the task order, which are the ECS's and the executor's own. An arena's place
+inside a library is none of them, and Rapier's handles never leave the adapter. Rapier promises
+equal results for equal sequences of calls and keeps the promise, so its authors would read the
+report as a request. The library stores a collider's `user_data` for its caller and reads it nowhere
+to decide anything. The patch has the library read it and order by it. That gives an opaque field a
+meaning, which is a change of the library's interface in substance and a feature, and the rule
+refuses both by name. A caller can see it, since the two colliders of a contact pair come in another
+order. The patch does not meet the criterion it is argued from: criterion 3's words are static
+geometry, and a slow walk and a join pressed along a static still miss with it in. Nor is the
+criterion blocked without it, since a rebuild that a world asks for passes the same test with no
+patch and holds the pressed join besides. And a patch is carried, perhaps for good if upstream
+declines it: applied again at every bump and reviewed as a determinism change each time, with 9,636
+recorded rows moved once by it and again if it is dropped.
 
 *If the ruling is no.* The lane builds the rebuild instead, under a name that says so, in the form
 its review left: one defaulted method of `PhysicsBackend`, called out as an amendment of a frozen
@@ -1902,9 +2011,11 @@ facade, about 160 lines in the adapter, a period in `PhysicsConfig` that is zero
 in `walkers`' session, `net-replay` and `net-solo`, and the period in the journal's header. The
 adapter still gives the colours back, since that needs no patch. The lane stays nine runs and keeps
 its place. Criterion 3's traversals then read as the table's rebuild column, at most 6 in the 23
-runs read. The slow walk and the crates stay over the bound, and every stack at rest joins the row
-of what is owed, since no world that holds one can turn the rebuild on. Milestone 5's plan then
-opens the question again with a game's stacks in hand. A third answer keeps the build and changes
+runs read. The join pressed along a static is held, 2 at the most. The slow walk and the crates stay
+over the bound, in three and in two runs of eight, where the pair order has four and four. Every
+stack at rest joins the row of what is owed, since no world that holds one can turn the rebuild on,
+and such a world's capsule reads as with nothing. Milestone 5's plan then opens the question again
+with a game's stacks in hand. A third answer keeps the build and changes
 the record: the owner amends section 8.2 to admit this one patch by name, and the next such case
 comes back to the owner.
 
@@ -1943,10 +2054,12 @@ happens today, so that a mend turns a test.
 
 **Criterion 3: what is held, and what the record says.** Decision 5.4 has the reading. `net-solo`
 and `net-replay` hold both characters at the route's pace, as joined and after a resync. They do not
-hold a slow walk or a join pressed along a static, which are static geometry too. `net-replay` reads
-the capsule's walk at 1 m/s and records it, held to nothing. The record states it beside the
-criterion, with the trial's figures for the pressed join, and the verdict is the owner's at the exit
-(section 7).
+hold a slow walk or a join pressed along a static, which are static geometry too and miss in some
+runs. So the reading is looser than the criterion's words, and the best verdict open at the exit is
+"met as restated", by the owner's ruling. `net-replay` reads the capsule's walk at 1 m/s and records
+its counts, its bursts and each jump, held to nothing. The record states them beside the criterion,
+with the trial's figures for the pressed join (section 7). The owner is asked now whether the
+milestone may end so (section 9).
 
 **What is left, and whose.** Three kinds stay over the bound under the pair order: the walk at 1
 m/s, the join pressed along a static box, and pushed crates. They share a cause. Where a body moves
@@ -1957,8 +2070,9 @@ tick to tick. Milestone 5 owns all three kinds, with the two gaps, in one new ro
 `docs/verification.md` gated at 5. No lane of this plan builds for them. The candidates known, and
 what each would cost:
 
-- *The pair's memory sent with a claimed body's rows.* It is the one candidate that makes the two
-  ends equal and not merely alike. The bytes are the backend's own and opaque to `lactose-net`. By
+- *The pair's memory sent with a claimed body's rows.* It is the one candidate that would make the
+  two ends equal and not merely alike, and it was never built or run. The bytes are the backend's
+  own and opaque to `lactose-net`. By
   the fields of the pinned versions a contact point is 144 bytes and a manifold 56 more,
   unquantised, since equal bytes are the point; nothing has measured them. A capsule on one manifold
   of two points is about 0.35 kB, a third of a state datagram of 1,100 bytes. Sent with a full frame
@@ -1985,18 +2099,42 @@ what each would cost:
   thing a probe could add. Either memory alone keeps a difference somewhere, so the candidate cannot
   close the row, and nothing in milestone 4 turns on it. It is the cheapest first probe when
   milestone 5's plan opens the row, one run.
-- *A rebuild that a world asks for.* It holds the pressed join and neither of the others, and it
-  moves what rests.
+- *A rebuild that a world asks for.* It holds the pressed join. It counts fewer than the pair order
+  on pushed crates, 30 with two runs of eight at ten or more, and in sum on the slow walk, where it
+  still misses in three runs. It moves what rests, so no world that holds a stack can ask for it,
+  and it was never run beside the pair order on these kinds.
 
-How large what is left is, nobody has measured. The trial sized one run, of crates: nine corrections
-at 1.2 to 12 times the tolerance, which is 2.4 mm to 2.4 cm if the scalar is a position and 2.4 to
-24 cm/s if it is a velocity, and it did not say which. In the slow walks that miss, a correction
-comes every 23 to 37 seconds. The blend of a correction is `client-bin`'s and is not built.
-`Correction` reports how many fields differed and not how far. The brief of this pass names a
-`PresentError`, and no type of that name is in the tree. So `net-replay` records each correction's
-jump, the distance the character's present position moves by it, for every traversal and for the
-slow walk, and `client-bin` sizes its blend against that and against a resync's set-back (decision
-5.4). The figure is a new row, gated at 4.
+**What is left comes in bursts, and its sizes are in the logs.** This pass's first text said that
+nobody had measured how large what is left is, gave one run's sizes, and told the slow walk as a
+correction every 23 to 37 seconds. All three were wrong. The run, nine corrections at 1.2 to 12
+tolerances, was run 117 with contacts started cold every tick, the form this decision rules out.
+Every log prints sizes. And the 23 to 37 seconds were 600 s divided by a count. Under the pair
+order, the trial's final rule, with the join's own correction left out of the sizes:
+
+| Kind | The runs that miss | When the corrections come | Sizes, in tolerances |
+|---|---|---|---|
+| A walk at 1 m/s | Four of eight: 25, 20, 26 and 16 | 24 of 25 in two bursts, 12 in 6.3 s and 12 in 8.4 s; 18 of 20 in the first 4.0 s; 10 of 16 in 2.2 s; one run scattered over its ten minutes, 7 of its 26 in 5.3 s | The largest of a run 6.7 to 12.7, the medians 3.4 to 5.2 |
+| A join pressed along a static box | Five of eight: 24, 50, 36, 33 and 38 | One burst from the join in each: 23, 50, 36, 32 and 38 corrections in 2.2 to 5.2 s, three in four of them two ticks after the one before. Two runs count one more, 19 and 22 s after the join | The first of a run 1.4 to 11.2. The largest after it 8.2 to 8.5, the medians 4.9 to 5.1 |
+| Pushed crates | Four of eight: 50, 19, 132 and 64 | 50 in 3.6 s from the join; 8 in 0.2 s at the join and 11 in 1.3 s, 56 s later; of 132, the 80 whose ticks are printed in 3.5 s; 64 in 2.1 s | The largest of the forty printed 121, 78, 97 and 1.9, and 65 in a run that counts six. The medians 1.3 to 3.0 |
+
+Thirteen tolerances are 2.5 cm if the size was a translation and 25 cm/s if a linear velocity. A
+hundred and twenty-one are 24 cm or 2.4 m/s. The log does not say which of the four scalars a size
+was, and for crates that tumble it may as well be a rotation or an angular velocity. On the route at
+4 m/s, which holds the bound, the 88 runs count 93 corrections after the join's own, with a median
+of 2.0. Sixty-six are under ten tolerances, two are 41.9 and one 15.8. The other twenty-four are 227
+to 233, each ten ticks after a resync, which is a resync's own correction. A join's own is about 300
+at the median on the terrain and about 70 in the slow walk. The rebuild's runs that miss come in
+bursts too, of sizes alike: a slow walk's largest 10.4 to 12.3, a crate's 25 and 11.
+
+So what a player would see of what is left is seconds of corrections a tick or two apart, and then
+quiet, and not a nudge twice a minute. How that looks is not known. The blend of a correction is
+`client-bin`'s and is not built. `Correction` reports how many fields differed and not how far. The
+brief of this pass names a `PresentError`, and no type of that name is in the tree. So `net-replay`
+records each correction's tick and its jump, the distance the character's present position moves by
+it, for every traversal and for the slow walk, and for each run the most corrections in any 300
+ticks and the sum of their jumps. `client-bin` sizes its blend for a burst, against those and
+against a resync's set-back (decision 5.4), and not for one correction alone. The figures are a new
+row, gated at 4.
 
 **Sleep is carried by nothing, and the put-back at a claim is the server's (row 114).** The spike
 instrumented the claim on approach. The server's crate is asleep at the claim, and the client's is a
@@ -2074,16 +2212,21 @@ alone over main, is the lane's pattern and not its base.
   release, as the spike's probes are, and each asserts what it counts: under ten for the terrain's
   88, the changing pace and the clocks without a stall, and for the stalls, the slow walk, the
   pressed join and the crates the counts the lane's own build gives, reported beside the trial's, so
-  that whoever closes milestone 5's row changes a test. The pull request's run holds a short form of
-  one join. `client-worlds` re-bases the lists with the spike's scenes and records each count again,
+  that whoever closes milestone 5's row changes a test. Each list prints every correction's tick and
+  its size with the scalar it was read on, which the trial's log leaves out. One list is new: the
+  capsule's walk at 2 m/s, eight runs, counted and held to nothing, since 2 cm a tick is 1.2 m/s and
+  the trial read no steady pace between 1 and 4. The pull request's run holds a short form of one
+  join. `client-worlds` re-bases the lists with the spike's scenes and records each count again,
   since the packer under them changes.
 - *It moves recorded streams, and says which.* In the trial 9,636 of 20,270 rows moved in 15 of 51
-  tests: eleven physics streams, most from tick 1 since `user_data` is in the backend's bytes, and
-  the world streams of `fifty_thrown_bodies_are_recorded` from tick 409,
-  `a_prediction_scene_with_a_rollback` and `a_server_scene` from tick 27, and one row of
-  `the_conformance_run`. The lane lists what its own build moves. The trial compared on the M1
-  alone. The lane's push is the first comparison across linux-x64, windows-x64 and linux-arm64, in
-  architecture mode (decision 5.6), and it runs SOUR's other modes, which the trial did not.
+  tests: eleven of the thirteen physics streams, most from tick 1 since `user_data` is in the
+  backend's bytes, the two of `a_recorded_join_leave_and_rejoin` and
+  `a_shown_world_on_null_hashes_as_the_world_unshown` unmoved, and the world streams of
+  `fifty_thrown_bodies_are_recorded` from tick 409, `a_prediction_scene_with_a_rollback` and
+  `a_server_scene` from tick 27, and one row of `the_conformance_run`. The lane lists what its own
+  build moves. The trial compared on the M1 alone. The lane's push is the first comparison across
+  linux-x64, windows-x64 and linux-arm64, in architecture mode (decision 5.6), and it runs SOUR's
+  other modes, which the trial did not.
 - *It changes measured inputs.* `vendor/` and `crates/physics-rapier` are inputs of every
   measurement that steps a solver (D165). Milestone 4's measurement commit holds the lane. The
   spike's baseline, `spike-net`, is written again in the first quiet window after its merge (row
@@ -2113,29 +2256,33 @@ alone over main, is the lane's pattern and not its base.
   61 to 65 kB compressed. Not built. The first candidate above is its small form.
 
 **What would change it.** The owner ruling that the pair's order is no defect: the lane builds the
-rebuild that a world asks for, as above. A ten-minute traversal at the route's pace that counts ten
-or more with the lever built, through `lactose-net`, where the trial ran the spike's own packer: the
-decision is open again, and a planner's decision follows, three runs. Architecture mode finding the
-patched order unequal between two platforms: the lane holds its merge and reports. A world of
-milestone 4 found to put a kinematic platform, or a body that changes its type, on a path a
-criterion reads: that gap is mended before the exit. A Rapier release that orders its pairs by a
-caller's key or returns the colours: read at the bump, as any patch is.
+rebuild that a world asks for, as above. The owner answering that milestone 4 must hold the slow
+walk and the pressed join: the first probe, a planner's decision and a build of unknown size come
+into this milestone, before `predict-budget` reads the criterion (section 9). A ten-minute traversal
+at the route's pace that counts ten or more with the lever built, through `lactose-net`, where the
+trial ran the spike's own packer: the decision is open again, and a planner's decision follows,
+three runs. Architecture mode finding the patched order unequal between two platforms: the lane
+holds its merge and reports. A world of milestone 4 found to put a kinematic platform, or a body
+that changes its type, on a path a criterion reads: that gap is mended before the exit. A Rapier
+release that orders its pairs by a caller's key or returns the colours: read at the bump, as any
+patch is.
 
 ### 5.17 What `net-facade`'s reviews and the lanes after it moved
 
 `net-facade` merged with D200 after four rounds. Its last hand-back lists seventeen corrections to
 this plan. The fifth pass was written from the first list and held eight of them. This pass holds
 all seventeen, and one of them, the sixteenth, turns round what the fifth pass wrote. Two lanes have
-built against the facade since, `net-transport` and `net-api-m4`, each in a fix round as this is
-written, and what they settled for the lanes after them is here too. The hand-backs and reviews are
-the coordinator's files and are in no tree; each was read against the lines it names, and a later
-round may still move a name.
+built against the facade since. `net-transport` has merged, on main at `d0c2d1cf`, with an addendum
+to D200 that this section follows. `net-api-m4` is in its fix round as this is written, and what
+rests on it here is written for either outcome of that round. The hand-backs and reviews are the
+coordinator's files and are in no tree; each was read against the lines it names, and
+`net-api-m4`'s round may still move a name.
 
 | D200's list | What it found | Where it went |
 |---|---|---|
 | 1 and 2 | `net-wire` encodes a region's mode, and `net-client` fills the stamp and the stamped failures. `net-api-m4` adds all three | `net-wire` and `net-client` need `net-api-m4` |
 | 3 | `net-api-m4` gains `RegionRelevance`'s stamp and mode, the replicated world's hook as a shipped type, the rule for a step that pops several frames, `StagingFrame`'s claims and binds, filled by the gather and kept by `merge`, and the fold's text for modes. The gather reads `ClaimedBy` itself at every gather, since the structural log records nothing for a claim written over another | Row `net-api-m4`, with a test of a claim written over another |
-| 4 | A place in the join budget is counted from the request of the frame's cut and given in the order of asking. A connection whose place makes no progress for `UNREPORTED_STALL_SECONDS` is ended. A place held that long and three times its frame's sending time, from the frame's queueing, is given back with the connection kept. A connection's requests are spaced by `RESYNC_SPACING_TICKS`, and an admission's frame and a full gather's neither wait nor count | Rows `net-facade` and `net-pack`, which owes the seven proofs below; decision 5.2, where the sentence on a fifth joiner sent at the default goes: it waits for a place, so the swarm's script brings in no more than eight at once |
+| 4 | A place in the join budget is counted from the request of the frame's cut and given in the order of asking. A connection whose place makes no progress for `UNREPORTED_STALL_SECONDS` is ended. A place held that long and three times its frame's sending time, from the frame's queueing, is given back with the connection kept. A connection's requests are spaced by `RESYNC_SPACING_TICKS`, and an admission's frame and a full gather's neither wait nor count | Rows `net-facade` and `net-pack`, which owes the seven proofs below; decision 5.2, where the sentence on a fifth joiner sent at the default goes: it waits for a place, and a resync's frame takes a place as a join's does, so the swarm's script keeps at most eight frames wanted and not yet delivered at once, resyncs among them |
 | 5 | A stamped failure is fed in the frame the receiver staged it with, which is its tick's when the message had arrived by then and the next staged frame's otherwise | Row `client-worlds` |
 | 6 | `ClientInterest::ready` is kept as `RegionInterest::is_ready`, a flag beside `open` | Row `net-facade` |
 | 7 | The packer's full frame is also a full gather's, for every admitted client, and what does not fit has a fate: a frame over the message's cap is cut again a region fewer, at most `MAX_FULL_FRAME_RECUTS` times and the last time of the player's own region alone; a region whose document does not fit; an entity too large for a datagram, held unnamed and taken back by key | Row `net-pack` |
@@ -2144,7 +2291,7 @@ round may still move a name.
 | 10, the review's C6 | A recorded run must pack at a fixed point of its frame, and be given each region's document a fixed number of ticks after its cut, or what a client is sent is no function of the recording | Rows `server-net` and `session-design` |
 | 11, the review's M4 | A join's documents are cut in a tick after the one that applies its session event, so a bound read over "every tick that applies a join" misses the heavy one. The review of D203's first text found the fifth pass silent on it | `server-net` records the tick `cut` returns as a tick that applies a join. Criterion 1(b) and `net-32` read it so (sections 1 and 4) |
 | 12, the review's C14 | The network thread's stop and the server end's three parts are shared between threads, and no row named a threaded test or a Miri entry for them | Rows `net-transport` and `net-pack` |
-| 13, the review's C8 | What a platform keeps of a wait of a millisecond is measured on macOS alone | Row `net-transport`: Linux's and Windows' figures read from CI's log, and each platform's wait chosen from them; D200's row on the wait |
+| 13, the review's C8 | What a platform keeps of a wait of a millisecond is measured on macOS alone | Row `net-transport`. As merged, by D200's addendum: `wait` waits in the socket on macOS and sleeps on Linux and on Windows, chosen for those two from their documentation and the standard library's source. Only the two platforms' figures are open, which a unit test prints in CI's log: the coordinator reads them after the push and changes a platform's choice if the other wait is the closer (D200's row on the wait) |
 | 14, the review's S5 | A `Mode` or `Assets` change staged behind a `Relevant` that waits for its lookup overtakes it, and a `Mode` behind it is dropped | Row `client-worlds` |
 | 15, the review's S6 | `crates/predict/src/hook.rs` pops every due frame and applies each with no look at the later ones, and the rule for it had no lane | `net-api-m4` builds the rule once and both hooks call it (below) |
 | 16, the review's B2 | The packer was never told of a claim, nor of the key a predicted spawn was sent under. D200 answers in the gathered frame: `net-pack` reads claims and binds from it and gives them to the interest, and `server-net` passes nothing | Rows `net-pack` and `server-net`, which the fifth pass had written the other way round. Who may claim what is decision 5.16's, and the gather does not rest on it |
@@ -2164,21 +2311,30 @@ an entity too large for a datagram, held unnamed again after each full frame and
 when it is destroyed; an entity past the cap destroyed while it is unnamed; and one whose region
 leaves while it is unnamed.
 
-**What `net-transport` settled for the lanes after it.** The lane's first fix round built the
-transports and the network thread and named four bounds the facade had left open. Each is a sentence
-of a row now.
+**What `net-transport` settled for the lanes after it.** The lane built the transports, the
+randomness and the network thread, and its build and its reviews named the bounds the facade had
+left open. It has merged, no signature moved, and D200's addendum of 25 December 2026 states what it
+settled. Each bound is a sentence of a row here.
 
 | What it settled | Why | Where it went |
 |---|---|---|
 | At most 32 full datagrams leave for one peer in one pump: a state datagram, a message's fragments and a close's repeats together | A socket's receive buffer is the system's default, which the standard library cannot set. It holds 634 full datagrams on macOS, measured, about 93 on Linux by the kernel's sources and at most 54 on Windows by arithmetic. What arrives while it is full is lost without a word | Rows `net-pack`, whose half drains the channel, and `net-wire`, whose sender bounds no burst and whose own tests over a socket send no more. A client's half sends far fewer |
-| A connect is refused for its address while the server remembers four ended connections for each one that address may hold, sixteen at the default, each for sixteen seconds. The cap for one address raises both bounds | One address could otherwise make and end connections without limit, each of them two entries for the session and two for the packer | Decision 5.8; rows `server-bin`, whose parameter it is, `swarm`, which sets it to its count of clients, and `client-bin`, which tells its player that refusal apart from a full server |
+| A connect is refused for its address while the server remembers four ended connections for each one that address may hold, sixteen at the default, each for sixteen seconds. The cap for one address raises both bounds. The bound holds while at most 64 addresses do this at the default, since the server remembers 1,024 ended connections in all: in the review's probe 64 addresses were refused after 1,024 connections, and 65 that took turns made 20,020 with none refused | One address could otherwise make and end connections without limit, each of them two entries for the session and two for the packer. Past 64 addresses the mailboxes grow as fast as the server reads connects, which the addendum accepts, since refusing connects while the list is full would let whoever keeps it full keep every other address out | Decision 5.8, which says where the bound ends; rows `server-bin`, whose parameter it is, `swarm`, which sets it to its count of clients, and `client-bin`, which tells its player that refusal apart from a full server |
 | A server answers at most 32 hellos in one poll, and drops and counts the rest | A hello is the dearest datagram a stranger can send. A client says hello again | Row `swarm`: thirty-two bots that dial at once are at the bound, a hello said again is inside its join's time, and `net-32` prints the count. Row `server-bin` prints it at its stop |
 | A server that has given 2^32 - 1 connection IDs refuses every connect until it is started again | No ID is given twice | Row `server-bin` logs it once. At a hundred connects a second that is 497 days |
 
-Three more of its findings change no row. An IPv4 address mapped into an IPv6 one is that IPv4
-address to the caps. A datagram the system has no room to send is dropped as a link drops one. And a
-poll reads a bounded number of datagrams, so under a flood a live peer may be timed out. Decision
-5.8 names the first, and the other two are the transport's contract.
+More of the addendum changes no row. An IPv4 address mapped into an IPv6 one is that IPv4 address to
+the caps. A datagram the system has no room to send is dropped as a link drops one. A poll reads a
+bounded number of datagrams, so under a flood a live peer may be timed out. A server's poll takes
+its owner's own closes first, so a client that leaves a full server leaves its seat to the next
+dial. Decision 5.8 names the first, and the others are the transport's contract. Two things are open
+after the merge, and neither is a lane's. `Wait` waits in the socket on macOS and sleeps on Linux
+and on Windows already, and only those two platforms' figures are unread. And the suite, which
+gained a burst, a second live dial of one key and a dial after the newest connection ended, has
+passed on macOS; `net-host` freezes on its run on Linux and on Windows, in CI after the push. The
+coordinator reads both. Which of the network thread's proofs `net-pack` repeats over `ServerNetwork`
+and `net-client` over `ClientNetwork` is listed in `crates/net/README.md`, and their rows in section
+3 name them.
 
 **The count of bytes is `net-wire`'s to add, in `lactose-core`.** `net-transport`'s mutation harness
 counts a parse's allocations through `lactose_core::TagStats`, which holds live bytes, live
@@ -2893,8 +3049,10 @@ Milestone 4 exits when these have happened, in this order.
 7. A `reviewer` and a `reviewer-concurrency` read each criterion of section 1 against its test and
    its file. They report one verdict for each: met; met as restated, naming the decision; not read
    and carried to milestone 5; or not met. The x86 halves of criteria 1(b) and 1(c) get the third
-   and no other. Criterion 3's verdict is of the route at its pace. The capsule's walk at 1 m/s and
-   the trial's join pressed along a static are reported beside it with their counts, as static
+   and no other. Criterion 3's verdict is of the route at its pace, and the best one open to it is
+   "met as restated (D203)", never "met": the reading is looser than the criterion's words, which
+   name static geometry and no pace. The capsule's walk at 1 m/s and the trial's join pressed along
+   a static are reported beside it with their counts, their bursts and their jumps, as static
    geometry the reading does not hold (decision 5.4). A hold of the plan's own that was missed,
    decision 5.2's 9 ms among them, is reported beside the verdict and does not change it. They check
    that no run was a reading section 4 rules out, that each void run was voided for the verdict its
@@ -2903,7 +3061,11 @@ Milestone 4 exits when these have happened, in this order.
    with the void case named, and never "not read".
 8. The owner rules on every "not met": another lane, or a restatement recorded in the decisions log.
    The owner rules in the same way on the two cases reported beside criterion 3, whatever the
-   route's verdict is. The owner is told of every hold of the plan's own that was missed, of every
+   route's verdict is: criterion 3 is "met as restated" only by that ruling, and the sentence that
+   restates section 22 is applied then and not before (decision 5.4). If the owner has answered
+   section 9's second question with "milestone 4 must hold them", there is nothing to rule here: the
+   two cases are tests by then, and they pass or criterion 3 is not met. The owner is told of every
+   hold of the plan's own that was missed, of every
    miss in a void run whatever later runs showed, and of every held tick that was set aside, with
    its figures. A criterion not read is no miss and is not ruled on here.
 9. The owner is asked whether a project review reads the seams at that commit.
@@ -3088,8 +3250,20 @@ Milestone 4 exits when these have happened, in this order.
   project has asked for, now counted with a third round, and `net-pack` the lane most likely to
   pass ten.
 - The sixth pass built nothing and ran nothing. Every figure of decision 5.16 is the trial's, from
-  its four reports, its list of unseen runs and its branch's head, which merges into no tree. The
-  table was checked against the reports, and no run was repeated.
+  its four reports, its list of unseen runs, its logs and its branch's head, which merges into no
+  tree. The table was checked against the reports, and no run was repeated. After the review of the
+  second text the counts, the bursts and the sizes were read again from the logs, by a script of
+  this planner's that reads and writes nothing. A log stops at a run's first eighty ticks and first
+  forty sizes, so run 118's last 52 corrections have no tick here and its last 92 no size, and the
+  largest size of a run that counts over forty is the largest of the forty.
+- The rebuild's column for the clock. Its logs hold two clocks, neither with a stall, and the three
+  stalls are from the trial's third report, cut 400 ticks after the stall.
+- The rebuild beside the pair order. No run held both on the slow walk, the pressed join or the
+  crates. What the two would count together is inferred from each alone.
+- A steady pace between 1 and 4 m/s. The trial read none. Where between them the capsule's walk
+  comes under the bound is not known, and `pair-order`'s list at 2 m/s is the first reading.
+- That one join's bytes were unequal on 35,991 of 36,000 ticks after its two corrections. That is
+  the review's reading of the trial's log and was not traced here.
 - The lever through `lactose-net`. The trial ran the spike's own packer, input task, estimator and
   link, in one process. The first reading through the real network is `net-replay`'s.
 - The patched order across platforms. The trial compared recorded streams on the M1 alone, in the
@@ -3101,9 +3275,15 @@ Milestone 4 exits when these have happened, in this order.
 - The pressed joins. The eight first drawn said nothing, and the eight that count were drawn again
   after other results were seen, their boxes set on one join. They are weaker evidence than the
   rest, and `walkers` holds no box to read them on.
-- How large a correction that remains is. The trial sized one run, of crates, in tolerances, and did
-  not name the scalar. No type of the tree reports a correction's distance, and the blend is not
-  built. `net-replay`'s record is the first figure.
+- What a correction that remains looks like. The logs size every one in tolerances and name no
+  scalar, so thirteen tolerances may be 2.5 cm or 25 cm/s, and a crate's 121 may be 24 cm, 2.4 m/s
+  or a turn. No type of the tree reports a correction's distance, and the blend is not built. How a
+  burst of fifty in five seconds looks through a blend, nobody knows. `net-replay`'s record of each
+  correction's tick and jump is the first figure, and `client-bin`'s blend the first sight.
+- What it costs to hold the slow walk and the pressed join in milestone 4. The probe is one run and
+  the decision three. The build's size is not known, and no candidate is known to hold the slow
+  walk without a change of the library larger than section 8.2 allows or a loss at rest (section
+  9).
 - The bytes of a pair's memory, 144 a point and 56 a manifold. They are counted from the fields of
   the pinned versions and measured by nothing.
 - That the recycled points dropped, with the impulses kept, would close nothing. That is reasoned
@@ -3117,14 +3297,19 @@ Milestone 4 exits when these have happened, in this order.
   sixty frames, at one resync, is asked of `net-input` and shown by nothing. The spike's own did
   not, for four pairs of twenty-four, and three of the trial's eight stalls counted 20 to 32.
 - `net-facade`'s seventeen corrections were read in its fourth round's hand-back, and against the
-  merged READMEs where a sentence of this plan rests on one. What `net-transport` and `net-api-m4`
-  settled was read in their fix rounds' hand-backs and on their branches. Neither has merged, and a
-  later round may move a name or a figure.
+  merged READMEs where a sentence of this plan rests on one. What `net-transport` settled was read
+  on main at `d0c2d1cf`, in D200's addendum and in `crates/net/README.md`. Its suite has passed on
+  macOS alone, and what Linux and Windows keep of a wait of a millisecond is unread until CI's log
+  after the push. What `net-api-m4` settled was read in its fix round's hand-back and on its branch.
+  It has not merged, and that round may move a name or a figure.
 - That `TagStats` can count bytes for one more relaxed add. That was read in
   `crates/core/src/alloc.rs` and measured by nothing.
-- That eight joins in one instant are the most the join budget brings inside 2 s. That is arithmetic
-  over the frame's estimated size, as decision 5.2's times are, and `net-pack`'s first figure is the
-  first reading.
+- That eight frames wanted at once are the most the join budget brings inside 2 s. That is
+  arithmetic over the frame's estimated size, as decision 5.2's times are, and it leaves 0.2 to
+  0.4 s, about one resend's delay. How often 1% loss takes a join past 2 s at eight is not measured:
+  the review's model, 2% to 26% of bursts at 49 kB a frame and 1% to 2% at 45 kB, is the review's
+  own and was not run here. `net-pack`'s first figure is the first reading of the frame, and
+  `swarm`'s short form the first of a join's time beside its resends.
 - That `pair-order` is nine runs. This planner's estimate, as `net-api-m4`'s seven was.
 
 ## 9. The owner's answers
@@ -3194,59 +3379,141 @@ jumps. It is stricter than the reading the owner answered on, and it is this pla
 no ruling. The same pass moved the floor to 181 runs and the expected count to about 415. The
 owner had been told 179 and about 410, and was told the new figures in the same text.
 
-**Asked after D203's second text.** One question is the owner's, and the coordinator puts it:
-whether the order of a pair, which follows the history of the library's memory, is a defect in
-section 8.2's sense (decision 5.16, which holds the case for and the case against). On the second
-answer the coordinator applies the amendment of section 8.2 that goes with this pass's texts. On the
-third, lane `pair-order` builds the rebuild that a world asks for, and decision 5.16 says what
-follows. The question as this plan wrote it, the recommended answer first:
+**Asked after D203's second text.** Two questions are the owner's, and the coordinator puts them.
+Neither is decided here. Each is written as the three older ones below are, a question and its
+options with the recommended one first, for a reader who knows no engine.
 
-> Our physics library orders two touching objects by where each sits in its memory, which follows
-> their order of creation. So a late joiner differs from the server and is corrected hundreds of
-> times. Sixteen lines in our copy would order them by the engine's identifiers. Our rule allows
-> such a change only for a defect. Is this one?
-> 1. Yes (recommended): it goes in, you report it to the library's authors, and we carry it until
->    they take it.
-> 2. No, but amend the rule for this one: the same build, and the next case returns to you.
-> 3. No: a periodic rebuild for the test world instead. It shifts resting stacks, so the game needs
->    another fix.
+The first is whether the order of a pair, which follows the history of the library's memory, is a
+defect in section 8.2's sense (decision 5.16, which holds the case for and the case against). On its
+first answer lane `pair-order` builds as section 3 has it. On its second the lane builds the same,
+and the coordinator applies the amendment of section 8.2 that goes with this pass's texts. On its
+third the lane builds the rebuild that a world asks for, and decision 5.16 says what follows.
 
-**Told with the question, and not ruled on.** The sixth pass changes what the plan builds and says
+The second is whether milestone 4 may end with the slow walk and the pressed join recorded and owed
+at milestone 5 (decision 5.4). It is the question the reading of criterion 3 could not settle for
+itself, since a reading looser than a criterion's words is the owner's to allow. Its figures are the
+pair order's. If the first answer is the rebuild, the coordinator puts it with the rebuild's: a slow
+walk missed in three runs of eight with up to 42, and the pressed join is held. The plan offers no
+third answer that restates the criterion now. The figures a restatement would stand on are the
+trial's and not yet the milestone's, and the sentence that would write it stays held (decision 5.4).
+
+```json
+{
+  "questions": [
+    {
+      "header": "Library fix",
+      "question": "Our physics library decides which of two touching objects comes first by where each sits in its memory. A server and a player who joins late store them differently, so in our trials a running character was corrected up to 807 times in ten minutes, where the limit is nine. Sixteen changed lines in our copy of the library would order them by the engine's own identifiers instead: at most seven corrections, in 88 trial runs. Our rule allows a change to a library only to mend a defect, never to add a feature. The case for calling it a defect: our rules forbid storage order from deciding a result, and here it does. The case against: the library does what its authors promise, our own design had accepted this behaviour, and a new ordering can be read as a new feature. Whichever you choose, slow walks and pushed crates still go over the limit in some runs. Is this a defect?",
+      "multiSelect": false,
+      "options": [
+        {
+          "label": "Yes, a defect (Recommended)",
+          "description": "The change goes in. You report it to the library's authors, and we carry it in our copy until they take it, perhaps for good. Later cases could be argued the same way."
+        },
+        {
+          "label": "No, but allow this one",
+          "description": "The same change goes in, as one named exception to the rule. The rule itself stays as it is, and the next case of this kind returns to you."
+        },
+        {
+          "label": "No: rebuild instead",
+          "description": "The test world's physics is rebuilt every five seconds. That world holds no stacks, so it passes the same test, holds a join pressed along a wall and corrects pushed crates less. But resting stacks shift and tall ones fall: a game needs another fix."
+        }
+      ]
+    },
+    {
+      "header": "Slow walk",
+      "question": "The third criterion limits how often the server corrects a lone player crossing fixed ground: less than once a minute. The milestone's test runs its route at four metres a second, and with the library fix that passed in all 88 trial runs. Two other cases are also a lone player on fixed ground, and they miss in some runs. A slow walk missed in four runs of eight, with up to 26 corrections in ten minutes. A player who joins while pressed along a wall missed in five of eight, with up to 50. The corrections come in bursts, many within a few seconds. So a test at running pace alone is looser than the criterion's words. No fix we have tried holds the slow walk without breaking something else. May milestone 4 end with these two cases recorded and owed at milestone 5?",
+      "multiSelect": false,
+      "options": [
+        {
+          "label": "Decide at the exit (Recommended)",
+          "description": "Milestone 4 goes on as planned. Its test also records the slow walk and the size of every correction. At the exit you rule, with those figures, whether the criterion is met as restated or not met."
+        },
+        {
+          "label": "Milestone 4 must hold them",
+          "description": "Both cases become tests the milestone must pass, and it waits for them. That adds an experiment of one agent run, a decision of about three, and a fix of unknown size. The one change known to hold both makes a standing player slide."
+        }
+      ]
+    }
+  ]
+}
+```
+
+**What "milestone 4 must hold them" would add.** The sizes below are this planner's, by section 3's
+rule, and "not known" is written where nothing sizes a thing.
+
+- *Two tests with a bound.* `net-replay`'s walk at 1 m/s is held to fewer than ten where it is
+  recorded. The pressed join needs a static box to press along, and `walkers` holds none. Either the
+  scene gains one, which moves its cooked packs and its recorded streams, or the bound is held on
+  the trial's scene in `pair-order`'s list. Which, is the decision's. Not sized.
+- *A probe, one run.* The recycled points dropped and the impulses kept, on the slow walk: the one
+  candidate unread (decision 5.16).
+- *A planner's decision, three runs.* It is D203 a third time, and it goes to a reviewer.
+- *A build, not known.* No candidate is known to hold the slow walk and keep play. The pair's memory
+  sent with a claimed body's rows is the one that would make the two ends equal. It was never built
+  or run, so that it holds either case is reasoned and not measured. It amends the frozen
+  `PhysicsBackend`, changes the wire and the packer of `lactose-net`, and needs a way to write a
+  pair into the library's narrow phase. That last is a change of the library's interface, which
+  section 8.2 admits as no patch: a decision on the dependency and a further ruling of the owner's.
+  No fewer than an architect's round and two lanes, and not known beyond that. Contacts started cold
+  for a claimed body hold both cases, 1 at the most in each, and make a standing player slide and
+  stacks fall. The impulses dropped alone read 2 on the one pressed join read and 11 and 22 on the
+  slow walk. The rebuild holds the pressed join in a world with no stack and misses the slow walk in
+  three runs of eight.
+- *The order.* All of it is on criterion 3's chain: it merges before `net-replay`'s traversals and
+  `predict-budget` read the criterion, and the measurement commit waits for it.
+
+So the floor rises by four runs and a build of unknown size. The pressed join is the smaller half:
+the rebuild held it in all eight runs, in a world with no stack. Nothing the trial ran held the slow
+walk and kept play.
+
+**Told with the questions, and not ruled on.** The sixth pass changes what the plan builds and says
 what criterion 3's reading does not hold, and the coordinator tells the owner in text. The fifth
 pass's paragraph, which described a rebuild every five seconds, was written for the telling and is
 replaced by this one:
 
 > The fix the plan chose for the physics character did not survive its review. Rebuilding the
-> physics every five seconds makes stacks of resting objects creep and fall, and it did not hold a
-> slow walk or pushed crates. A trial then found the cause more exactly. The physics library orders
-> two touching objects by where they sit in its memory, and the server and a late joiner store them
-> in different places. Sixteen changed lines in our copy of the library order them by the engine's
-> identifiers instead. In 88 ten-minute trial runs on the test route the character was then
-> corrected at most seven times, where the limit is fewer than ten and the worst run before was 807.
-> Nothing at rest moves, nothing is sent over the network and nothing is rebuilt. Whether our rule
-> on changing the library allows those lines is your ruling, asked above.
+> physics every five seconds makes stacks of resting objects creep and fall. A trial then found the
+> cause more exactly. The physics library orders two touching objects by where they sit in its
+> memory, and the server and a late joiner store them in different places. Sixteen changed lines in
+> our copy of the library order them by the engine's identifiers instead. In 88 ten-minute trial
+> runs on the test route the character was then corrected at most seven times, where the limit is
+> fewer than ten and the worst run before was 807. Nothing at rest moves, nothing is sent over the
+> network and nothing is rebuilt. Whether our rule on changing the library allows those lines is
+> your ruling, asked in the first question.
 >
-> Three cases stay over the limit with the fix in: walking slowly, joining while pressed along a
-> wall or a post, and pushing crates. The third criterion says "solo traversal over static
-> geometry". The milestone's test runs its route at four metres a second, and that passes in the
-> trial. A slow walk is a traversal over static geometry too, and in the trial it missed in four
-> runs of eight, with up to 26 corrections in ten minutes. So the test also records the slow walk
-> and holds it to nothing, the milestone's record states it beside the criterion with the trial's
-> figures for the pressed join, and you rule on the criterion at the exit with all of it in front of
-> you. This is the plan's reading and no change to the criterion's words. What is left looks small
-> where it was sized: in the one run the trial measured, of pushed crates, each correction was
-> between about one and twelve times the smallest difference the engine corrects, a few millimetres
-> to about two centimetres if that is a distance. A slow walk that misses is corrected about twice a
-> minute. How that looks on screen is not known, since the smoothing is not built, and the test will
-> record the size of every correction. The one fix the trial found for these cases makes a standing
-> player slide and stacks fall, so it is not taken. Milestone 5 owns all three.
+> The rebuild is not simply the worse fix, and you should know where it does better. On the test
+> route the two are alike. On a join pressed along a wall the rebuild held the limit in all eight
+> runs, where the new fix missed in five. On pushed crates it was corrected less, at most 30 times
+> against 132. On a slow walk its worst run was worse, 42 against 26, and its total over the eight
+> runs lower, 82 against 109. It is not taken for one reason. In any world that turns it on it
+> wakes everything at rest, stacks creep and tall ones fall, so it can serve the test world, which
+> holds no stacks, and no game. The two fixes were never tried together.
 >
-> The lane that builds the fix stays nine agent runs and the floor stays 192. The trial and this
-> second decision cost about six runs more, about fifteen in all against the ten to seventeen you
-> were told. One other limit follows from the network's design as merged. The server sends the whole
-> world to four joining players at a time and the rest wait their turn, so the two-second limit on
-> joining holds for eight players who join in the same instant and not for more, and the test brings
-> its players in no faster than that. The rules for which player controls a thrown object are
+> Three cases stay over the limit in some runs with the new fix in: walking slowly, joining while
+> pressed along a wall or a post, and pushing crates. The third criterion says "solo traversal over
+> static geometry". The milestone's test runs its route at four metres a second, and that passes in
+> the trial. A slow walk and a pressed join are traversal over static geometry too. So a test at
+> that pace alone is looser than the criterion's words. The most the milestone's reviewers may say
+> of it is "met as restated", and a restatement is your ruling and not theirs. That is the second
+> question. The test also records the slow walk, held to nothing, with the size of every
+> correction.
+>
+> What is left comes in bursts. In most of the runs that miss, a slow walk takes ten to eighteen
+> corrections within a few seconds. A join pressed along a wall takes up to fifty in its first five
+> seconds. Each is up to about thirteen times the smallest difference the engine corrects. Pushed
+> crates reach more than a hundred times it. How that looks is not known, since the smoothing is not
+> built. It is now to be built for a burst and not for a single nudge. The one change the trial
+> found that holds the slow walk and the pressed join makes a standing player slide and stacks
+> fall, so it is not taken.
+>
+> The lane that builds the fix stays nine agent runs and the floor stays 192. The trial, this
+> second decision, its review and its mending cost about eight runs more, about seventeen in all,
+> the top of the ten to seventeen you were told. One other limit follows from the network's design
+> as merged. The server sends the whole world to four players at a time and the rest wait their
+> turn, whether they are joining or being sent it again. So the two-second limit on joining holds
+> while no more than eight are waiting for it at once, and the test keeps to that. Eight leaves
+> almost no room for a lost packet, and if the first runs show a join going over for that reason
+> the test keeps to four and you are told. The rules for which player controls a thrown object are
 > corrected, and are still built in milestone 5. Two reports to the physics library's authors are
 > yours to send: the ordering, and a smaller leak the first experiment found.
 
