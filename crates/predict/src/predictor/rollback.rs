@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use lactose_core::{Result, StableKey, Tick};
 use lactose_ecs::{Executor, RegionId, World};
 use lactose_input::PlayerInput;
-use lactose_net_api::StagedInbox;
+use lactose_net_api::{StagedFrame, StagedInbox};
 use lactose_reflect::Registry;
 use lactose_sim::{RunError, Simulation};
 
@@ -107,16 +107,42 @@ impl State {
 
     /// The facts of one frame the reconciliation acts on, each resolved and learned in the
     /// frame's order.
-    fn resolve(&mut self, facts: Vec<Fact>) -> Vec<Resolved> {
+    ///
+    /// What the server has claimed is what its frames say, not what the world made of them: a
+    /// spawn with a slot of an entity the map knows is a release, though the hook found
+    /// nothing claimed (a claim it left out, an entity the prediction world despawned too
+    /// early), and a tombstone ends the claim of one it found a proxy. Else a removal behind
+    /// the release would be written over the proxy.
+    fn resolve(&mut self, frame: &StagedFrame, facts: Vec<Fact>) -> Vec<Resolved> {
         let known = &mut self.known;
-        facts
+        let released = |key| {
+            facts.iter().any(|fact| matches!(fact, Fact::Released { .. }) && fact.key() == key)
+        };
+        let unseen: Vec<Fact> = frame
+            .spawns
+            .iter()
+            .filter(|(_, spawn)| spawn.slot.is_some())
+            .map(|(&net, spawn)| (spawn.key(net), spawn))
+            .filter(|&(key, _)| known.contains_key(&key) && !released(key))
+            .map(|(key, spawn)| Fact::Released {
+                key,
+                region: spawn.region,
+                components: spawn.components.clone(),
+            })
+            .collect();
+        let resolved = unseen
             .into_iter()
+            .chain(facts)
             .filter_map(|fact| {
                 let resolved = fact.resolve(known)?;
                 resolved.fact.learn(resolved.region, known);
                 Some(resolved)
             })
-            .collect()
+            .collect();
+        for key in frame.despawns.keys() {
+            known.remove(key);
+        }
+        resolved
     }
 
     /// Classifies the frames the hook popped, oldest first, by the README's four rules;
@@ -184,9 +210,9 @@ impl State {
             if let Some(restart) = self.ring.rebuilt_at()
                 && before(tick, restart)
             {
-                let mut facts = self.resolve(popped.facts);
+                let mut facts = self.resolve(&popped.frame, popped.facts);
                 facts.retain(|resolved| !matches!(resolved.fact, Fact::Rows { .. }));
-                self.keep(facts, restart, popped.applied_at, &mut touched, &mut band);
+                self.keep(facts, tick, restart, popped.applied_at, &mut touched, &mut band);
                 confirm(out);
                 continue;
             }
@@ -200,9 +226,9 @@ impl State {
                 break;
             };
             replaced.extend(frame_replaced);
-            let facts = self.resolve(popped.facts);
+            let facts = self.resolve(&popped.frame, popped.facts);
             let mut compared = plan.facts.remove(&tick).unwrap_or_default();
-            self.keep(facts, tick, popped.applied_at, &mut touched, &mut compared);
+            self.keep(facts, tick, tick, popped.applied_at, &mut touched, &mut compared);
             if !compared.is_empty() {
                 plan.facts.insert(tick, compared);
             }
@@ -238,13 +264,18 @@ impl State {
     /// popped at `applied`, that `kept_at` places there, noting their entities in
     /// `touched`; adds the rest to `compared`, the facts to compare at `tick`.
     ///
-    /// A tombstone whose own step raised the entity again is never compared at that step's
-    /// slot, which holds the raised proxy. Nor is what the step stated of the entity before
-    /// it, which the tombstone ended: it is compared at `tick` alone, and nowhere if `tick`
-    /// is the step's (a full frame the step popped restarted the ring there).
+    /// A release with a later frame of its step behind it, and a tombstone whose own step
+    /// raised the entity again, is never compared at that step's slot, which holds the proxy as
+    /// the later frames left it: those the hook wrote as no fact, and no replay follows a
+    /// correction at that slot to write them again. Nor is what the step stated of the entity
+    /// before it, which it ended: it is compared at `tick` alone, and nowhere if `tick` is the
+    /// step's (a full frame the step popped restarted the ring there, and no replay reaches the
+    /// step). `stated` is the frame's own tick: at `applied`, the frame is the step's last, and
+    /// its release is compared there, since a replay of the step leaves it to that slot's facts.
     fn keep(
         &mut self,
         facts: Vec<Resolved>,
+        stated: Tick,
         tick: Tick,
         applied: Tick,
         touched: &mut BTreeSet<(Tick, StableKey)>,
@@ -253,9 +284,12 @@ impl State {
         for resolved in facts {
             let key = resolved.fact.key();
             let at = self.kept_at(&resolved, tick, applied);
-            if matches!(resolved.fact, Fact::Destroyed { raised: true, .. })
-                && at.unwrap_or(tick) == applied
-            {
+            let proxy = match resolved.fact {
+                Fact::Destroyed { raised, .. } => raised,
+                Fact::Released { .. } => stated != applied,
+                _ => false,
+            };
+            if proxy && at.unwrap_or(tick) == applied {
                 if let Some(kept) = self.kept.get_mut(&applied) {
                     kept.retain(|kept| kept.fact.key() != key);
                 }
@@ -288,9 +322,10 @@ impl State {
     /// slot it is compared at lacks (`lacked`) and slot `applied` holds, it is kept at
     /// `applied`: a correction at that slot could not place it there, or would place it in
     /// what a later step's load replaces, and the hook applied it at `applied`. A region
-    /// neither slot holds is logged, a sender defect or a region made
-    /// irrelevant again; the comparison skips it, and `confined` keeps it out of the kept
-    /// facts.
+    /// slot `applied` does not hold is logged, a sender defect or a region made irrelevant
+    /// again: where its own slot lacks it too the comparison skips it, where that slot holds
+    /// what a later load replaced the fact is compared there and ends with it, and `confined`
+    /// keeps both out of the kept facts.
     fn kept_at(&self, resolved: &Resolved, tick: Tick, applied: Tick) -> Option<Tick> {
         let key = resolved.fact.key();
         let follows = self
@@ -305,13 +340,14 @@ impl State {
         if self.ring.slot(applied).is_some_and(|slot| slot.regions.contains(&region)) {
             return Some(applied);
         }
-        tracing::warn!(
-            target: "predict",
-            ?key,
-            ?region,
-            tick = compared.0,
+        let held = self.ring.slot(compared).is_some_and(|slot| slot.regions.contains(&region));
+        let what = if held {
+            "a fact is of a region loaded again after its slot and gone by the popped tick: \
+             compared at its slot, whose region ended"
+        } else {
             "a fact names a region neither its slot nor the popped tick holds: skipped"
-        );
+        };
+        tracing::warn!(target: "predict", ?key, ?region, tick = compared.0, "{what}");
         follows
     }
 
@@ -341,24 +377,30 @@ impl State {
         }
     }
 
-    /// The region `resolved`, popped at `applied`, is of, if slot `tick` lacks it or a step
-    /// after `tick`, up to `applied`'s, loaded it again: the region of the slot is then
-    /// another than the one the server names, and what a correction wrote into it would end
-    /// with it. A claimed spawn's or move's region; for a removal or exact rows, the region
-    /// the slot records the entity in, or, absent from it, the one the predictor knows it in.
+    /// The region `resolved`, popped at `applied`, is of, if a correction at slot `tick` could
+    /// not place the entity there to stay: the slot lacks the region, or a step after `tick`,
+    /// up to `applied`'s, loaded it again, and what stood in it at the slot ended with it. An
+    /// entity the slot records in the region that had left it before each such step, by the
+    /// slots as they are, lived through them: what is stated of it is of the region the slot
+    /// holds, and at a later slot would undo what the entity has done since.
+    ///
+    /// The region is a claimed spawn's or move's own; for a removal or exact rows, the one the
+    /// slot records the entity in, or, absent from it, the one the predictor knows it in. A
+    /// release and a tombstone need none: what they leave the hook's replay makes again.
     fn lacked(&self, resolved: &Resolved, tick: Tick, applied: Tick) -> Option<RegionId> {
         let slot = self.ring.slot(tick)?;
+        let key = resolved.fact.key();
+        let recorded = slot.record.get(&key).map(|entry| entry.region);
         let region = match &resolved.fact {
             Fact::Claimed { region, .. } | Fact::Moved { region, .. } => *region,
-            Fact::Removed { key, .. } | Fact::Rows { key, .. } => match slot.record.get(key) {
-                Some(entry) => entry.region,
-                None => resolved.region?,
-            },
+            Fact::Removed { .. } | Fact::Rows { .. } => recorded.or(resolved.region)?,
             Fact::Released { .. } | Fact::Destroyed { .. } => return None,
         };
-        let lacks =
-            !slot.regions.contains(&region) || self.ring.loaded_since(tick, applied, region);
-        lacks.then_some(region)
+        let replaced = || {
+            self.ring.loaded_since(tick, applied, region)
+                && (recorded != Some(region) || self.ring.taken_since(tick, applied, region, key))
+        };
+        (!slot.regions.contains(&region) || replaced()).then_some(region)
     }
 
     /// The substitutions a frame reports and the repairs it makes due, by input tick,

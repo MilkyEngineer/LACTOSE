@@ -137,6 +137,40 @@ fn a_spawn_writes_replicated_components_alone() {
     assert_eq!(skipped_in_replays().len(), 2, "{:?}", skipped_in_replays());
 }
 
+/// Two facts of a region the step that pops them does not hold: a move into one no slot ever
+/// held, and the rows of an entity whose region their own slot held, which was loaded again
+/// after it and is gone. Each warns once, in words that are true of it.
+#[test]
+fn rows_of_a_region_loaded_again_and_gone_warn_that_it_is_gone() {
+    tracing::subscriber::set_global_default(Warnings).expect("the only subscriber");
+    let mut rig = Rig::joined();
+    rig.step_to(17, walking);
+    // The cart moves into the other region at 16, which the client loads again at 19 and
+    // loses at 20.
+    let mut frame = StagedFrame::new(Tick(16));
+    frame.moves.insert(cart(), OTHER_REGION);
+    rig.push(frame);
+    rig.step(walking(18));
+    rig.reconcile();
+    step_regions(&mut rig, walking(19), &[OTHER_REGION], &[OTHER_REGION]);
+    step_regions(&mut rig, walking(20), &[OTHER_REGION], &[]);
+    assert_eq!(warned(), Vec::<String>::new());
+    let mut frame = StagedFrame::new(Tick(17));
+    exact(&mut frame, cart(), &at(50, 0));
+    exact(&mut frame, cart(), &Health(10));
+    frame.moves.insert(me(), RegionId(5));
+    rig.push(frame);
+    rig.step(walking(21));
+    rig.reconcile();
+    let warned = warned();
+    let words = ["neither its slot nor the popped tick holds", "gone by the popped tick"];
+    assert_eq!(warned.len(), words.len(), "{warned:?}");
+    for (message, words) in warned.iter().zip(words) {
+        assert!(message.contains(words), "{message}");
+    }
+    assert!(!rig.world().contains(cart()));
+}
+
 /// A statement of the claimed cart naming a persistent and a replicated component beside a
 /// transient unreplicated one: each of the two warns once, and the stated one is applied
 /// (`tests/corrections.rs` holds that the other two are not).

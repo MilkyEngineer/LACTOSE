@@ -15,7 +15,7 @@ use lactose_asset_api::AssetSet;
 use lactose_bundle::{Baseline, BaselineRow, ComponentData};
 use lactose_core::{PlayerId, StableKey, Tick};
 use lactose_ecs::{RegionId, RegionMode};
-use lactose_input::PlayerInput;
+use lactose_input::{Action, PlayerInput};
 use lactose_net_api::{
     OverlayPayload, RegionChange, RegionRelevance, StagedFrame, StagedInbox, Tombstone,
     TombstoneCause,
@@ -25,7 +25,7 @@ use lactose_reflect::Reflect;
 use lactose_sim::TickInput;
 
 /// The region whose relevance the frames change.
-const R: RegionId = RegionId(3);
+const R: RegionId = TRAVEL_REGION;
 
 /// A joined client and the baselines its store holds, folding the due frames' region
 /// changes into each step as `app` does.
@@ -82,9 +82,14 @@ impl Client {
 
     /// One tick standing still, reconciled.
     fn step(&mut self) -> Reconciled {
+        self.step_with(PlayerInput::IDLE)
+    }
+
+    /// One tick with `sample`, reconciled.
+    fn step_with(&mut self, sample: PlayerInput) -> Reconciled {
         let next = Tick(self.rig.tick().0 + 1);
         let mut input = TickInput::default();
-        input.inputs.insert(PLAYER, PlayerInput::IDLE.to_player_sample(next));
+        input.inputs.insert(PLAYER, sample.to_player_sample(next));
         let world = self.rig.world();
         for frame in world.service::<StagedInbox>().expect("the setup").due(next) {
             if frame.full {
@@ -168,11 +173,11 @@ fn cooked_row() -> BaselineRow {
     BaselineRow { id, components: vec![data(at(7, 7)), data(Health(7)), data(Diary(42))] }
 }
 
-/// The frames for 15, 16 and 17 as `build` makes them, and `later`, one for 18, through two
-/// clients `Client::new(held)` makes: one that pops a frame a step at 21, 22 and 23, and one
-/// that pops the three at 23. Both then run on for 36 ticks. Returns the second and what its step at 24, which
-/// pops `later`, reconciled, having checked that the two hold the same after 23, after 24
-/// and at the end.
+/// The frames for 15, 16 and 17 as `build` makes them (and any after), and `later`, one for
+/// 18, through two clients `Client::new(held)` makes: one that pops a frame a step at 21, 22
+/// and 23, and one that pops the three at 23. Both then run on to 60. Returns the second and
+/// what its step at 24, which pops `later`, reconciled, having checked that the two hold the
+/// same after 23, after 24 and at the end.
 fn one_step_leaves_what_three_do(
     held: Option<bool>,
     build: &dyn Fn(&mut Client) -> Vec<StagedFrame>,
@@ -185,12 +190,12 @@ fn one_step_leaves_what_three_do(
     }
     let mut together = Client::new(held);
     let frames = build(&mut together);
-    together.step_to(22);
+    together.step_to(apart.rig.tick().0 - 1);
     for frame in frames {
         together.rig.push(frame);
     }
     together.step();
-    assert_eq!((apart.rig.tick(), together.rig.tick()), (Tick(23), Tick(23)));
+    assert_eq!(together.rig.tick(), apart.rig.tick());
     assert_eq!(together.held(), apart.held(), "after the step that popped them");
     let mut reconciled = None;
     for client in [&mut apart, &mut together] {
@@ -338,63 +343,297 @@ fn a_correction_where_a_full_frame_restarted_the_ring_keeps_what_the_step_raised
     }
 }
 
-/// `R` leaves and returns, in one step or two, and the server, a lead behind, states
-/// something of a tick after its own reload and before the client's: slot 18 holds `R` as it
-/// was before it left. The statement is of the region the later step loaded, and holds in
-/// it: a claim of an entity its document placed, a move into it, and the rows of an entity
-/// the reload took. Written at slot 18 each would end with the old region, and the server,
-/// whose packet arrived, does not say it again.
+/// One thing a frame states of an entity the server has claimed for the player.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stated {
+    Claim,
+    Move,
+    Rows,
+    /// The entity's rows with one component fewer, and the removal of that one.
+    Removal,
+    Release,
+}
+
+const STATED: [Stated; 5] =
+    [Stated::Claim, Stated::Move, Stated::Rows, Stated::Removal, Stated::Release];
+
+/// What a client holds of one entity.
+type One = (RegionId, Option<Position>, Option<Health>, Option<PlayerId>);
+
+impl Stated {
+    /// States of `key`, in `region`, that it is at `x`, with health 9 unless it is the
+    /// player's own entity, which has none.
+    fn of(self, frame: &mut StagedFrame, key: StableKey, region: RegionId, x: i32) {
+        let StableKey::Net(net) = key else { panic!("a NetId") };
+        let mut components = vec![data(at(x, 0))];
+        if key != me() {
+            components.push(data(Health(9)));
+        }
+        match self {
+            Self::Claim => drop(frame.spawns.insert(net, claimed(region, components))),
+            Self::Release => drop(frame.spawns.insert(net, remote(region, 7, components))),
+            Self::Move => drop(frame.moves.insert(key, region)),
+            Self::Rows => {
+                exact(frame, key, &at(x, 0));
+                if key != me() {
+                    exact(frame, key, &Health(9));
+                }
+            }
+            Self::Removal => {
+                exact(frame, key, &at(x, 0));
+                frame.removed.insert((key, Health::KEY));
+            }
+        }
+    }
+
+    /// The cart as [`of`](Self::of) states it, a move alone leaving its rows as they were.
+    fn cart(self, region: RegionId, x: i32) -> One {
+        let (x, health) = match self {
+            Self::Claim | Self::Rows | Self::Release => (x, Some(Health(9))),
+            Self::Removal => (x, None),
+            Self::Move => (50, Some(Health(10))),
+        };
+        (region, Some(at(x, 0)), health, (self != Self::Release).then_some(PLAYER))
+    }
+}
+
+/// A change of `R`'s relevance: the frame's tick, the step that pops it, and whether `R` is
+/// relevant from it on, with a document that places [`it`].
+type Change = (u32, u32, bool);
+
+/// Stages the frames of `changes` that the step at `step` pops, a leave with the tombstones
+/// of `taken`.
+fn stage(client: &mut Client, changes: &[Change], step: u32, taken: &[StableKey]) {
+    for &(tick, _, relevant) in changes.iter().filter(|&&(_, popped, _)| popped == step) {
+        let mut frame = StagedFrame::new(Tick(tick));
+        if relevant {
+            client.relevant(&mut frame, vec![cooked_row()]);
+        } else {
+            frame.regions.insert(R, RegionChange::Irrelevant);
+            frame.despawns.extend(taken.iter().map(|&key| (key, left(tick))));
+        }
+        client.rig.push(frame);
+    }
+}
+
+/// `R` leaves and returns, and the server, a lead behind, states something of a tick after
+/// its own reload and before the client's: the slot of that tick holds `R` as it was before
+/// it left. The statement is of the region the later step loaded, and holds in it: a claim
+/// of an entity its document placed or of one the reload took, a move into it, the rows of
+/// one the reload took, a removal beside them, and a release. Written at its own slot each
+/// would end with the old region, and the server, whose packet arrived, does not say it
+/// again.
 #[test]
 fn a_statement_of_a_tick_before_the_client_reloaded_its_region_holds_in_the_new_one() {
-    for clumped in [false, true] {
-        for stated in ["a claim", "a move", "rows"] {
-            let what = format!("{stated}, one step: {clumped}");
-            let mut client = Client::new((stated == "a claim").then_some(true));
-            if stated == "rows" {
-                let mut moved = StagedFrame::new(Tick(15));
-                moved.moves.insert(cart(), R);
-                client.rig.push(moved);
+    let reloads: [(&str, &[Change], u32); 7] = [
+        ("in one step", &[(16, 23, false), (17, 23, true)], 18),
+        ("in two steps", &[(16, 22, false), (17, 23, true)], 18),
+        ("twice", &[(14, 22, false), (15, 22, true), (16, 23, false), (17, 23, true)], 18),
+        ("in the step that pops the statement", &[(16, 24, false), (17, 24, true)], 18),
+        (
+            "twice, the second time there",
+            &[(14, 22, false), (15, 23, true), (16, 24, false), (17, 24, true)],
+            18,
+        ),
+        ("at the slot after the statement's", &[(16, 22, false), (17, 23, true)], 22),
+        ("at the statement's own slot", &[(16, 22, false), (17, 23, true)], 23),
+    ];
+    for (reloaded, changes, tick) in reloads {
+        for stated in STATED {
+            for key in [it(), cart()] {
+                // Only a claim is of the entity the document placed, which is a proxy.
+                if key == it() && stated != Stated::Claim {
+                    continue;
+                }
+                let what = format!("{key:?}, {stated:?}, reloaded {reloaded}");
+                let mut client = Client::new((key == it()).then_some(true));
+                if !matches!(stated, Stated::Move) {
+                    let mut moved = StagedFrame::new(Tick(13));
+                    moved.moves.insert(cart(), R);
+                    client.rig.push(moved);
+                }
+                for step in 21..=24 {
+                    stage(&mut client, changes, step, &[it()]);
+                    if step == 24 {
+                        let mut late = StagedFrame::new(Tick(tick));
+                        stated.of(&mut late, key, R, 60);
+                        client.rig.push(late);
+                    }
+                    client.step();
+                }
+                let held = stated.cart(R, 60);
+                assert_eq!(client.held().get(&key), Some(&held), "{what}");
+                client.step_to(30);
+                assert_eq!(client.held().get(&key), Some(&held), "{what}: 6 ticks on");
+
+                // A rollback through the step that popped it, and what the server says next,
+                // of a tick the region is the same at, which is compared there.
+                let mut next = StagedFrame::new(Tick(tick + 1));
+                exact(&mut next, me(), &at(3, 0));
+                client.rig.push(next);
+                assert_eq!(client.step().resimulated, 30 - tick, "{what}");
+                assert_eq!(client.held().get(&key), Some(&held), "{what}: after a rollback");
+                if stated == Stated::Release {
+                    continue;
+                }
+                let mut next = StagedFrame::new(Tick(26));
+                Stated::Rows.of(&mut next, key, R, 11);
+                client.rig.push(next);
+                client.step();
+                let held = Stated::Rows.cart(R, 11);
+                assert_eq!(client.held().get(&key), Some(&held), "{what}: its next rows");
             }
-            client.step();
-            let [leave, back] = leave_and_return(&mut client, vec![cooked_row()]);
-            client.rig.push(leave);
-            if !clumped {
+        }
+    }
+}
+
+/// `R` returns and is gone again before the statement of a tick in between is popped:
+/// nothing the statement is of is held, whatever it is, and nothing comes back.
+#[test]
+fn a_statement_of_a_region_loaded_again_and_gone_again_raises_nothing() {
+    for stated in STATED {
+        for clumped in [false, true] {
+            let mut client = Client::new(None);
+            let mut moved = StagedFrame::new(Tick(13));
+            moved.moves.insert(cart(), R);
+            client.rig.push(moved);
+            let gone = if clumped { 24 } else { 23 };
+            let changes =
+                [(15, 21, false), (16, 22, true), (if clumped { 19 } else { 17 }, gone, false)];
+            for step in 21..=24 {
+                let late = |client: &mut Client| {
+                    let mut late = StagedFrame::new(Tick(18));
+                    stated.of(&mut late, cart(), R, 60);
+                    client.rig.push(late);
+                };
+                // The frames of one step are staged in the order of their ticks.
+                if step == 24 && clumped {
+                    late(&mut client);
+                }
+                stage(&mut client, &changes, step, &[it(), cart()]);
+                if step == 24 && !clumped {
+                    late(&mut client);
+                }
                 client.step();
             }
-            client.rig.push(back);
-            client.step_to(23);
+            let what = format!("{stated:?}, gone in the same step: {clumped}");
+            assert!(!client.rig.world().contains(cart()), "{what}");
+            client.step_to(40);
+            assert!(!client.rig.world().contains(cart()), "{what}: 16 ticks on");
+        }
+    }
+}
 
-            let mut late = StagedFrame::new(Tick(18));
-            let (key, held) = match stated {
-                "a claim" => {
-                    spawn_it(&mut late, true, 9);
-                    (it(), (R, Some(at(9, 0)), Some(Health(9)), Some(PLAYER)))
-                }
-                "a move" => {
-                    late.moves.insert(cart(), R);
-                    (cart(), (R, Some(at(50, 0)), Some(Health(10)), Some(PLAYER)))
-                }
-                _ => {
-                    assert!(!client.rig.world().contains(cart()), "the reload took it");
-                    exact(&mut late, cart(), &at(51, 0));
-                    exact(&mut late, cart(), &Health(10));
-                    (cart(), (R, Some(at(51, 0)), Some(Health(10)), Some(PLAYER)))
-                }
-            };
-            client.rig.push(late);
-            client.step();
-            assert_eq!(client.held().get(&key), Some(&held), "{what}");
-            client.step_to(30);
-            assert_eq!(client.held().get(&key), Some(&held), "{what}: 6 ticks on");
+/// What a client that walks, takes its entities out of `R` or into it by its input at
+/// `travels`, and pops at 25 what the server states of one of them at 20 beside whatever
+/// `changes` hold, has and corrects at each step to 35.
+fn travelled(
+    travels: u32,
+    into: bool,
+    changes: &[Change],
+    state: &dyn Fn(&mut StagedFrame),
+) -> Vec<(Held, Vec<Summary>)> {
+    let mut client = Client::new(None);
+    if !into {
+        let mut moved = StagedFrame::new(Tick(13));
+        moved.moves.extend([(me(), R), (cart(), R)]);
+        client.rig.push(moved);
+    }
+    let mut seen = Vec::new();
+    for step in 21..=35 {
+        let mut stated = StagedFrame::new(Tick(20));
+        state(&mut stated);
+        // The frames of one step are staged in the order of their ticks.
+        let after = changes.iter().any(|&(tick, ..)| tick > 20);
+        if step == 25 && after {
+            client.rig.push(stated.clone());
+        }
+        stage(&mut client, changes, step, &[it()]);
+        if step == 25 && !after {
+            client.rig.push(stated);
+        }
+        let mut sample = moving(1);
+        if step == travels {
+            let action = if into { Action::Crouch } else { Action::Sprint };
+            sample = PlayerInput { movement: sample.movement, ..press(action) };
+        }
+        let reconciled = client.step_with(sample);
+        if step == 24 {
+            let region = if into { R } else { REGION };
+            for key in [me(), cart()] {
+                assert_eq!(client.rig.world().region_of(key), Some(region), "it travelled");
+            }
+        }
+        let mut held = client.held();
+        // The document's own, which the run without a reload has not.
+        held.remove(&it());
+        seen.push((held, summaries(&reconciled)));
+    }
+    seen
+}
 
-            // What it says next, of a tick the region is the same at, is compared there.
-            let mut next = StagedFrame::new(Tick(26));
-            exact(&mut next, key, &at(11, 0));
-            exact(&mut next, key, &Health(11));
-            client.rig.push(next);
-            client.step();
-            let held = (R, Some(at(11, 0)), Some(Health(11)), Some(PLAYER));
-            assert_eq!(client.held().get(&key), Some(&held), "{what}: its next rows");
+/// A reload of a region takes who is in it. An entity that had left the region before, or
+/// that entered it after, lived through it, and what the server states of a tick before the
+/// reload is compared at that tick: whatever is stated and whether or not it agrees, the
+/// client corrects and holds what it does where the region was never reloaded. Written at the
+/// step that popped it, a tick's rows set a walking player back to where he was then, and a
+/// claim or a move took him back into the region.
+#[test]
+fn a_reload_of_a_region_an_entity_was_not_in_changes_nothing_for_it() {
+    // Travels at, into `R`, the entity's region at 20, and the changes.
+    let orders: [(&str, u32, bool, &[Change]); 6] = [
+        ("left, all in one step", 22, false, &[(21, 25, false), (22, 25, true)]),
+        ("left, the reload stated before", 22, false, &[(18, 24, false), (19, 24, true)]),
+        ("left, in two steps", 22, false, &[(18, 23, false), (19, 24, true)]),
+        (
+            "left, reloaded twice",
+            21,
+            false,
+            &[(16, 22, false), (17, 23, true), (18, 24, false), (19, 24, true)],
+        ),
+        ("entered after", 23, true, &[(18, 22, false), (19, 22, true)]),
+        ("entered after, in two steps", 23, true, &[(18, 21, false), (19, 22, true)]),
+    ];
+    for (order, travels, into, changes) in orders {
+        for stated in STATED {
+            for key in [me(), cart()] {
+                // The player's own entity has no health to remove, and is never released.
+                if key == me() && matches!(stated, Stated::Removal | Stated::Release) {
+                    continue;
+                }
+                // A claim, a move or a release into `R` behind which the same step takes `R`
+                // out is left out of the step, and corrects nothing.
+                let left_out = changes.iter().any(|&(tick, ..)| tick > 20);
+                if left_out && !matches!(stated, Stated::Rows | Stated::Removal) {
+                    continue;
+                }
+                for off in [0, 10] {
+                    let region = if into { REGION } else { R };
+                    let x = if key == me() { 0 } else { 50 };
+                    let state = |frame: &mut StagedFrame| stated.of(frame, key, region, x + off);
+                    let reloaded = travelled(travels, into, changes, &state);
+                    let never = travelled(travels, into, &[], &state);
+                    let what = format!("{order}: {key:?}, {stated:?}, off by {off}");
+                    for (step, (reloaded, never)) in (21..).zip(reloaded.iter().zip(&never)) {
+                        assert_eq!(reloaded, never, "{what}, the step at {step}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The client's entity enters `R` after the reload and the server's was in it before: what
+/// the server states of it there, of a tick the client had it elsewhere at, holds in `R`.
+#[test]
+fn a_statement_of_an_entity_that_entered_a_region_after_its_reload_holds_there() {
+    for stated in STATED {
+        let changes = [(18, 22, false), (19, 22, true)];
+        let state = |frame: &mut StagedFrame| stated.of(frame, cart(), R, 60);
+        let seen = travelled(23, true, &changes, &state);
+        for (step, (held, _)) in (21..).zip(&seen).skip(4) {
+            let want = stated.cart(R, 60);
+            assert_eq!(held.get(&cart()), Some(&want), "{stated:?}, the step at {step}");
         }
     }
 }
@@ -480,6 +719,310 @@ fn a_replay_ends_an_entity_claimed_and_destroyed_that_a_document_placed() {
             assert!(!client.rig.world().contains(it()), "{what}: after a later rollback");
         }
     }
+}
+
+/// How the server's frames go on about an entity it has released.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Then {
+    Destroyed,
+    /// It left for a region the client does not hold, or from the one it was released in.
+    Left(RegionId),
+    Moved(RegionId),
+    Row,
+    Removal,
+    /// Destroyed, and spawned again as a proxy with other components.
+    Raised(RegionId),
+    /// Claimed again, with other components.
+    Claimed(RegionId),
+}
+
+impl Then {
+    /// States it of the cart, whose region is `region`.
+    fn of(self, frames: &mut Vec<StagedFrame>, region: RegionId, tick: u32) {
+        let mut frame = StagedFrame::new(Tick(tick));
+        let gone = |region, cause| Tombstone { region, tick: Tick(tick), cause };
+        let destroyed = gone(region, TombstoneCause::Destroyed);
+        let mut last = None;
+        match self {
+            Self::Destroyed => drop(frame.despawns.insert(cart(), destroyed)),
+            Self::Left(from) => {
+                frame.despawns.insert(cart(), gone(from, TombstoneCause::Left));
+            }
+            Self::Moved(to) => drop(frame.moves.insert(cart(), to)),
+            Self::Row => dequantised(&mut frame, cart(), &at(77, 0)),
+            Self::Removal => drop(frame.removed.insert((cart(), Health::KEY))),
+            Self::Raised(to) => {
+                frame.despawns.insert(cart(), destroyed);
+                let mut raised = StagedFrame::new(Tick(tick + 1));
+                raised.spawns.insert(net(2), remote(to, 8, vec![data(at(78, 0))]));
+                last = Some(raised);
+            }
+            Self::Claimed(to) => {
+                frame.spawns.insert(net(2), claimed(to, vec![data(at(79, 0))]));
+            }
+        }
+        frames.push(frame);
+        frames.extend(last);
+    }
+}
+
+impl Then {
+    /// The cart in the end, released in `region` at 55 with health 9.
+    fn cart(self, region: RegionId) -> Option<One> {
+        let released = (region, Some(at(55, 0)), Some(Health(9)), None);
+        Some(match self {
+            // A `Left` tombstone naming the region a proxy is in is the region's to settle.
+            Self::Left(from) if from == region => released,
+            Self::Destroyed | Self::Left(_) => return None,
+            Self::Moved(to) => (to, released.1, released.2, None),
+            Self::Row => (region, Some(at(77, 0)), released.2, None),
+            Self::Removal => (region, released.1, None, None),
+            Self::Raised(to) => (to, Some(at(78, 0)), None, None),
+            Self::Claimed(to) => (to, Some(at(79, 0)), None, Some(PLAYER)),
+        })
+    }
+}
+
+/// A step releases an entity and goes on about it, as a proxy: its end, a move, a row, a
+/// removal, its return. What the server stated of the entity before the release is kept at that
+/// step, since it is of a tick before the region was loaded. The release must not follow it
+/// there: a correction of an older tick would write it after the replay of the step has
+/// applied the rest. The entity must be as the step left it, not as the release alone did,
+/// then and after a later call replays the step again.
+#[test]
+fn a_release_undoes_nothing_of_the_rest_of_its_step() {
+    const NEW: RegionId = RegionId(4);
+    let ends = [
+        Then::Destroyed,
+        Then::Left(RegionId(8)),
+        Then::Left(NEW),
+        Then::Moved(REGION),
+        Then::Row,
+        Then::Removal,
+        Then::Raised(NEW),
+        Then::Raised(REGION),
+        Then::Claimed(NEW),
+        Then::Claimed(REGION),
+    ];
+    for claims in [false, true] {
+        for then in ends {
+            for corrected in [false, true] {
+                let what = format!("claimed there: {claims}, {then:?}, corrected: {corrected}");
+                let mut seen = Vec::new();
+                for clumped in [false, true] {
+                    let mut client = Client::new(None);
+                    let mut loads = StagedFrame::new(Tick(17));
+                    let empty = Baseline::from_rows(AssetSet::new(), [], []).expect("a baseline");
+                    loads.regions.insert(NEW, client.message(NEW, Tick(17), empty));
+                    client.rig.push(loads);
+                    client.step();
+
+                    let mut enters = StagedFrame::new(Tick(18));
+                    if corrected {
+                        exact(&mut enters, me(), &at(3, 0));
+                    }
+                    if claims {
+                        Stated::Claim.of(&mut enters, cart(), NEW, 52);
+                    } else {
+                        Stated::Move.of(&mut enters, cart(), NEW, 50);
+                    }
+                    let mut releases = StagedFrame::new(Tick(19));
+                    Stated::Release.of(&mut releases, cart(), NEW, 55);
+                    let mut frames = vec![enters, releases];
+                    then.of(&mut frames, NEW, 20);
+
+                    let first = 25 - u32::try_from(frames.len()).expect("small");
+                    client.step_to(if clumped { 23 } else { first - 1 });
+                    for frame in frames {
+                        client.rig.push(frame);
+                        if !clumped {
+                            client.step();
+                        }
+                    }
+                    client.step_to(24);
+                    let mut held = vec![client.held()];
+                    client.step_to(30);
+                    held.push(client.held());
+                    let mut later = StagedFrame::new(Tick(22));
+                    exact(&mut later, me(), &at(5, 0));
+                    client.rig.push(later);
+                    assert_eq!(client.step().resimulated, 9, "{what}: the step among them");
+                    held.push(client.held());
+                    seen.push(held);
+                }
+                assert_eq!(seen[1], seen[0], "{what}");
+                for held in &seen[1] {
+                    assert_eq!(held.get(&cart()).copied(), then.cart(NEW), "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// The same behind a full frame of the step, which restarts the ring at the step's own slot:
+/// what the frames behind it state is compared there, and a correction of anything there must
+/// not write the release over what the step left.
+#[test]
+fn a_release_where_a_full_frame_restarted_the_ring_undoes_nothing_of_its_step() {
+    let ends = [
+        Then::Destroyed,
+        Then::Moved(R),
+        Then::Row,
+        Then::Removal,
+        Then::Raised(R),
+        Then::Claimed(R),
+    ];
+    for then in ends {
+        for corrected in [false, true] {
+            let build = |client: &mut Client| {
+                let mut full = join_frame(Tick(15));
+                for region in [REGION, R] {
+                    let empty = Baseline::from_rows(AssetSet::new(), [], []).expect("a baseline");
+                    full.regions.insert(region, client.message(region, Tick(15), empty));
+                }
+                let mut release = StagedFrame::new(Tick(16));
+                Stated::Release.of(&mut release, cart(), REGION, 55);
+                if corrected {
+                    let own = claimed(REGION, vec![data(at(3, 0))]);
+                    release.spawns.insert(net(1), own);
+                }
+                let mut frames = vec![full, release];
+                then.of(&mut frames, REGION, 17);
+                frames
+            };
+            let later = || StagedFrame::new(Tick(19));
+            let (client, _) = one_step_leaves_what_three_do(None, &build, &later);
+            let x = if corrected { 3 } else { 0 };
+            assert_eq!(client.rig.position(me()), Some(at(x, 0)), "{then:?}");
+            assert_eq!(client.held().get(&cart()).copied(), then.cart(REGION), "{then:?}");
+        }
+    }
+}
+
+/// The case of seed 738 of net-host's closed loop, a client with no lead: one step pops rows
+/// for the tick before it and the release for its own. The rows are a correction, whose replay
+/// of the step leaves the claim change to the facts of that slot; no later frame is there for
+/// them to undo, and without them the cart stays the player's for good.
+#[test]
+fn a_release_in_the_last_frame_of_a_step_stands_through_a_replay_of_it() {
+    for off in [false, true] {
+        let mut client = Client::new(None);
+        client.step();
+        let mut rows = StagedFrame::new(Tick(21));
+        Stated::Rows.of(&mut rows, cart(), REGION, if off { 60 } else { 50 });
+        client.rig.push(rows);
+        let mut release = StagedFrame::new(Tick(22));
+        Stated::Release.of(&mut release, cart(), REGION, 55);
+        client.rig.push(release);
+        let reconciled = client.step();
+        assert_eq!(client.rig.tick(), Tick(22));
+        assert!(!off || reconciled.resimulated == 1, "the step at 22 again");
+        let released = Stated::Release.cart(REGION, 55);
+        assert_eq!(client.held().get(&cart()), Some(&released), "off: {off}");
+        let mut row = StagedFrame::new(Tick(23));
+        dequantised(&mut row, cart(), &at(56, 0));
+        client.rig.push(row);
+        client.step();
+        assert_eq!(client.rig.position(cart()), Some(at(56, 0)), "a proxy's row, off: {off}");
+    }
+}
+
+/// The case of seed 453 of net-host's closed loop. A full frame states the entity claimed in
+/// `R`, which leaves later in the same step, so the claim is left out and the world never has
+/// it; the server releases the entity, a removal beside the release, and moves it out of `R`
+/// before that leaves. The release ends the claim the full frame stated, though nothing was
+/// claimed: the removal is of a proxy, and a correction at the slot the full frame restarted
+/// the ring at must not take from the proxy what a later frame gave it.
+#[test]
+fn a_release_behind_a_claim_the_step_left_out_ends_the_claim() {
+    for returns in [false, true] {
+        for corrected in [false, true] {
+            let build = |client: &mut Client| {
+                let mut full = join_frame(Tick(15));
+                for region in [REGION, R] {
+                    let empty = Baseline::from_rows(AssetSet::new(), [], []).expect("a baseline");
+                    full.regions.insert(region, client.message(region, Tick(15), empty));
+                }
+                spawn_it(&mut full, true, 1);
+                let StableKey::Net(net_of_it) = it() else { panic!("a NetId") };
+                let mut release = StagedFrame::new(Tick(16));
+                release.spawns.insert(net_of_it, remote(R, 9, vec![data(at(2, 0))]));
+                release.removed.insert((it(), Health::KEY));
+                if corrected {
+                    let cart = claimed(REGION, vec![data(at(60, 0)), data(Health(10))]);
+                    release.spawns.insert(net(2), cart);
+                }
+                let mut away = StagedFrame::new(Tick(17));
+                away.spawns.insert(net_of_it, remote(REGION, 9, components(3)));
+                let mut leave = StagedFrame::new(Tick(18));
+                leave.regions.insert(R, RegionChange::Irrelevant);
+                let mut frames = vec![full, release, away, leave];
+                if returns {
+                    let mut back = StagedFrame::new(Tick(19));
+                    client.relevant(&mut back, Vec::new());
+                    frames.push(back);
+                }
+                frames
+            };
+            let later = || StagedFrame::new(Tick(20));
+            let (client, _) = one_step_leaves_what_three_do(None, &build, &later);
+            let what = format!("returns: {returns}, corrected: {corrected}");
+            let expected = (REGION, Some(at(3, 0)), Some(Health(3)), None);
+            assert_eq!(client.held().get(&it()), Some(&expected), "{what}");
+        }
+    }
+}
+
+/// The prediction world despawned the cart too early; the server states it once more as the
+/// player's and then releases it. The first is a correction, which spawns the cart again,
+/// claimed; and the release, which found no cart where the step popped it, ends that claim.
+#[test]
+fn a_release_of_an_entity_the_prediction_world_lacks_ends_its_claim() {
+    for stated in [Stated::Claim, Stated::Rows, Stated::Removal] {
+        for then in [None, Some(Then::Row), Some(Then::Removal), Some(Then::Destroyed)] {
+            let build = |client: &mut Client| {
+                client.rig.world_mut().despawn_alone(cart()).expect("live");
+                let mut first = StagedFrame::new(Tick(15));
+                stated.of(&mut first, cart(), REGION, 53);
+                let mut release = StagedFrame::new(Tick(16));
+                Stated::Release.of(&mut release, cart(), REGION, 55);
+                let mut frames = vec![first, release];
+                if let Some(then) = then {
+                    then.of(&mut frames, REGION, 17);
+                }
+                frames
+            };
+            let (client, _) = one_step_leaves_what_three_do(None, &build, &nothing);
+            let released = Stated::Release.cart(REGION, 55);
+            let expected = then.map_or(Some(released), |then| then.cart(REGION));
+            let what = format!("{stated:?} then {then:?}");
+            assert_eq!(client.held().get(&cart()).copied(), expected, "{what}");
+        }
+    }
+}
+
+/// A document places the player's entity again as a proxy, which leaves the tombstone of the
+/// claimed one out; that tombstone ends the claim all the same. Once the proxy has gone too,
+/// what is stated of the key is of no entity the player has, and raises nothing.
+#[test]
+fn a_tombstone_the_step_left_out_ends_the_claim_it_was_of() {
+    let mut client = Client::new(Some(true));
+    for frame in leave_and_return(&mut client, vec![cooked_row()]) {
+        client.rig.push(frame);
+    }
+    client.step();
+    assert_eq!(client.held()[&it()].3, None, "the document's");
+    let mut gone = StagedFrame::new(Tick(18));
+    let cause = TombstoneCause::Destroyed;
+    gone.despawns.insert(it(), Tombstone { region: R, tick: Tick(18), cause });
+    client.rig.push(gone);
+    client.step();
+    assert!(!client.rig.world().contains(it()));
+    let mut stray = StagedFrame::new(Tick(19));
+    exact(&mut stray, it(), &at(5, 0));
+    client.rig.push(stray);
+    client.step();
+    assert!(!client.rig.world().contains(it()), "raised for a player who has no claim on it");
 }
 
 /// The server's echo of the player's own spawn names a region that a later frame of the step

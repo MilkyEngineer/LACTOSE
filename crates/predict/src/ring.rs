@@ -132,6 +132,24 @@ impl Ring {
         })
     }
 
+    /// Whether a step after `tick`, up to `through`'s, took `key` with `region`: the step ended
+    /// the region, to load it again or not, and the record of the step before has the entity in
+    /// it. One that had left the region by then, or was gone, lived or ended without it.
+    pub(crate) fn taken_since(
+        &self,
+        tick: Tick,
+        through: Tick,
+        region: RegionId,
+        key: StableKey,
+    ) -> bool {
+        let (Some(from), Some(to)) = (self.index(tick), self.index(through)) else { return false };
+        (from..to).any(|before| {
+            let (before, slot) = (&self.slots[before], &self.slots[before + 1]);
+            let ended = slot.input.unloaded.contains(&region) || !slot.regions.contains(&region);
+            ended && before.record.get(&key).is_some_and(|entry| entry.region == region)
+        })
+    }
+
     /// Appends `slot`, whose tick is the one after the newest (or any, to an empty ring),
     /// then drops the oldest beyond the depth.
     pub(crate) fn push(&mut self, slot: Slot) {
