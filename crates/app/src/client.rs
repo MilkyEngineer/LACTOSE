@@ -16,7 +16,7 @@ use lactose_ecs::{PresentEventBatch, RegionId, RegionMode, WorldKind};
 use lactose_input::{PlayerInput, SampleHistory};
 use lactose_net_api::{RegionChange, RegionRelevance, StagedFrame, StagedInbox};
 use lactose_net_host::ClockEstimate;
-use lactose_net_host::message::JoinAccepted;
+use lactose_net_host::message::{ClientReady, JoinAccepted, ResyncRequest};
 use lactose_predict::{
     DEFAULT_DEPTH, LocalPlayer, PredictError, Predictor, Reconciled, ResyncReason,
     check_prediction_reads,
@@ -464,6 +464,11 @@ impl Client {
             rollback,
             resync,
             events,
+            // The three below are lane `client-worlds`' to fill (D201): a client of one
+            // world holds no frame, acknowledges no region and names no reason.
+            request: None,
+            ready: Vec::new(),
+            held: None,
         };
         Ok((Self { predictor, core }, output))
     }
@@ -690,6 +695,22 @@ pub struct ClientOutput {
     /// The presentation events delivered this frame and the cancellations, taken after the
     /// passes: presentation's at milestone 2, dropped by the spike.
     pub events: PresentEventBatch,
+    /// The request for a full frame this frame owes the server, with its reason, for the
+    /// caller to hand to `ClientSession::resync` as it is: at most one a frame, whenever
+    /// `resync` is `Some` and also where a region failed with the worlds left as they
+    /// stand (`README.md`, "The session", *The request*). The caller sends each one and
+    /// keeps no state: the network half drops a request a frame on its way answers, and
+    /// the server spaces a second one. **Not built:** `None` in every frame until lane
+    /// `client-worlds`, and the caller sends `BehindCatchUp` for `resync` meanwhile.
+    pub request: Option<ResyncRequest>,
+    /// The regions that came to be loaded in both worlds this frame, in region order,
+    /// each with the stamp of the document it was loaded from: the caller hands each to
+    /// `ClientSession::ready`. **Not built:** empty until lane `client-worlds`.
+    pub ready: Vec<ClientReady>,
+    /// The tick of the full frame the hold keeps out of both worlds at the end of this
+    /// frame, or `None` when it keeps none (`README.md`, "The session", *The hold*).
+    /// **Not built:** `None` until lane `client-worlds`.
+    pub held: Option<Tick>,
 }
 
 /// How a client run fails: the error, and the client when its world survived. `Some` when

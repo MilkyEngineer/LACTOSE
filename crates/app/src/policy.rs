@@ -42,6 +42,31 @@ pub enum Source {
     /// on the present thread (`README.md`, "The shown frame"). A device loss arrives here
     /// as an error of kind `DeviceLost` (architecture section 19).
     Render,
+    /// The replicated world of a client: its `step`, its passes or its hash (`README.md`,
+    /// "The session"). Like `Prediction`, a kept world resyncs and a torn one stops.
+    Replicated {
+        /// Whether the simulation came back with the error.
+        kept: bool,
+    },
+    /// A region a client could not load for the second time, after the one resync a failed
+    /// region is given: its lookup answered `Failed`, the hold reached its limit, its bundle
+    /// could not be built, or a world's sync point refused it. The first failure is
+    /// [`Cooked`](Self::Cooked). The policy does not read which of the four it was: the
+    /// client keeps it ([`Client::out`](crate::Client::out),
+    /// [`Client::stopped`](crate::Client::stopped)).
+    Region {
+        /// Whether the region is the one the player's own character stands in.
+        own: bool,
+    },
+    /// A saved section that cannot load, found when its region is wanted: the refusal of
+    /// that region's load (`StreamRefusal::Load` of a saved section, D175). Reported once a
+    /// region; lane `save-paths` routes it here.
+    Section,
+    /// The journal's writer: encoding a segment or its `Io::replace`.
+    Journal,
+    /// The network end: an error from the transport or from a call on a session, on a
+    /// server for one connection, on a client for its one connection.
+    Net,
 }
 
 /// What the policy does with an error.
@@ -60,17 +85,28 @@ pub enum Response {
     /// a server never rolls back and a prepare failure means an unjournaled edit removed
     /// what a system names.
     Stop,
+    /// Log it and treat the connection it came from as over; everything else runs on. The
+    /// transport has already ended that connection: the error is its report. On a server
+    /// the connection's seat is removed and its player leaves in the next frame, as after
+    /// any other end (`README.md`, "The session", *Seats*). On a client the session is
+    /// over and the binary decides whether to connect again. Milestone 4's, for
+    /// [`Source::Net`] alone.
+    Disconnect,
 }
 
 /// The policy: a table from [`Source`] to [`Response`], one per milestone. The milestone 1
-/// table reads no error kind; milestone 4's reads `StorageFull` on a save (the disk-full
-/// path), `InvalidData` and `VersionMismatch` on a load (the corrupt-save path) and
-/// `Network` from the transport (the drop-and-reconnect path), each a defined path by then
-/// (architecture section 19).
+/// table reads no error kind; milestone 2's reads `DeviceLost` from the render side;
+/// milestone 4's also reads `Network` from the network end (the drop-and-reconnect path).
+/// The disk-full path (`StorageFull` on a save) and the corrupt-save path (`InvalidData`
+/// and `VersionMismatch` on a load, or on a section) are rows that read no kind: the
+/// source decides them (architecture section 19; `README.md`, "Errors").
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct ErrorPolicy {
-    /// Whether the table is milestone 2's: the default is milestone 1's.
+    /// Whether the table has milestone 2's row for the render side: the default is
+    /// milestone 1's.
     shown: bool,
+    /// Whether the table has milestone 4's rows for a session's sources.
+    session: bool,
 }
 
 impl ErrorPolicy {
@@ -82,7 +118,7 @@ impl ErrorPolicy {
     ///
     /// It reads no error kind, so `Source::Render`, which no milestone 1 run produces, is
     /// `Stop` under it.
-    pub const MILESTONE_1: Self = Self { shown: false };
+    pub const MILESTONE_1: Self = Self { shown: false, session: false };
 
     /// Milestone 2: milestone 1's table, and for `Source::Render` the first response that
     /// reads an error's kind. `DeviceLost` is `Stop`: the frame ends with the world kept
@@ -90,7 +126,28 @@ impl ErrorPolicy {
     /// device (`show_again`, `README.md`, "Recovery"). Every other kind is `Log`: the frame
     /// is torn or the present skipped, every world shown gets a full pass, and the next frame
     /// runs. What a shown world is built with (`build_shown`).
-    pub const MILESTONE_2: Self = Self { shown: true };
+    pub const MILESTONE_2: Self = Self { shown: true, session: false };
+
+    /// Milestone 4 (D201): milestone 2's table, and a row for each source a session adds.
+    /// What a server with clients and a client with two worlds are built with.
+    ///
+    /// | Source | Response |
+    /// |---|---|
+    /// | `Replicated { kept: true }` | `Resync`: the client's worlds are resynced and a full frame is asked for |
+    /// | `Replicated { kept: false }` | `Stop` |
+    /// | `Cooked` | `Resync`, as before: a region's first failure, which asks for the one resync the region is given |
+    /// | `Region { own: false }` | `Log`: the region's second failure; the client plays without it and asks for nothing more |
+    /// | `Region { own: true }` | `Stop`: the client has no character to show |
+    /// | `Save` | `Log`, as before, whatever the kind: `StorageFull` is the disk-full path, and the server runs on with its last save in the slot |
+    /// | `Load` | `Stop`, as before, whatever the kind: a save whose front cannot be read starts no world |
+    /// | `Section` | `Log`: the region stays out and its section is carried unchanged into the next save |
+    /// | `Journal` | `Log`: the writer hands over no later segment and the server runs on |
+    /// | `Net`, kind `Network` | `Disconnect` |
+    /// | `Net`, any other kind | `Stop` |
+    ///
+    /// Under milestone 1's and milestone 2's tables every source a session adds is `Stop`,
+    /// as `Render` is under milestone 1's: no run of those milestones produces one.
+    pub const MILESTONE_4: Self = Self { shown: true, session: true };
 
     /// The response to `error` from `source`: the table is the contract.
     #[must_use]
@@ -100,6 +157,26 @@ impl ErrorPolicy {
             Source::Prediction { kept: true } | Source::Cooked => Response::Resync,
             Source::Prediction { kept: false } => Response::Stop,
             Source::Save => Response::Log,
+            // The rows of a session, read under milestone 4's table alone.
+            Source::Replicated { .. }
+            | Source::Region { .. }
+            | Source::Section
+            | Source::Journal
+            | Source::Net
+                if !self.session =>
+            {
+                Response::Stop
+            }
+            Source::Replicated { kept: true } => Response::Resync,
+            Source::Replicated { kept: false } | Source::Region { own: true } => Response::Stop,
+            Source::Region { own: false } | Source::Section | Source::Journal => Response::Log,
+            Source::Net => {
+                if error.kind() == ErrorKind::Network {
+                    Response::Disconnect
+                } else {
+                    Response::Stop
+                }
+            }
             // The first row that reads an error's kind.
             Source::Render if self.shown => {
                 if error.kind() == ErrorKind::DeviceLost {
@@ -122,7 +199,7 @@ impl ErrorPolicy {
             Response::Stop => {
                 tracing::error!(target: LOG_TARGET, ?source, ?response, %error, "an error stops the run");
             }
-            Response::Resync | Response::Log => {
+            Response::Resync | Response::Log | Response::Disconnect => {
                 tracing::warn!(target: LOG_TARGET, ?source, ?response, %error, "an error the run survives");
             }
         }

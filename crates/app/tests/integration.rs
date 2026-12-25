@@ -23,6 +23,7 @@ mod frame;
 mod headless;
 mod packed;
 mod schema_record;
+mod session;
 mod shown;
 mod spike;
 mod stream;
