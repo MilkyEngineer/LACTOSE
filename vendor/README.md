@@ -25,7 +25,7 @@ change upstream drops the directory, the patch and the entry.
   is `LICENSES/rapier3d-f64-Apache-2.0.txt` at the repository root; the patched files mark each
   change.
 - Used by: `lactose-physics-rapier`, inside the determinism boundary.
-- Why, two defects:
+- Why, three defects:
   - The angular joint limit (`AngularLimitParams::new`,
     `src/dynamics/solver/joint_constraint/joint_constraint_helper.rs`) took the sine and cosine
     of the limit centre with the inherent `f64::sin_cos`, the platform maths library's, on the
@@ -55,16 +55,40 @@ change upstream drops the directory, the patch and the entry.
     of `crates/physics-rapier`'s scenes on one, two and four threads equals the unpatched
     build's on one thread. A defect that blocks the milestone 1 physics criteria on a pool of
     more than one thread (section 16), reviewed as a determinism review.
-- Patch: `rapier3d-f64-0.36.0.patch`, two files, sixteen changed lines: six in the joint
-  helper (two removed, four added, two of them the notice), ten in the broad phase (two
-  removed, eight added, three of them the notice).
+  - The order of a pair followed the world's history. The broad phase handed the narrow phase a
+    step's new pairs in its tree's order (`BroadPhaseBvh::update`,
+    `src/geometry/broad_phase_bvh/update.rs`), and the two colliders of each in the order of
+    their arena slots. The solver takes contacts in an order that follows the pairs' and keeps a
+    contact's memory in the frame of its pair's first collider, so two worlds with the same
+    bodies in the same places, which met them in another order, stepped apart: a client that
+    joined a walk under way was corrected up to 807 times in ten minutes where milestone 4's
+    criterion allows nine (D203). The patch sorts a step's new pairs by their colliders'
+    `user_data`, the lower first in each. `lactose-physics-rapier` writes a collider's key
+    there, with one bit set for a collider the solver moves (its README, "How the rows map"),
+    so no two are equal. A pair the narrow phase holds already keeps its order. The owner ruled
+    it a defect in section 8.2's sense on 25 December 2026; reviewed as a determinism review.
+- Patch: `rapier3d-f64-0.36.0.patch`, three files, 32 changed lines: six in the joint helper
+  (two removed, four added, two of them the notice), ten in the broad phase's `mod.rs` (two
+  removed, eight added, three of them the notice), sixteen in its `update.rs` (three removed,
+  thirteen added, three of them the notice).
 - Upstream report: the joint helper's `sin_cos` is dimforge/rapier issue #1054, fixed by the open
   pull request #1074, whose other sites `lactose-physics-rapier` does not reach (its multibody
   and soft-body sets stay empty and it never calls `RevoluteJoint::angle`); the broad phase's
-  hang is issue #1008, addressed by the open pull request #1018.
+  hang is issue #1008, addressed by the open pull request #1018. The order of a pair has no
+  link yet: the owner reports it, and this line takes the issue's number then.
 - Dropped when: a bump reaches a version whose `AngularLimitParams::new` takes the trait
-  route, and whose step never blocks a pool thread on a job it queued. Each hunk drops on its
+  route, whose step never blocks a pool thread on a job it queued, and whose new pairs, and the
+  two colliders of each, come in an order the caller decides. Each file's change drops on its
   own.
+
+Not patched, and mended outside the patch: the solver colours of a collider that is removed. The
+narrow phase gives a touching pair a colour and marks it taken on both bodies, and gives it back
+when the pair ends, but not when one of the two colliders is removed
+(`NarrowPhase::remove_collider`, `src/geometry/narrow_phase/pair_management.rs`, a file that
+holds `unsafe`): the body that stays has the colour taken for as long as it lives, so the colours
+its later contacts get, and with them the order they are solved in, are of its history.
+`lactose-physics-rapier` ends a collider's pairs through Rapier's public calls before it removes
+it (its README, "A collider that leaves"), so none is left. The owner reports it upstream.
 
 Not patched: the sign of a zero returned by `max` and `min` (`f64::max` and the `wide` SIMD
 lanes differ between x86-64 and AArch64 when both operands are zeros of opposite sign). The

@@ -12,14 +12,15 @@ use rapier3d_f64::parry::query::ShapeCastOptions;
 use rapier3d_f64::pipeline::{QueryFilter as SolverFilter, QueryFilterFlags};
 
 use crate::backend::{Rapier, groups};
-use crate::convert::{key_code, key_from_code, pose, shared_shape, vec3, vector};
+use crate::convert::{collider_key, pose, shared_shape, vec3, vector};
 
 /// The keyed filter as the solver's: sensors out unless asked for, the groups tested as two
 /// colliders are, and the excluded key's collider out by its `user_data`.
 fn with_filter<R>(filter: &QueryFilter, run: impl FnOnce(SolverFilter<'_>) -> R) -> R {
-    let excluded = filter.exclude.map(key_code);
-    let predicate =
-        move |_: ColliderHandle, collider: &Collider| Some(collider.user_data) != excluded;
+    let excluded = filter.exclude;
+    let predicate = move |_: ColliderHandle, collider: &Collider| {
+        excluded.is_none() || collider_key(collider.user_data) != excluded
+    };
     let flags =
         if filter.sensors { QueryFilterFlags::empty() } else { QueryFilterFlags::EXCLUDE_SENSORS };
     run(SolverFilter {
@@ -56,7 +57,7 @@ pub(crate) fn cast_ray(backend: &Rapier, ray: &Ray, filter: &QueryFilter) -> Opt
     with_filter(filter, |solver_filter| {
         for (_, collider, hit) in backend.world.intersect_ray(solver_ray, max, true, solver_filter)
         {
-            let Some(key) = key_from_code(collider.user_data) else { continue };
+            let Some(key) = collider_key(collider.user_data) else { continue };
             let distance = Scalar::from_f64(hit.time_of_impact);
             if better(best.as_ref(), distance, key) {
                 best = Some((distance, key, hit.normal));
@@ -103,7 +104,7 @@ pub(crate) fn cast_shape(
     let mut best: Option<(Scalar, StableKey, (Vector, Vector))> = None;
     with_filter(filter, |solver_filter| {
         for (_, collider) in backend.world.intersect_aabb_conservative(swept, solver_filter) {
-            let Some(key) = key_from_code(collider.user_data) else { continue };
+            let Some(key) = collider_key(collider.user_data) else { continue };
             let hit = query::cast_shapes(
                 &start,
                 velocity,
@@ -145,7 +146,7 @@ pub(crate) fn overlap(
         backend
             .world
             .intersect_shape(pose(at), &*probe, solver_filter)
-            .filter_map(|(_, collider)| key_from_code(collider.user_data))
+            .filter_map(|(_, collider)| collider_key(collider.user_data))
             .collect()
     });
     found.sort_unstable();

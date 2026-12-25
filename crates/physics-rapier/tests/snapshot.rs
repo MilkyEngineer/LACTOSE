@@ -107,7 +107,7 @@ fn the_snapshot_grows_with_the_world_and_is_a_function_of_it() {
     let small = snapshot(&*pile(1, 5));
     let empty = snapshot(&*backend(1));
     assert!(empty.len() < small.len());
-    assert_eq!(&small[..4], b"LPR1");
+    assert_eq!(&small[..4], b"LPR2");
     // Two snapshots of one state are equal, and so are two backends' after equal runs.
     let b = pile(4, 5);
     assert_eq!(snapshot(&*b), snapshot(&*b));

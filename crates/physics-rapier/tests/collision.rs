@@ -220,6 +220,109 @@ fn an_unbind_ends_each_pair_and_wakes_the_body_that_rested_on_it() {
     assert!(state.velocity.linear.y < Scalar::ZERO, "{state:?}");
 }
 
+/// Balls with `events`, twenty to a row, at rest on a mesh of 40 m, after the last step's tick.
+fn on_a_mesh(threads: usize, count: u64) -> (Box<dyn PhysicsBackend>, u32) {
+    const SETTLED: u32 = 30;
+    let mut backend = backend(threads);
+    let built = mesh_builder().build(square(40)).unwrap();
+    let surface = MeshSurface::default();
+    backend.bind_collision(collision_key(REGION), version(REGION, 1), surface, &built).unwrap();
+    for n in 0..count {
+        let [x, z] = [n % 20, n / 20].map(|i| 1.0 + 1.9 * f64::from(u32::try_from(i).unwrap()));
+        let collider = Some(ball().with_events(s(1e9)));
+        let key = crate::support::key(1 + n);
+        create(&mut *backend, key, Some(RigidBody::dynamic()), collider, at(x, 0.5, z));
+    }
+    for tick in 1..=SETTLED {
+        step(&mut *backend, tick, &[]);
+    }
+    (backend, SETTLED)
+}
+
+/// A region that leaves with hundreds of bodies on it: each one's contact stops once, told to
+/// the body alone, each body falls from the next step, and no overlap is reported.
+#[test]
+fn a_mesh_unbound_under_hundreds_of_bodies_ends_each_contact_once() {
+    const BODIES: u64 = 380;
+    let mesh = collision_key(REGION);
+    let ended = |threads| {
+        let (mut backend, tick) = on_a_mesh(threads, BODIES);
+        backend.unbind_collision(mesh);
+        let output = step(&mut *backend, tick + 1, &[]);
+        assert!(output.triggers.is_empty());
+        assert_eq!(output.bodies.len() as u64, BODIES);
+        let falls = |state: &lactose_physics_api::BodyState| state.velocity.linear.y < s(-0.1);
+        assert!(output.bodies.iter().all(falls), "{threads} threads");
+        let next = step(&mut *backend, tick + 2, &[]);
+        assert!(next.contacts.is_empty() && next.triggers.is_empty(), "{threads} threads");
+        output.contacts.iter().map(|e| (e.target, e.other, e.phase)).collect::<Vec<_>>()
+    };
+    let expected: Vec<_> =
+        (1..=BODIES).map(|n| (crate::support::key(n), mesh, ContactPhase::Stopped)).collect();
+    for threads in [1, 4] {
+        assert_eq!(ended(threads), expected, "{threads} threads");
+    }
+}
+
+/// Between an unbind and the step that reports it, no query meets the mesh, and a world restored
+/// from the bytes or from a copy reports what the world it was taken of does. A restore of an
+/// earlier state forgets the unbind. A body that leaves with the mesh is told of too, and one
+/// that comes with its key is not taken for it.
+#[test]
+fn an_unbind_is_reported_from_the_bytes_and_from_a_copy() {
+    let mesh = collision_key(REGION);
+    let ball_key = crate::support::key;
+    let seen = |backend: &mut dyn PhysicsBackend, tick| {
+        crate::support::Seen::from(&step(backend, tick, &[]))
+    };
+    let (mut original, tick) = on_a_mesh(1, 3);
+    let bound = original.copy().unwrap();
+    original.unbind_collision(mesh);
+    let down = Ray::new(crate::support::v(20.0, 5.0, 20.0), -Vec3::Y, s(50.0));
+    assert_eq!(original.cast_ray(&down, &QueryFilter::ALL), None, "gone at the call");
+    original.remove_body(ball_key(1));
+    original.remove_body(ball_key(2));
+    create(
+        &mut *original,
+        ball_key(2),
+        Some(RigidBody::dynamic()),
+        Some(ball()),
+        at(9.0, 9.0, 9.0),
+    );
+
+    let bytes = snapshot(&*original);
+    let copy = original.copy().unwrap();
+    let mut encoded = Vec::new();
+    copy.encode(&mut encoded);
+    assert_eq!(encoded, bytes, "a copy's bytes");
+    let mut from_bytes = backend(1);
+    from_bytes.restore(&bytes).unwrap();
+    assert_eq!(snapshot(&*from_bytes), bytes, "the bytes restored");
+    let mut from_copy = backend(1);
+    from_copy.restore_copy(&*copy).unwrap();
+
+    let expected = seen(&mut *original, tick + 1);
+    let stopped: Vec<_> = expected.contacts.iter().map(|e| (e.target, e.other, e.phase)).collect();
+    let told = [1, 2, 3].map(|n| (ball_key(n), mesh, ContactPhase::Stopped));
+    assert_eq!(stopped, told);
+    assert_eq!(seen(&mut *from_bytes, tick + 1), expected, "from the bytes");
+    assert_eq!(seen(&mut *from_copy, tick + 1), expected, "from a copy");
+    for later in tick + 2..tick + 20 {
+        let expected = seen(&mut *original, later);
+        assert!(expected.contacts.is_empty());
+        assert_eq!(seen(&mut *from_bytes, later), expected, "from the bytes, tick {later}");
+        assert_eq!(seen(&mut *from_copy, later), expected, "from a copy, tick {later}");
+        assert_eq!(snapshot(&*from_bytes), snapshot(&*original), "tick {later}");
+        assert_eq!(snapshot(&*from_copy), snapshot(&*original), "tick {later}");
+    }
+
+    // Unbound, then put back to where it was bound: nothing stopped.
+    from_copy.restore_copy(&*bound).unwrap();
+    from_copy.unbind_collision(mesh);
+    from_copy.restore_copy(&*bound).unwrap();
+    assert!(seen(&mut *from_copy, tick + 1).contacts.is_empty());
+}
+
 #[test]
 fn a_region_collision_is_equal_under_every_pool_size_and_layout() {
     let layouts = [LayoutConfig::default(), layout_mode(ChunkCapacity::Rows(7), 5).unwrap()];

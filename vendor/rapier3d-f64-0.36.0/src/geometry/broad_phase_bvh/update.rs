@@ -414,6 +414,15 @@ impl BroadPhaseBvh {
             let new_pairs: Vec<(ColliderHandle, ColliderHandle)> =
                 candidates.iter().filter_map(filter_new).collect();
 
+            // LACTOSE patch: the new pairs in the order of their colliders' `user_data`, the
+            // lower first in each, not in the tree's order, which is of the world's history.
+            let mut new_pairs = new_pairs;
+            let key = |handle: ColliderHandle| colliders[handle].user_data;
+            new_pairs.sort_by_cached_key(|&(one, two)| {
+                let (one, two) = (key(one), key(two));
+                (one.min(two), one.max(two))
+            });
+
             for (handle1, handle2) in new_pairs {
                 let prev = self.pairs.insert((handle1, handle2), self.frame_index);
                 debug_assert!(prev.is_none());
@@ -423,9 +432,10 @@ impl BroadPhaseBvh {
                 self.pair_adjacency
                     .ensure_element_exist(handle2.0, Vec::new())
                     .push(handle1);
-                events.push(BroadPhasePairEvent::AddPair(ColliderPair::new(
-                    handle1, handle2,
-                )));
+                // LACTOSE patch: each pair's lower `user_data` first, as above.
+                let swapped = key(handle1) > key(handle2);
+                let (one, two) = if swapped { (handle2, handle1) } else { (handle1, handle2) };
+                events.push(BroadPhasePairEvent::AddPair(ColliderPair::new(one, two)));
             }
         }
 

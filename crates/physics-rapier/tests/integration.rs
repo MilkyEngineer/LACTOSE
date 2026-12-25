@@ -23,5 +23,6 @@ mod queries;
 #[path = "sour.rs"]
 mod recorded;
 mod reload;
+mod rest;
 mod scenes;
 mod snapshot;
