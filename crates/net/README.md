@@ -814,6 +814,10 @@ What is built is proved. Of `net-transport`'s part:
 with their mailboxes is theirs, and the loop's part is proved here. The panic and the wait
 need no repeat.
 
+The nightly Miri job runs the crate under four seeds. It leaves out each test that opens a
+socket, `tests/hostile.rs`, whose allocator Miri runs only with Tree Borrows, and the bound on
+the ended connections remembered, which takes a thousand dials; five more are shorter there.
+
 Of the rest the facade owes only what compiles: the static assertions at the foot of
 `src/lib.rs` (every type that changes threads is `Send`, the dialer and the schema are
 `Sync`, and `NetworkHalf` admits the two network halves alone), and the nine sketches of

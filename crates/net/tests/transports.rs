@@ -423,7 +423,8 @@ fn session(seed: u64) -> Vec<String> {
     let (mut server, mut client, to_client, to_server) = establish(&mut link);
     let mut entropy = SeededEntropy::new(seed);
     let mut log = Vec::new();
-    for step in 0..200u32 {
+    let steps: u32 = if cfg!(miri) { 40 } else { 200 };
+    for step in 0..steps {
         let mut payload = [0; 9];
         entropy.fill(&mut payload).unwrap();
         let length = 1 + usize::from(payload[0] % 9);

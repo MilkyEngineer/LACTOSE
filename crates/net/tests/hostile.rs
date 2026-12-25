@@ -9,6 +9,9 @@
 //! transport join it here as they are built.
 
 #![forbid(unsafe_code)]
+// A binary that installs `TaggedAlloc` runs under Miri only with Tree Borrows
+// (`crates/core/SAFETY.md`), and the crate's Miri run uses Stacked Borrows.
+#![cfg(not(miri))]
 
 use lactose_core::{AllocTag, TaggedAlloc};
 use lactose_net::random::{Entropy, SeededEntropy};
@@ -21,7 +24,7 @@ use lactose_net_host::wire::{COOKIE_BYTES, MAX_CREDENTIAL_BYTES, TRANSPORT_HEADR
 static ALLOCATOR: TaggedAlloc = TaggedAlloc::system();
 
 /// How many datagrams each parser is given, in the test profile and in release alike.
-const DATAGRAMS: usize = if cfg!(miri) { 2_000 } else { 400_000 };
+const DATAGRAMS: usize = 400_000;
 
 /// The most one parse may allocate.
 #[derive(Clone, Copy)]

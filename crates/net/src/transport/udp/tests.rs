@@ -1,6 +1,6 @@
 //! The handshake, its caps and its counters, over the two ends without their sockets: each
 //! datagram is handed over by hand, from any address the test likes. What takes a socket is
-//! in `tests/udp.rs`.
+//! in `tests/transports.rs`.
 
 use lactose_net_host::handshake::{
     BoundaryBuildId, CookedDataHash, HandshakeMismatch, ProtocolHash,
@@ -131,18 +131,19 @@ fn connect(nonce: u64, cookie: &[u8], key: PlayerKey) -> Vec<u8> {
     bytes(&UdpPacket::Connect { nonce, cookie, handshake: HANDSHAKE, credential: &key.0 })
 }
 
-/// Two thousand addresses say hello, and connect with a cookie that is not theirs: the
-/// server has a cookie for each and holds as much as before.
+/// Two thousand addresses, or forty under Miri, say hello and connect with a cookie that is
+/// not theirs: the server has a cookie for each and holds as much as before.
 #[test]
 fn nothing_is_kept_before_a_cookie_returns() {
     let mut table = Table::new(4, 4);
     let forged = [0x5a; COOKIE_BYTES];
-    for index in 0..2_000 {
+    let hosts = if cfg!(miri) { 40 } else { 2_000 };
+    for index in 0..hosts {
         table.cookie(u64::from(index), host(index));
         assert_eq!(table.give(&connect(1, &forged, key(1)), host(index)), None);
     }
     assert!(table.holds_nothing(), "{:?}", table.held());
-    assert_eq!(table.end.counters.bad_cookie, 2_000);
+    assert_eq!(table.end.counters.bad_cookie, u64::from(hosts));
     assert!(table.end.outgoing.capacity() < 4 * LONGEST);
     // And what does return its cookie is kept, or the count above proves nothing.
     table.dial(1, key(1), host(0)).unwrap();
@@ -158,7 +159,7 @@ fn no_answer_before_the_cookie_is_larger_than_its_datagram() {
     let mut draws = Draws::new(3);
     let mut answered = 0;
     let lengths =
-        if cfg!(miri) { (0..LONGEST).step_by(47).collect() } else { Vec::from_iter(0..=LONGEST) };
+        if cfg!(miri) { (0..LONGEST).step_by(241).collect() } else { Vec::from_iter(0..=LONGEST) };
     for kind in (0..=0x10u8).chain([0x7f, 0xff]) {
         for &length in &lengths {
             for fill in 0..3 {
@@ -313,6 +314,7 @@ fn a_connect_that_repeats_an_ended_connection_is_dropped() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "a thousand dials, each of which hashes, on one thread")]
 fn what_is_remembered_of_ended_connections_is_bounded() {
     let mut table = Table::new(8, 8);
     let extra = 10;

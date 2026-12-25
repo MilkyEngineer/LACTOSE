@@ -73,7 +73,7 @@ mod tests {
     use crate::random::Draws;
 
     /// The rule as `wire.rs` words it, over a list of who holds what: against it, some
-    /// thousands of draws of a small server's joins and departures.
+    /// thousands of draws of a small server's joins and departures, or a few hundred under Miri.
     #[test]
     fn a_seat_is_refused_as_the_wire_says() {
         let mut draws = Draws::new(11);
