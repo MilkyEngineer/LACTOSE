@@ -13,15 +13,13 @@ use std::sync::mpsc::{Receiver, Sender};
 use lactose_asset_api::{PinnedTable, VersionTable};
 use lactose_bundle::{Baseline, ComponentData, Overlay};
 use lactose_core::{ComponentKey, Error, ErrorKind, PlayerId, Result, StableKey, Tick};
-use lactose_ecs::{Job, RegionId, ResMut, World, WorldKind, system};
+use lactose_ecs::{RegionId, RegionMode, World, WorldKind};
 use lactose_net_api::{
-    GatherState, RegionChange, RegionRelevance, RemoteSlot, StagedFrame, StagedInbox, StagedRow,
-    StagedSpawn, StagingFrame, TombstoneCause,
+    RegionChange, RegionRelevance, RemoteSlot, ReplicatedHook, StagedFrame, StagedInbox,
+    StagedSpawn, StagingFrame, gather_state,
 };
 use lactose_reflect::{Reflect, component, decode};
-use lactose_sim::{
-    RegionExport, Registration, Simulation, SimulationBuilder, StagedState, TickInput, TypeTable,
-};
+use lactose_sim::{RegionExport, Simulation, SimulationBuilder, StagedState, TickInput, TypeTable};
 
 // ---- 1. Two replicated components of a game crate, and `app`'s build for every kind ----
 
@@ -66,70 +64,15 @@ fn app_build(
 
 // ---- 2. The client's hook: a staged frame into the replicated world ----
 
-/// `lactose-net`'s `StagedState` on a client, written here with typed writes for the
-/// sketch's two components; milestone 4 writes every registered replicated type through
-/// `World::insert_erased`, `remove_erased` and `spawn_erased`.
-struct ClientHook;
-
-fn find<T: Reflect>(components: &[ComponentData]) -> Option<T> {
-    let data = components.iter().find(|data| data.component == T::KEY)?;
-    decode(&data.bytes).ok()
-}
-
-/// A whole component written so that an equal value does not dirty the row.
-fn write_whole<T: lactose_reflect::Component>(
-    world: &mut World,
-    key: StableKey,
-    value: T,
-) -> Result<()> {
-    match world.get_mut::<T>(key) {
-        Some(mut current) => {
-            current.set_if_neq(value);
-            Ok(())
-        }
-        None => world.insert(key, value),
-    }
+/// `app`'s replicated-world hook: the crate's, which logs what it does not apply.
+fn client_hook() -> Box<dyn StagedState> {
+    Box::new(ReplicatedHook::new())
 }
 
 /// One frame entry that failed: logged and skipped, never the hook's error, since the
-/// frame is already popped and the rest of it applies. `lactose-net` logs it under the
-/// `milkman` target; the sketch has no logger.
+/// frame is already popped and the rest of it applies. The sketch has no logger.
 fn skip(what: &str, key: StableKey, error: &Error) {
     let _logged = (what, key, error.to_string());
-}
-
-/// One spawn entry: an upsert for a live key, else a spawn under the origin key, bound if
-/// predicted, with its slot.
-fn apply_spawn(
-    world: &mut World,
-    key: StableKey,
-    net: lactose_core::NetId,
-    spawn: &StagedSpawn,
-) -> Result<()> {
-    if world.contains(key) {
-        if let Some(position) = find::<Position>(&spawn.components) {
-            write_whole(world, key, position)?;
-        }
-        if let Some(health) = find::<Health>(&spawn.components) {
-            write_whole(world, key, health)?;
-        }
-        return match spawn.slot {
-            Some(slot) => write_whole(world, key, RemoteSlot { slot }),
-            None => world.remove::<RemoteSlot>(key).map(|_| ()),
-        };
-    }
-    let position: Position = find(&spawn.components).unwrap_or(Position { x: 0, y: 0, z: 0 });
-    match find::<Health>(&spawn.components) {
-        Some(health) => world.spawn(key, spawn.region, (position, health))?,
-        None => world.spawn(key, spawn.region, (position,))?,
-    }
-    if let Some(origin) = spawn.origin {
-        world.bind(origin, net)?;
-    }
-    if let Some(slot) = spawn.slot {
-        world.insert(key, RemoteSlot { slot })?;
-    }
-    Ok(())
 }
 
 /// One removal, typed by hand as the sketch is (`World::remove_erased` in milestone 4);
@@ -141,75 +84,6 @@ fn apply_removed(world: &mut World, key: StableKey, component: ComponentKey) -> 
         world.remove::<Health>(key)?;
     }
     Ok(())
-}
-
-/// One row, written as an upsert writes a component.
-fn apply_row(world: &mut World, row: StagedRow<'_>) -> Result<()> {
-    if row.component == Position::KEY {
-        write_whole(world, row.key, decode::<Position>(row.bytes)?)
-    } else if row.component == Health::KEY {
-        write_whole(world, row.key, decode::<Health>(row.bytes)?)
-    } else {
-        Ok(())
-    }
-}
-
-impl StagedState for ClientHook {
-    fn apply(&mut self, world: &mut World, tick: Tick) -> Result<()> {
-        // `tick` is the tick the step advanced the world to: the frames due at it.
-        while let Some(frame) =
-            world.service_mut::<StagedInbox>().expect("setup inserted it").pop_through(tick)
-        {
-            // Spawns first, ascending by NetId.
-            for (&net, spawn) in &frame.spawns {
-                let key = spawn.key(net);
-                if let Err(error) = apply_spawn(world, key, net, spawn) {
-                    skip("spawn", key, &error);
-                }
-            }
-            // Then moves, ascending by key, each to the one entity it names: what that
-            // entity owns has an entry of its own.
-            for (&key, &region) in &frame.moves {
-                if world.contains(key)
-                    && world.region_of(key) != Some(region)
-                    && let Err(error) = world.move_alone_to_region(key, region)
-                {
-                    skip("move", key, &error);
-                }
-            }
-            // Then removals, ascending by (key, component); a row below re-adds one.
-            for &(key, component) in &frame.removed {
-                if world.contains(key)
-                    && let Err(error) = apply_removed(world, key, component)
-                {
-                    skip("remove", key, &error);
-                }
-            }
-            // Then rows, ascending by (key, component); an entity whose spawn was lost is
-            // resent whole by the server, so its rows are skipped silently.
-            for row in frame.rows() {
-                if world.contains(row.key)
-                    && let Err(error) = apply_row(world, row)
-                {
-                    skip("row", row.key, &error);
-                }
-            }
-            // Tombstones last, each to the one entity it names; an entity already gone with
-            // its region is not an error, and one a load of its region placed there is the
-            // region's to settle.
-            for (&key, tombstone) in &frame.despawns {
-                let loaded_there = tombstone.cause == TombstoneCause::Left
-                    && world.region_of(key) == Some(tombstone.region);
-                if !loaded_there
-                    && world.contains(key)
-                    && let Err(error) = world.despawn_alone(key)
-                {
-                    skip("tombstone", key, &error);
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 // ---- 3. `lactose-predict`'s hook: the same frames into the prediction world ----
@@ -349,6 +223,8 @@ fn fold_frame(
                     input.assets.insert(region, pinned);
                 }
             }
+            // The replicated world's fold: the mode is the prediction world's alone.
+            RegionChange::Mode(_) => {}
         }
     }
     Ok(())
@@ -384,20 +260,8 @@ fn client_between_runs(
 // ---- 5. The server: the gather in `Pass::Gather`, the frame out to the packer, the
 // relevance message from an export ----
 
-/// The crate's own `net::gather` is what `register_systems` places; a spike that wants
-/// its own pass system calls the same operation.
-#[system(name = "sketch::gather", worlds = [server], exclusive)]
-fn spike_gather(world: &mut World, job: Job, state: ResMut<GatherState>) {
-    let world: &World = world;
-    state.gather(world, &mut job).expect("the gather reads the world");
-}
-
-fn register_spike_systems(registration: &mut Registration) {
-    registration.pass(lactose_sim::Pass::Gather).add(&SPIKE_GATHER);
-}
-
 fn server_between_runs(simulation: &mut Simulation, to_packer: &Sender<StagingFrame>) {
-    let frame = simulation.world_mut().service_mut::<GatherState>().expect("setup").take();
+    let frame = gather_state(simulation).expect("setup").take();
     if !frame.is_empty() {
         let _ = to_packer.send(frame);
     }
@@ -407,13 +271,16 @@ fn server_between_runs(simulation: &mut Simulation, to_packer: &Sender<StagingFr
 /// (sketched as a closure) into the message, digested for a client known to cache it.
 fn relevance_message(
     export: &RegionExport,
+    stamp: Tick,
+    mode: RegionMode,
     baseline: &Baseline,
     diff: &dyn Fn(&RegionExport, &Baseline) -> Option<Arc<Overlay>>,
     table: Option<VersionTable>,
     client_has_cached: bool,
 ) -> RegionRelevance {
     let overlay = diff(export, baseline);
-    let message = RegionRelevance::from_export(export, baseline.content_hash(), overlay, table);
+    let hash = baseline.content_hash();
+    let message = RegionRelevance::from_export(export, stamp, mode, hash, overlay, table);
     if client_has_cached { message.with_digest() } else { message }
 }
 
@@ -450,7 +317,7 @@ fn data<T: Reflect>(value: T) -> ComponentData {
     ComponentData { component: T::KEY, bytes: lactose_reflect::bytemuck::bytes_of(&value).to_vec() }
 }
 
-fn with_region(mut simulation: Simulation, mode: lactose_ecs::RegionMode) -> Simulation {
+fn with_region(mut simulation: Simulation, mode: RegionMode) -> Simulation {
     let config = lactose_ecs::RegionConfig { id: REGION, seed: 1, mode };
     simulation.world_mut().create_region(config).unwrap();
     simulation
@@ -465,19 +332,18 @@ fn sketch_spawn(n: u64, slot: Option<u32>) -> (lactose_core::NetId, StagedSpawn)
 #[test]
 fn app_builds_every_kind() {
     for kind in [WorldKind::Server, WorldKind::Client, WorldKind::Prediction] {
-        let simulation = app_build(kind, Tick(10), None).unwrap();
+        let mut simulation = app_build(kind, Tick(10), None).unwrap();
         assert_eq!(simulation.tick(), Tick(10));
         assert!(simulation.world().service::<StagedInbox>().is_some());
-        assert!(simulation.world().service::<GatherState>().is_some());
+        assert!(gather_state(&mut simulation).is_some());
     }
 }
 
 #[test]
 fn the_client_hook_applies_a_frame() {
     let executor = executor();
-    let hook: Box<dyn StagedState> = Box::new(ClientHook);
-    let simulation = app_build(WorldKind::Client, Tick(10), Some(hook)).unwrap();
-    let mut simulation = with_region(simulation, lactose_ecs::RegionMode::Replicated);
+    let simulation = app_build(WorldKind::Client, Tick(10), Some(client_hook())).unwrap();
+    let mut simulation = with_region(simulation, RegionMode::Replicated);
     // The hand-built frame's row names an entity the client lacks: skipped.
     let mut frame = hand_built_frame(Tick(11));
     let (n, spawn) = sketch_spawn(1, Some(4));
@@ -501,7 +367,7 @@ fn the_prediction_hook_learns_a_claim() {
         claimed: std::collections::BTreeSet::new(),
     };
     let simulation = app_build(WorldKind::Prediction, Tick(10), Some(Box::new(hook))).unwrap();
-    let mut simulation = with_region(simulation, lactose_ecs::RegionMode::Simulated);
+    let mut simulation = with_region(simulation, RegionMode::Simulated);
     let key = StableKey::Net(net(1));
     simulation.world_mut().spawn(key, REGION, (Position { x: 0, y: 0, z: 0 },)).unwrap();
     let mut frame = StagedFrame::new(Tick(11));
@@ -515,38 +381,23 @@ fn the_prediction_hook_learns_a_claim() {
 }
 
 #[test]
-fn the_server_gathers_with_either_system_and_sends_the_frame() {
+fn the_server_gathers_and_sends_the_frame() {
     let executor = executor();
-    let mut frames = Vec::new();
-    for spike in [false, true] {
-        let mut types = TypeTable::new();
-        register_types(&mut types).unwrap();
-        let mut builder = SimulationBuilder::new(WorldKind::Server, types)
-            .regions(lactose_sim::RegionControl::Directed)
-            .setup(lactose_net_api::setup);
-        builder = if spike {
-            builder.systems(register_spike_systems)
-        } else {
-            builder.systems(lactose_net_api::register_systems)
-        };
-        let simulation = builder.build().unwrap();
-        let mut simulation = with_region(simulation, lactose_ecs::RegionMode::Simulated);
-        let key = StableKey::Net(net(1));
-        simulation.world_mut().spawn(key, REGION, (Position { x: 1, y: 2, z: 3 },)).unwrap();
-        let simulation = step(&executor, simulation, TickInput::default());
-        let mut simulation = executor.block_on(simulation.run_passes(&executor)).unwrap();
-        let (sender, receiver) = std::sync::mpsc::channel();
-        server_between_runs(&mut simulation, &sender);
-        let frame = receiver.try_recv().unwrap();
-        assert!(frame.full);
-        assert_eq!(frame.row_count(), 1);
-        // Nothing changed: the next frame is empty and not sent.
-        let mut simulation = executor.block_on(simulation.run_passes(&executor)).unwrap();
-        server_between_runs(&mut simulation, &sender);
-        assert!(receiver.try_recv().is_err());
-        frames.push(frame);
-    }
-    assert_eq!(frames[0], frames[1]);
+    let simulation = app_build(WorldKind::Server, Tick(0), None).unwrap();
+    let mut simulation = with_region(simulation, RegionMode::Simulated);
+    let key = StableKey::Net(net(1));
+    simulation.world_mut().spawn(key, REGION, (Position { x: 1, y: 2, z: 3 },)).unwrap();
+    let simulation = step(&executor, simulation, TickInput::default());
+    let mut simulation = executor.block_on(simulation.run_passes(&executor)).unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    server_between_runs(&mut simulation, &sender);
+    let frame = receiver.try_recv().unwrap();
+    assert!(frame.full);
+    assert_eq!(frame.row_count(), 1);
+    // Nothing changed: the next frame is empty and not sent.
+    let mut simulation = executor.block_on(simulation.run_passes(&executor)).unwrap();
+    server_between_runs(&mut simulation, &sender);
+    assert!(receiver.try_recv().is_err());
 }
 
 #[test]
@@ -566,8 +417,7 @@ fn the_client_folds_what_its_hooks_pop() {
     let store =
         ClientStore { baseline_by_hash: &by_hash, cached_overlay: &no_overlay, pin: &no_pin };
 
-    let hook: Box<dyn StagedState> = Box::new(ClientHook);
-    let mut replicated = app_build(WorldKind::Client, Tick(10), Some(hook)).unwrap();
+    let mut replicated = app_build(WorldKind::Client, Tick(10), Some(client_hook())).unwrap();
     let mut prediction = app_build(WorldKind::Prediction, Tick(10), None).unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
     let mut frame = StagedFrame::resync(Tick(10));
@@ -575,6 +425,8 @@ fn the_client_folds_what_its_hooks_pop() {
         REGION,
         RegionChange::Relevant(RegionRelevance {
             region: REGION,
+            stamp: Tick(10),
+            mode: RegionMode::Simulated,
             seed: 1,
             baseline_hash: hash,
             overlay: lactose_net_api::OverlayPayload::Cooked,
@@ -605,7 +457,8 @@ fn the_client_folds_what_its_hooks_pop() {
         },
     };
     let cooked = |_: &RegionExport, _: &Baseline| None;
-    let message = relevance_message(&export, &baseline, &cooked, None, true);
+    let message =
+        relevance_message(&export, Tick(10), RegionMode::Simulated, &baseline, &cooked, None, true);
     assert_eq!(message.overlay, lactose_net_api::OverlayPayload::Cooked);
     assert_eq!(message.seed, 4);
 }

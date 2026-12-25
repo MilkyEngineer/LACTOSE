@@ -66,7 +66,7 @@ reshape.
 | Consumer | Needs | Where |
 |---|---|---|
 | `app` (server, the save) | One table per registry; the save copy at a sync point; one diff and one section per region on worker tasks; the bytes to write through `io` | `SchemaTable::from_registry(simulation.world().registry())` once; `Simulation::save_point` (`lactose-sim`); per `SavePoint::regions` entry, on a background task, `RegionRecords::from_export(export, &baseline, &schemas)`, then `Container::check_sections(&header, &records)` and per region `encode_section()`; then `Container::assemble(&header, sections)` with `header = ContainerHeader::of(&save, &schemas)`; the slot write is `app`'s ("Saving and loading" below). In memory: `Container::new`, `insert`, `encode` |
-| `app` (server, the relevance message) | The message for a region that became relevant to a client, through the same records a save holds | `RegionRecords::from_export(export, &baseline, &schemas)?.to_relevance(table)`, on the export `app` takes for the region between runs; `net` sends it. One rule for `Cooked` and one canonicalisation, both `from_export`'s |
+| `app` (server, the relevance message) | The message for a region that became relevant to a client, through the same records a save holds | `RegionRecords::from_export(export, &baseline, &schemas)?.to_relevance(stamp, mode, table)`, on the export `app` takes for the region between runs; `net` sends it. One rule for `Cooked` and one canonicalisation, both `from_export`'s |
 | `app` (a fresh process) | The tick, the counter and the save's binds into the builder; one bundle per region into the first frame | `Container::decode` (a whole file in memory), `ContainerHeader::{tick, next_net_id}` into `SimulationBuilder::{tick, next_net_id}`; `Loader::new(&schemas, &migrations)`, `Loader::binds` over every section, migrated, into `SimulationBuilder::binds` (D142); `Loader::bundle(records, baseline, mode, assets)` per section into `TickInput::loaded`; every player joins again through `TickInput::sessions` |
 | `app` (a reload in place, one frame or two) | The same bundles, from the save or from the unload's exports | One frame: `unloaded` every loaded region and `loaded` the bundles of the save; two frames: `unloaded`, then `RegionLifecycle::take_exports` through `RegionRecords::from_export` and `Loader::bundle` into the next frame's `loaded` |
 | `app` (a save-slot browser; a streaming load; the corrupt-save path) | What a save holds without reading a section; one region alone; what is readable of a damaged file | `Container::index_len` over the first `PREAMBLE_BYTES`, `Container::index` over that prefix; `ContainerIndex::entry`, the section's bytes at its `offset`, `Container::decode_section`, then `Loader::bundle`; a damaged section fails alone and the others decode |
@@ -308,8 +308,10 @@ export:
   the schema each was written with, its digest included) and the transient resource keys
   travel beside it, since `Overlay` has a field for none of them
   (`docs/verification.md`); the digest of every type the overlay carries bytes of is in the
-  overlay's own schema table. `to_relevance(table)` is the message: the same fields copied,
-  the overlay as `Full` or `Cooked`, the resource schemas left behind since both ends share
+  overlay's own schema table. `to_relevance(stamp, mode, table)` is the message: the same
+  fields copied, the overlay as `Full` or `Cooked`, the tick the export was made at, the
+  server's mode of the region then and its table as the caller gives them, since no save
+  holds any of the three (D200), and the resource schemas left behind since both ends share
   a build by the handshake's protocol hash. So the message's
   resources are the save's, canonical, and the one rule for `Cooked` is `from_export`'s.
 - The canonical form is `RegionRecords::check`: `overlay` is `None` or holds a record,

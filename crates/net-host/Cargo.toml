@@ -41,8 +41,14 @@ lactose-bundle.workspace = true
 # components are covered types.
 lactose-input.workspace = true
 lactose-physics-api.workspace = true
+# The prediction world, whose hook the hand-built departures and the replication model run
+# beside the replicated world's.
+lactose-predict.workspace = true
 # The SOUR test builds its executor the way a SOUR test does (`ChaosConfig`).
 lactose-task.workspace = true
+# The replication model reads what the replicated world's hook logs, through the shared
+# `crates/net-api/tests/common/logged.rs`.
+tracing.workspace = true
 
 # The integration tests as one test binary, whose root declares the files of tests/ as
 # modules (D150).

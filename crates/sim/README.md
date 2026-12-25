@@ -288,9 +288,8 @@ extract never runs against a discarded tick.
 - A world has no region until a bundle loads. A region created directly through
   `world_mut()` is an unjournaled edit: tests only, never in `app`. Everything written
   through `world_mut()` is unjournaled; `app` changes the `RegionPolicy` there and nothing
-  else of the world's state, and moves `net`'s frames through
-  `lactose_net_api::{StagedInbox, GatherState}`, which are service resources and not world
-  state.
+  else of the world's state, and moves `net`'s frames through `lactose_net_api`'s
+  `StagedInbox` and `gather_state`, which reach service resources and not world state.
 
 **The input sync point** (architecture sections 6, 9.1, 9.2 and 14)
 

@@ -206,7 +206,7 @@ pub trait SessionApplier: Send + Sync + 'static {
     fn apply(&mut self, world: &mut World, player: PlayerId, event: SessionEvent) -> Result<()>;
 }
 
-/// Applies staged state to the world at the input sync point: the hook `lactose-net` fills
+/// Applies staged state to the world at the input sync point: the hook `lactose-net-api` fills
 /// on a client (received state into `Replicated` rows, architecture section 9.2) and
 /// `lactose-predict` fills in the prediction world (the kinematic proxies' per-tick history,
 /// section 9.4). Inserted by

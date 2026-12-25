@@ -149,6 +149,31 @@ fn kick(cmd: Commands, input: &PlayerInput) {
     }
 }
 
+/// Takes the player's own entity and the cart to [`REGION`] on the press edge of `Sprint` and
+/// to [`TRAVEL_REGION`] on that of `Crouch`: a claimed entity that changes region by the
+/// input, as the server's does.
+#[system(name = "test::travel", worlds = [server, prediction])]
+fn travel(cmd: Commands, input: &PlayerInput) {
+    for (action, region) in [(Action::Sprint, REGION), (Action::Crouch, TRAVEL_REGION)] {
+        if input.pressed.contains(action) {
+            cmd.move_to_region(me(), region);
+            cmd.move_to_region(cart(), region);
+        }
+    }
+}
+
+/// Takes the cooked entity to [`REGION`] while the player moves forward and to
+/// [`TRAVEL_REGION`] while it moves back: one that crosses alone, and by a sample whose
+/// substitute crosses again.
+#[system(name = "test::carry", worlds = [server, prediction])]
+fn carry(cmd: Commands, input: &PlayerInput) {
+    match input.movement.y {
+        1.. => cmd.move_to_region(cooked_key(), REGION),
+        0 => {}
+        _ => cmd.move_to_region(cooked_key(), TRAVEL_REGION),
+    }
+}
+
 /// The owner of `Trail` gives it to a row that lacks it, with the value the cache holds for
 /// the row as it is: no `writes = [Trail]`, which the schedule refuses beside `Without`.
 #[system(name = "test::add_trail", worlds = [server, prediction])]
@@ -206,7 +231,14 @@ pub fn types() -> TypeTable {
 }
 
 pub fn register_game(registration: &mut Registration) {
-    registration.stage(Stage::Simulation).add(&WALK).add(&THROW).add(&KICK).add(&BRACE);
+    registration
+        .stage(Stage::Simulation)
+        .add(&WALK)
+        .add(&THROW)
+        .add(&KICK)
+        .add(&TRAVEL)
+        .add(&CARRY)
+        .add(&BRACE);
     registration.stage(Stage::Post).add(&ADD_TRAIL).add(&TRAIL).add(&CHIRP);
     registration.pass(Pass::Extract).add(&EXTRACT);
 }
@@ -216,6 +248,8 @@ pub fn register_game(registration: &mut Registration) {
 pub const PLAYER: PlayerId = PlayerId(1);
 pub const REGION: RegionId = RegionId(1);
 pub const OTHER_REGION: RegionId = RegionId(2);
+/// Where [`travel`] takes the claimed; not loaded at the join.
+pub const TRAVEL_REGION: RegionId = RegionId(3);
 /// A region no prediction world here loads.
 pub const UNLOADED: RegionId = RegionId(9);
 /// A region a test loads by bundle ([`step_regions`]), with one cooked row.
@@ -285,6 +319,13 @@ pub fn press(action: Action) -> PlayerInput {
 /// Standing, with `Interact` pressed: the kick of key 5 into [`OTHER_REGION`].
 pub fn kicking() -> PlayerInput {
     press(Action::Interact)
+}
+
+/// Taking the cooked entity to [`REGION`], or to [`TRAVEL_REGION`].
+pub fn carrying(region: RegionId) -> PlayerInput {
+    let mut sample = PlayerInput::IDLE;
+    sample.movement.y = if region == REGION { 1 } else { -1 };
+    sample
 }
 
 /// Moving by `x` with `Jump` held, and pressed on this sample if `pressed`.

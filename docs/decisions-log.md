@@ -17036,6 +17036,160 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
     nothing, even when it refuses, which the mutation harness counts.
   - *The loop is proved over a half of the tests' own*, shaped as the real ones; which of its proofs
     `net-pack` repeats over `ServerNetwork` and `net-client` over `ClientNetwork` the README lists.
+- Addendum (lane `net-api-m4`, 25 December 2026): *what `lactose-net-api` owed the wire is built,
+  and one rule keeps both hooks from a ghost.*
+  - *The rule is a function over a step's frames, `StepChanges`, and needs nothing of the
+    predictor's ring.* `StepChanges::of` takes the frames a step applies, in order, and
+    `left_out` names the region that keeps an entry of one of them out: the region the entry
+    would put its entity in, or the one `World::region_of` finds the entity in when the hook
+    reaches the entry, where a later frame of the step changes that region's relevance. A
+    re-simulated step asks it over the frames the ring's slot holds for the tick, which are the
+    ones its first run popped, and of the world it then has: a correction that moved an entity
+    may change the answer, and it is right for the world it is given.
+  - *The prediction world's hook records no fact of an entry it leaves out.* A fact kept at the
+    popped tick is replayed by the next correction and raised the ghost again. What is lost is a
+    correction of ticks that end with the region.
+  - *A left-out spawn binds nothing but a live entity of the prediction world.* The server sends
+    the pair again with the spawn it sends when the region returns, and may have despawned the
+    entity instead. A live one is the player's own, which the hook would otherwise end as a spawn
+    the server never echoed.
+  - *The replicated world's hook logs what it does not apply*, at target `net-api`: at debug an
+    entry left out, at warn a component that is not a replicated one and an entry the world
+    refuses. `crate-tiers.toml` gives `lactose-net-api` its line for `tracing`, as `lactose-ecs`,
+    `lactose-sim` and `lactose-predict` have one. Nothing reads the log back.
+  - *The gather reads `ClaimedBy` whole at every gather*, and compares it by key with what it read
+    at the last: 32 claims cost 1.5 to 1.7 µs a gather, among 500 entities and among 4,096 (the
+    medians of `cost_of_reading_every_claim`, release, on the Apple M1 at a load average of 12
+    to 13; a figure and no gate). A merge of two frames may state a claim that one gather over both
+    windows leaves unstated as unchanged, and may leave unstated the `None` of an entity that was
+    despawned and spawned again unclaimed; a reader that lets a spawn in the log end what it knew
+    of the key has the same claims either way.
+  - *A region is simulated by a client where the server's last mode for it is `Simulated` and its
+    table is published, whichever came first.* `lactose-app`'s client keeps the server's mode of
+    every region it was told of, because an `Assets` that arrives behind a `Mode` needs it.
+    `lactose_persist::diff::to_relevance` takes the stamp and the mode from its caller.
+  - *What it leaves.* `TickInput::failures` is not yet filled from `StagedFrame::failures` in
+    `lactose-app`: `client-worlds` owns that fold.
+  - *Six defects of the prediction world's reconciliation are mended with it.* The reviews of
+    the lane found five, and its closed loop one. The first had a trigger before the lane and has
+    one more since, and the sixth came with it, as a tombstone left out; the others are older
+    than the lane. A held full frame makes such steps ordinary.
+    - *A correction at the slot a full frame restarted the ring at despawned a proxy that a
+      later frame of the same step had raised again.* That slot is the step's own result, and
+      the tombstone was written into it as a fact, with no replay to spawn the proxy again. The
+      review's closed loop found it, at 5 seeds of 500. Such a tombstone is now compared at its
+      own tick, or dropped where the step's slot is the only one
+      (`a_correction_where_a_full_frame_restarted_the_ring_keeps_what_the_step_raised_again`).
+    - *A claim, a move or rows stated for a tick before the client reloaded the region were
+      lost.* The slot of that tick held the region as it was before it left, the fact was
+      written there and ended with it at the replayed load. A slot whose region a later step
+      loaded, and did not refuse, now lacks it, as one without the region does, and the fact is
+      kept where the region came back
+      (`a_statement_of_a_tick_before_the_client_reloaded_its_region_holds_in_the_new_one`).
+      The review's open loop found it. The reload concerns the entities that were in the region:
+      one the slot records there, and that had left it before each step that ended it, lived
+      through the reload elsewhere, and what is stated of it stays at its own slot; kept, its
+      rows set a walking player back to a past tick
+      (`a_reload_of_a_region_an_entity_was_not_in_changes_nothing_for_it`). The client's slots
+      say whether it had left: where the correction itself keeps it in the region until the
+      reload, it is absent until the server next states it.
+    - *An entity claimed and destroyed before the client's record of it was replayed stood for
+      good*, where its region's document had placed it: the record holds the claimed alone, so
+      the tombstone counted as met. A replayed tick now asks the world for an entity the player
+      had claimed that a tombstone ends. It asks no other tombstone's, which would make a
+      correction of every repeated tombstone of a proxy
+      (`a_replay_ends_an_entity_claimed_and_destroyed_that_a_document_placed`). The review's
+      open loop found it.
+    - *A release kept at the step that popped it undid what the rest of that step did to the
+      entity.* The hook writes a proxy's later entries at once and as no fact, so where a later
+      frame of the step ended, moved or wrote the released entity, a correction at the step's
+      slot wrote the releasing spawn over it with no replay to follow: a ghost, or an old row.
+      A release with a later frame of its step behind it now goes as a raised tombstone does:
+      it ends what is kept of the entity at the step's slot and is compared at its own tick, or
+      with what an earlier step's slot keeps of the entity, whose replay reaches the later
+      frames, or dropped where the step's slot is the only one
+      (`a_release_undoes_nothing_of_the_rest_of_its_step`,
+      `a_release_where_a_full_frame_restarted_the_ring_undoes_nothing_of_its_step`). One in the
+      step's last frame, for the step's own tick, stays at its slot: a replay of the step does
+      not make the claim change, that slot's facts do
+      (`a_release_in_the_last_frame_of_a_step_stands_through_a_replay_of_it`). As first
+      written, the mend ended what the step's own slot kept and no more: where the server had
+      handed the entity through two regions that the client loaded in two steps, a claim kept
+      at the first survived the release, and the next correction through that slot gave the
+      player back an entity the server no longer has claimed, for good. The review found it;
+      `a_release_ends_what_an_earlier_step_kept_of_the_entity` holds it.
+    - *A release of an entity the prediction world did not hold as claimed was no release to the
+      predictor.* Its record kept the claim, and a removal beside the release was then held
+      against it and written over the proxy. A spawn with a slot of an entity the record holds
+      now ends the claim whatever the hook found, and so does a tombstone it left out
+      (`a_release_behind_a_claim_the_step_left_out_ends_the_claim`,
+      `a_release_of_an_entity_the_prediction_world_lacks_ends_its_claim`,
+      `a_tombstone_the_step_left_out_ends_the_claim_it_was_of`). The record is what the
+      server's frames state and nothing of what the world made of them.
+    - *A tombstone the step left out ended the record of the claim and nothing kept of it.* It
+      was no fact, so a claim kept at an earlier step, of a region that never left, stood with
+      nothing behind it. The server's entity crosses into a region that has left the client, the
+      client's own crossing has it there, and the region returns, in the step that pops the
+      tombstone, from a document that has the entity. The predictor now makes a fact of such a
+      tombstone, where its record held the entity and the hook told none. It goes as a raised one
+      does. At its own tick, or at an older step's slot that keeps something of the entity, it
+      ends the claimed entity, and the replay goes on through the step whose document places it
+      again; at the step's own slot it ends what is kept and is not compared, since what stands
+      there is the document's. The review's model of random frames met it at 6 seeds of 6,000,
+      and without the fact the rule below fails at 93 of them
+      (`a_tombstone_the_step_left_out_ends_what_is_kept_of_the_entity_in_another_region`,
+      `a_tombstone_left_out_for_a_document_the_step_refused_ends_its_entity`,
+      `a_kept_claim_ends_though_a_correction_takes_the_entity_out_of_its_region_first`).
+    - *What holds of the kept facts is now a rule, and asserted.* Of an entity the server's
+      frames no longer have claimed, the newest fact kept at the tick a frame was compared at or
+      later is its release or its tombstone (`crates/predict/README.md`, "The rule of the kept
+      facts"). The predictor checks it after every frame in a build with debug assertions, so in
+      every test and in both scripts of the closed loop; three fixes in a row had left a stale
+      fact somewhere. As first written the rule had an exception, for a kept fact whose region a
+      later step ended. It was there for the tombstone of the defect above and hid a claim that
+      stood, and with that tombstone a fact the rule holds without it: over the 6,000 seeds of
+      the review's model, and over seeds 0 to 3,999 of both scripts in each world. An assertion
+      and not an error, since what breaks it is a fault of the predictor. It is no proof for a
+      claim whose bytes are no value of their component: the world refuses it at every write, so
+      each later call rolls back to it and the player may be given back an entity the server has
+      taken. Nothing before the world checks more than their length today. That is the receiver's
+      duty, with the packet's other checks (`crates/net-host/README.md`, "The receiver stages a
+      packet whole or not at all"), and `net-wire` builds it.
+    - `crates/net-host/tests/clumps.rs` is that closed loop, kept: the replication model with
+      frames that wait unread and are popped together, over both worlds, with claims, binds,
+      corrections, flapping regions and full frames, in half the runs a prediction world that runs
+      ahead of the server, and in a quarter a server that hands the player an entity in a region
+      it has just opened and takes it back at once. A second script hands one through two regions
+      opened a tick apart and releases it. Of 1,000 seeds over the prediction world 29 are red
+      without the second fix, and none before the model had that lead; 11 without the fourth and
+      one without the fifth, and none before it had those handovers. Of the second script's, two
+      end wrong with the fourth as first written, and 17 are red with the assertion on. Without
+      the sixth 35 of the first script's and 45 of the second's are red by the assertion and none
+      ends wrong: there the replayed step ends the region the claim is kept in, and the entity
+      with it. Of the short runs' seeds five hold the first fix, five the second, four the fourth,
+      one its last clause, two its handling of an earlier step's facts, one of them the sixth too,
+      and one the fifth. No seed of either script holds the third, whose test is its hand case: in
+      a replay the hook ends the proxy at every tombstone but a `Left` one that names the region
+      it stands in, no release is written over what frames behind it did, and a packer that keeps
+      its rules sends that `Left` one only with the region's own leave or before the entity whole,
+      so what stands is gone or right by the end of a run of these scripts. One further seed holds
+      a rule of the model packer and none of the predictor: what changes in a region's asset table
+      waits behind the region's document only while the region is unopened. A full frame opens it
+      with its document in it, and a document of the same tick still on its way is dropped, so a
+      change that waited for that one was never sent. `net-pack`'s packer keeps the rule as it now
+      is.
+  - *The measured inputs it changes (D165).* `lactose-net-api`, `lactose-persist`,
+    `lactose-predict` and `lactose-app`, which every measurement of `lactose-app`,
+    `lactose-app-client` and `lactose-app-headless` builds; `crates/app/tests/spike.rs`, whose
+    relevance message gains the stamp and the mode and whose replays are `spike-net`'s,
+    `prediction-slot`'s and `rollback-seven-ticks`'; and comments in `lactose-sim` and
+    `lactose-net`. A file of any of them taken after this merge is an earlier commit's record
+    only by the owner's ruling.
+  - Rules out: a rule of each hook's own; a hook that hands its caller what it did not apply; a
+    stamp or a log entry for a write of a claim.
+  - What would change it: a game that holds thousands of claims at once, for the gather's read;
+    for the kept facts, one more case of a stale one, which goes to a planner as a question of
+    their design and is not patched.
 
 **D202. Only a push narrows: a SOUR mode after its baseline launches the tests that opened a session in it, a nightly and a named mode launch every test, and a session is a harness test's only way to its configuration** (§8.3, `tools/xtask`, `.github/workflows/nightly.yml`, `CLAUDE.md`, `docs/agents.md`)
 - Why: SOUR launched every test of the harness packages in every configuration. 116 of 1,553 open a

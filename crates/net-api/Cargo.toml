@@ -23,6 +23,9 @@ lactose-reflect.workspace = true
 # `StagedState`, `RegionBundle`, `RegionExport`, `Pass::Gather`, `TimeScale` and the
 # registration surface.
 lactose-sim.workspace = true
+# Entries the replicated world's hook does not apply, at target `net-api` (architecture
+# sections 3 and 19).
+tracing.workspace = true
 
 [dev-dependencies]
 # The SOUR test builds its executor the way a SOUR test does (`ChaosConfig`); a

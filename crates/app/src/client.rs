@@ -1,7 +1,7 @@
 //! The client's prediction world and the timer root's frame around it (architecture
 //! sections 9.2, 9.4 and 11; `crates/predict/README.md`, "The loop `app` writes").
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use lactose_asset::RegionBaseline;
 use lactose_asset_api::{AssetFailure, LoadPriority, PinnedTable, Readiness, VersionTable};
 use lactose_core::{Error, ErrorKind, Result, StableKey, Tick};
-use lactose_ecs::{PresentEventBatch, RegionId, RegionMode, WorldKind};
+use lactose_ecs::{PresentEventBatch, RegionId, RegionMode, World, WorldKind};
 use lactose_input::{PlayerInput, SampleHistory};
 use lactose_net_api::{RegionChange, RegionRelevance, StagedFrame, StagedInbox};
 use lactose_net_host::ClockEstimate;
@@ -59,6 +59,9 @@ struct Core {
     /// The newest staged frame tick whose fold a store lookup failed: no content resync is
     /// made again for a frame at or before it.
     content_failed: Option<Tick>,
+    /// The server's mode of every region the folded frames made relevant, by its document or
+    /// the last `RegionChange::Mode` after it.
+    server_modes: BTreeMap<RegionId, RegionMode>,
     /// The refusals reported since the last `Predictor::resync`, by tick and region: only
     /// these can a rollback's re-simulation repeat, since the ring holds no tick from
     /// before it. Bounded by one frame's refusals, as a frame that reports one resyncs.
@@ -90,9 +93,10 @@ struct Estimate {
 /// Builds the prediction world on join, from the same `game` and `config` as a server:
 /// `WorldKind::Prediction` at `Tick(accepted.tick.0 + lead)`, under `config.regions`, which
 /// must be `RegionControl::Directed`, since the fold decides what the world loads and in
-/// which mode (`Simulated` once a region's table is published, `Frozen` before), with every
-/// registration and setup the server gets plus `lactose_predict::register_types` and the
-/// build check `lactose_predict::check_prediction_reads`, then
+/// which mode (`Simulated` where the server holds the region `Simulated` and its table is
+/// published, `Frozen` otherwise), with every registration and setup the server gets plus
+/// `lactose_predict::register_types` and the build check
+/// `lactose_predict::check_prediction_reads`, then
 /// `Predictor::new(simulation, LocalPlayer { player: accepted.player, entity }, DEFAULT_DEPTH)`,
 /// and a pacer built at `Instant::now()`, whose first tick is due at once. `entity` is the
 /// player's own entity as the server named it: a parameter until `JoinAccepted::entity`
@@ -133,6 +137,7 @@ pub fn build_client(
         estimate: None,
         pending_resync: false,
         content_failed: None,
+        server_modes: BTreeMap::new(),
         reported: BTreeSet::new(),
         history: SampleHistory::new(),
         cooked,
@@ -245,12 +250,15 @@ impl Client {
     ///    `loaded`, `assets` and `modes` entry and inserts `unloaded`; `Relevant` inserts
     ///    `loaded` through `RegionRelevance::to_bundle(baseline, None, table)` with
     ///    `baseline` from `RegionBaseline::lookup` over the store and `table` the message's
-    ///    table through `PinnedTable::pin`, or `None`, its `mode` set to `Simulated` with a
-    ///    table and `Frozen` without one, since the prediction world runs its kernels and
-    ///    steps its bodies only in a `Simulated` region and a region enters it only once
-    ///    its table is published; `Assets` inserts the table pinned and the mode
-    ///    `Simulated`; a `full` frame first clears what earlier due frames folded and puts
-    ///    every region of `World::regions` in `unloaded`). Each lookup follows the request
+    ///    table through `PinnedTable::pin`, or `None`, its `mode` set to the region's mode
+    ///    here: `Simulated` where the message's `mode` is and it carries a table, `Frozen`
+    ///    otherwise, since the prediction world runs its kernels and steps its bodies only
+    ///    in a `Simulated` region, and neither runs over a region the server holds still nor
+    ///    before its table is published; `Assets` inserts the table pinned, and the mode the
+    ///    server's last one allows with a table; `Mode` inserts the mode the new one allows
+    ///    with the table published so far, and is dropped for a region that is not loaded; a
+    ///    `full` frame first clears what earlier due frames folded and puts every region of
+    ///    `World::regions` in `unloaded`). Each lookup follows the request
     ///    that starts its load (`request_newest` of the baseline, `request` of each entry
     ///    of a table), made from a background task. A lookup that answers `Pending` leaves
     ///    the region out of the fold and is no error; one that answers `Failed` leaves it
@@ -474,6 +482,28 @@ impl Client {
     }
 }
 
+/// The prediction world's mode of a region the server holds in `server`: `Simulated` only
+/// where the server simulates it and its table is `published` (architecture section 14: a
+/// region enters `Simulated` only once its set is published), `Frozen` otherwise.
+fn mode_here(server: RegionMode, published: bool) -> RegionMode {
+    if server == RegionMode::Simulated && published {
+        RegionMode::Simulated
+    } else {
+        RegionMode::Frozen
+    }
+}
+
+/// Whether `region` has its table published once the sync point has applied `frame` to
+/// `world`, or `None` if it will not be loaded.
+fn table_published(world: &World, frame: &TickInput, region: RegionId) -> Option<bool> {
+    let assets = frame.assets.contains_key(&region);
+    if let Some(bundle) = frame.loaded.get(&region) {
+        return Some(assets || bundle.assets.is_some());
+    }
+    let stays = !frame.unloaded.contains(&region) && world.region_mode(region).is_some();
+    stays.then(|| assets || world.region_assets(region).is_some())
+}
+
 /// What the fold before a step produced: the step's input, and the newest failing frame's
 /// tick with its error.
 struct Fold {
@@ -517,41 +547,61 @@ impl Core {
             .unwrap_or_default();
         let mut frame = TickInput::default();
         let mut failed = None;
+        // The regions a table or a mode was folded for, whose modes the last of both decide.
+        let mut moded = BTreeSet::new();
         for staged in &due {
             if let Some(scale) = staged.time_scale {
                 frame.time_scale = Some(scale);
             }
             if staged.full {
+                self.server_modes.clear();
                 frame.loaded.clear();
                 frame.assets.clear();
-                frame.modes.clear();
+                moded.clear();
                 frame.unloaded.extend(world.regions());
             }
             for (&region, change) in &staged.regions {
                 match change {
                     RegionChange::Irrelevant => {
+                        self.server_modes.remove(&region);
                         frame.loaded.remove(&region);
                         frame.assets.remove(&region);
-                        frame.modes.remove(&region);
+                        moded.remove(&region);
                         frame.unloaded.insert(region);
                     }
-                    RegionChange::Relevant(relevance) => match self.relevant(relevance) {
-                        Ok(Some(bundle)) => {
-                            frame.loaded.insert(region, bundle);
+                    RegionChange::Relevant(relevance) => {
+                        self.server_modes.insert(region, relevance.mode);
+                        match self.relevant(relevance) {
+                            Ok(Some(bundle)) => {
+                                frame.loaded.insert(region, bundle);
+                            }
+                            Ok(None) => {}
+                            Err(error) => failed = Some((staged.tick, error)),
                         }
-                        Ok(None) => {}
-                        Err(error) => failed = Some((staged.tick, error)),
-                    },
+                    }
                     RegionChange::Assets(table) => match self.pin(table) {
                         Ok(Some(pinned)) => {
                             frame.assets.insert(region, pinned);
-                            frame.modes.insert(region, RegionMode::Simulated);
+                            moded.insert(region);
                         }
                         Ok(None) => {}
                         Err(error) => failed = Some((staged.tick, error)),
                     },
+                    &RegionChange::Mode(server) => {
+                        // Of a region that will not be loaded it is dropped: a later
+                        // document states its own.
+                        if table_published(world, &frame, region).is_some() {
+                            self.server_modes.insert(region, server);
+                            moded.insert(region);
+                        }
+                    }
                 }
             }
+        }
+        for region in moded {
+            let server = self.server_modes.get(&region).copied().unwrap_or(RegionMode::Frozen);
+            let published = table_published(world, &frame, region).unwrap_or(false);
+            frame.modes.insert(region, mode_here(server, published));
         }
         if let Some(scale) = frame.time_scale {
             self.pace(scale);
@@ -571,12 +621,10 @@ impl Core {
         true
     }
 
-    /// A `Relevant` region's bundle over the cooked baseline and its table pinned, loaded
-    /// `Simulated` when the message carries its table and `Frozen` until a later
-    /// `RegionChange::Assets` brings it (architecture section 14: a region enters
-    /// `Simulated` only once its set is published). `to_bundle` gives the replicated
-    /// world's mode; the prediction world runs its kernels and steps its bodies only in a
-    /// `Simulated` region.
+    /// A `Relevant` region's bundle over the cooked baseline and its table pinned, in the
+    /// mode [`mode_here`] gives with the message's own mode and table. `to_bundle` gives the
+    /// replicated world's mode; the prediction world runs its kernels and steps its bodies
+    /// only in a `Simulated` region.
     /// `None` while the store has yet to publish the baseline or the table.
     fn relevant(&self, relevance: &RegionRelevance) -> Result<Option<RegionBundle>> {
         let hash = relevance.baseline_hash;
@@ -597,8 +645,7 @@ impl Core {
             None => None,
         };
         let mut bundle = relevance.to_bundle(baseline, None, table)?;
-        bundle.mode =
-            if bundle.assets.is_some() { RegionMode::Simulated } else { RegionMode::Frozen };
+        bundle.mode = mode_here(relevance.mode, bundle.assets.is_some());
         Ok(Some(bundle))
     }
 
