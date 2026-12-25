@@ -41,7 +41,8 @@ use lactose_xtask::vendor::{self, Repository};
 use lactose_xtask::vulkan;
 use lactose_xtask::workspace::{Workspace, cargo_metadata, load_metadata};
 use lactose_xtask::{
-    Finding, POLICY_FILE, TIER_FILE, boundary, check_groups, features, miri, test_targets, tiers,
+    Finding, POLICY_FILE, TIER_FILE, boundary, build_scripts, check_groups, features, miri,
+    test_targets, tiers,
 };
 
 const USAGE: &str = "\
@@ -52,9 +53,9 @@ cargo xtask <command>
                              them off, the unsafe policy, READMEs, the boundary dependency
                              allowlist, the x86-64-v3 pin, that the nightly Miri
                              entries of each split package run its tests once each, that
-                             each package builds its integration tests as one binary and
-                             is in one check group, and that ci.yml's check job runs
-                             every group on each platform
+                             each package names its build script, builds its integration
+                             tests as one binary and is in one check group, and that
+                             ci.yml's check job runs every group on each platform
   group <name>…              print the cargo arguments (`-p <package>` each) that select the
                              packages of a CI check job's groups, once the groups divide the
                              workspace
@@ -321,6 +322,7 @@ fn check_boundary() -> Checked {
     let mut findings = boundary::check(&context.tiers, &context.policy, &context.workspace, &files);
     findings.extend(miri::check(&context.policy, &context.workspace, &files));
     findings.extend(test_targets::check(&context.policy, &context.workspace, &files));
+    findings.extend(build_scripts::check(&context.workspace, &files));
     findings.extend(check_groups::check(&context.policy, &context.workspace));
     findings.extend(check_groups::check_workflow(&context.policy, &files));
     Ok(findings)
