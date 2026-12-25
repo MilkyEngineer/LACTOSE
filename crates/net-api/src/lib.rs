@@ -67,7 +67,7 @@ pub mod staged;
 pub mod staging;
 pub mod step;
 
-pub use hook::{FrameEntry, ReplicatedHook, Unapplied, UnappliedReason};
+pub use hook::ReplicatedHook;
 use lactose_core::Result;
 use lactose_ecs::World;
 use lactose_sim::{Pass, Registration, Simulation, TypeTable};

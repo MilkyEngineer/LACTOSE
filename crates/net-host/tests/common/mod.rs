@@ -28,9 +28,8 @@ use lactose_ecs::{
 use lactose_input::{PlayerInput, PlayerInputApplier};
 use lactose_math::{Quat, Scalar, Vec3};
 use lactose_net_api::{
-    FrameEntry, GatherState, InterpolationSlot, OverlayPayload, RegionChange, RegionRelevance,
-    RemoteSlot, ReplicatedHook, StagedFrame, StagedInbox, StagedSpawn, StagingFrame, Tombstone,
-    TombstoneCause, Unapplied, UnappliedReason, gather_state,
+    GatherState, InterpolationSlot, OverlayPayload, RegionChange, RegionRelevance, RemoteSlot,
+    StagedFrame, StagedInbox, StagedSpawn, StagingFrame, Tombstone, TombstoneCause, gather_state,
 };
 use lactose_net_host::InterpolationBuffer;
 use lactose_net_host::interest::{ClientInterest, ReadyOutcome, RegionLeft, SendBudget};
@@ -42,12 +41,17 @@ use lactose_net_host::packet::{
     AckField, ConnectionHandles, EntityHandle, PacketRecord, PacketSequence,
 };
 use lactose_net_host::transport::ConnectionId;
-use lactose_predict::{DEFAULT_DEPTH, LocalPlayer, Predictor};
+use lactose_predict::{DEFAULT_DEPTH, LocalPlayer, Predictor, ResyncReason};
 use lactose_reflect::{Reflect, Registry, component};
 use lactose_sim::{
-    AssetFailureEvent, RegionBundle, RegionControl, Registration, Simulation, SimulationBuilder,
-    Stage, TickInput, TimeScale, TypeTable,
+    AssetFailureEvent, LoadFailure, RegionBundle, RegionControl, Registration, Simulation,
+    SimulationBuilder, Stage, TickInput, TimeScale, TypeTable,
 };
+
+#[path = "../../../net-api/tests/common/logged.rs"]
+mod logged;
+
+use logged::{Logged, LoggedHook};
 
 // ---- The game ----
 
@@ -308,7 +312,7 @@ pub fn spawn_entity(world: &mut World, n: u64) {
     }
 }
 
-/// What a client's hook reported of the frames it applied, shared with the harness.
+/// What a client's hook logged of the frames it applied, shared with the harness.
 #[derive(Clone, Default)]
 pub struct Reports {
     pub skipped: Skipped,
@@ -335,7 +339,7 @@ fn client_builder(
 /// One frame entry the replicated world refused: what, for which key, and the error's kind.
 pub type Skipped = Arc<Mutex<Vec<(&'static str, StableKey, ErrorKind)>>>;
 
-/// What the hook reports beside the entries the world refused.
+/// What the hook logs beside the entries the world refused.
 #[derive(Default, Debug)]
 pub struct HookNotes {
     /// Each entry the hook left out because a later frame of the same step changes the
@@ -349,24 +353,16 @@ pub struct HookNotes {
 pub type Notes = Arc<Mutex<HookNotes>>;
 
 impl Reports {
-    fn take(&self, unapplied: Unapplied) {
-        let (what, into) = match unapplied.entry {
-            FrameEntry::Spawn(region) => ("spawn", Some(region)),
-            FrameEntry::Move(region) => ("move", Some(region)),
-            FrameEntry::Removal(_) => ("remove", None),
-            FrameEntry::Row(_) => ("row", None),
-            FrameEntry::Tombstone => ("tombstone", None),
-        };
-        let key = unapplied.key;
+    fn take(&self, logged: Logged) {
         let mut notes = self.notes.lock().expect("never poisoned");
-        match unapplied.reason {
-            UnappliedReason::LeftOut(region) => notes.left_out.push((what, key, region)),
-            UnappliedReason::Refused(error) => {
+        match logged {
+            Logged::LeftOut { what, key, region } => notes.left_out.push((what, key, region)),
+            Logged::Refused { what, key, into, kind } => {
                 notes.refused_into.extend(into.map(|region| (key, region)));
-                self.skipped.lock().expect("never poisoned").push((what, key, error.kind()));
+                self.skipped.lock().expect("never poisoned").push((what, key, kind));
             }
-            UnappliedReason::Unreplicated(component) => {
-                panic!("the model sends {component:?} of {key:?}, which is not replicated")
+            Logged::Unreplicated { what, key } => {
+                panic!("the model sends a {what} of {key:?} with a component not replicated")
             }
         }
     }
@@ -387,7 +383,7 @@ const LOCAL: LocalPlayer = LocalPlayer {
 /// One of a client's two worlds, stepped by the model's `app` with the hook that world
 /// ships with.
 pub enum ClientWorld {
-    /// The replicated world, under `lactose-net-api`'s `ReplicatedHook`, reporting.
+    /// The replicated world, under `lactose-net-api`'s `ReplicatedHook`, its log read.
     Replicated(Box<Simulation>),
     /// The prediction world, under `lactose-predict`'s hook and reconciled after each step.
     Predicted(Box<Predictor>),
@@ -397,7 +393,7 @@ impl ClientWorld {
     pub fn build(kind: WorldKind, start: Tick, layout: LayoutConfig, reports: &Reports) -> Self {
         if kind == WorldKind::Client {
             let reports = reports.clone();
-            let hook = ReplicatedHook::new(move |unapplied| reports.take(unapplied));
+            let hook = LoggedHook::new(move |logged| reports.take(logged));
             let builder = client_builder(kind, types(), start, layout);
             let built = builder.staged_state(Box::new(hook)).build();
             return Self::Replicated(Box::new(built.expect("the replicated world builds")));
@@ -428,11 +424,14 @@ impl ClientWorld {
         }
     }
 
-    fn step(self, executor: &Executor, mut input: TickInput) -> Self {
+    fn step(self, executor: &Executor, mut input: TickInput) -> Stepped {
         match self {
             Self::Replicated(simulation) => {
                 let stepped = executor.block_on(simulation.step(executor, input));
-                Self::Replicated(Box::new(stepped.expect("a client step")))
+                let mut simulation = stepped.expect("a client step");
+                let refused = simulation.lifecycle_mut().take_load_failures();
+                let world = Self::Replicated(Box::new(simulation));
+                Stepped { world, refused, refused_in_replay: Vec::new(), resync: None }
             }
             Self::Predicted(predictor) => {
                 let next = Tick(predictor.tick().0 + 1);
@@ -441,12 +440,28 @@ impl ClientWorld {
                     bundle.mode = RegionMode::Frozen;
                 }
                 let stepped = executor.block_on(predictor.step(executor, input));
-                let run = stepped.expect("a predicted step").reconcile(executor);
-                let (predictor, _) = executor.block_on(run).expect("a reconciliation");
-                Self::Predicted(Box::new(predictor))
+                let mut predictor = stepped.expect("a predicted step");
+                let refused = predictor.simulation_mut().lifecycle_mut().take_load_failures();
+                let run = executor.block_on(predictor.reconcile(executor));
+                let (mut predictor, reconciled) = run.expect("a reconciliation");
+                let lifecycle = predictor.simulation_mut().lifecycle_mut();
+                let refused_in_replay = lifecycle.take_load_failures();
+                let world = Self::Predicted(Box::new(predictor));
+                Stepped { world, refused, refused_in_replay, resync: reconciled.resync }
             }
         }
     }
+}
+
+/// A client world after one step, with what its `app` answers.
+struct Stepped {
+    world: ClientWorld,
+    /// The loads the step refused.
+    refused: Vec<LoadFailure>,
+    /// The loads the step took and the replay of a correction refused.
+    refused_in_replay: Vec<LoadFailure>,
+    /// Why the predictor asks for a full frame, if it does.
+    resync: Option<ResyncReason>,
 }
 
 // ---- The client's `app`: the store, the hold of a full frame, the fold ----
@@ -518,6 +533,13 @@ pub struct ClientApp {
     /// elsewhere as a frame's spawn had placed it: it moved into the region being sent,
     /// and its `Left` tombstone was not applied when the load ran.
     pub held_by_handle: usize,
+    /// Loads a step took and the replay of a correction refused.
+    pub refused_in_replays: usize,
+    /// The tick and region of each refused load since the prediction world's ring last
+    /// restarted: a replay may refuse one again, which asks for nothing more.
+    reported: BTreeSet<(Tick, RegionId)>,
+    /// Full frames the predictor asked for, for a frame older than its ring.
+    pub asked_by_predictor: usize,
     /// Spawns and moves the world refused that named a region whose load was pending.
     pub pending_refusals: usize,
     /// Steps that held a full frame back because one of its regions had not answered.
@@ -546,6 +568,9 @@ impl ClientApp {
             load_failures: 0,
             held_by_document: 0,
             held_by_handle: 0,
+            refused_in_replays: 0,
+            reported: BTreeSet::new(),
+            asked_by_predictor: 0,
             pending_refusals: 0,
             full_holds: 0,
             kept_steps: 0,
@@ -563,6 +588,14 @@ impl ClientApp {
 
     pub fn world(&self) -> &World {
         self.simulation().world()
+    }
+
+    /// How many corrections the prediction world has made; none in the replicated world.
+    pub fn corrections(&self) -> u64 {
+        match self.client.as_ref() {
+            Some(ClientWorld::Predicted(predictor)) => predictor.stats().corrections,
+            _ => 0,
+        }
     }
 
     /// Takes a frame from the network thread.
@@ -697,10 +730,24 @@ impl ClientApp {
             }
             let full = due.iter().any(|frame| frame.full);
 
-            client = client.step(executor, input);
-
+            let stepped = client.step(executor, input);
+            client = stepped.world;
+            match stepped.resync {
+                // What the frame states is lost to the predictor: only a full frame has it.
+                Some(ResyncReason::TooOld { .. }) => {
+                    self.asked_by_predictor += 1;
+                    self.outbox.push(Upward::Resync);
+                }
+                // A question of the client's clock, which the model has not: it runs the
+                // world behind the server on purpose, and the frame is popped when due.
+                Some(ResyncReason::Behind { .. }) | None => {}
+            }
+            if full {
+                self.reported.clear();
+            }
             let mut refused = BTreeSet::new();
-            for failure in client.simulation_mut().lifecycle_mut().take_load_failures() {
+            for failure in stepped.refused {
+                self.reported.insert((failure.tick, failure.region));
                 refused.insert(failure.region);
                 match meets.get(&failure.region) {
                     // No fault of the region's: one resync, and nothing counted against it.
@@ -716,6 +763,13 @@ impl ClientApp {
                         println!("a load refused at {next}: {failure:?}");
                         self.load_failures += 1;
                     }
+                }
+            }
+            for failure in stepped.refused_in_replay {
+                refused.insert(failure.region);
+                if self.reported.insert((failure.tick, failure.region)) {
+                    self.refused_in_replays += 1;
+                    self.outbox.push(Upward::Resync);
                 }
             }
             if full {
@@ -780,7 +834,7 @@ impl LoneClient {
     }
 
     /// What the replicated world's hook left out for a region a later frame of its step
-    /// changed. The prediction world's logs what it leaves out and reports nothing.
+    /// changed. What the prediction world's leaves out is not read.
     pub fn left_out(&self) -> Vec<(&'static str, StableKey, RegionId)> {
         self.app.reports.notes.lock().expect("never poisoned").left_out.clone()
     }
@@ -1999,6 +2053,9 @@ pub struct Replication {
     owes_request: bool,
     /// How many ticks the client's replicated world runs behind the server.
     pub lag: u32,
+    /// How many ticks a client's prediction world runs ahead of the server, less `lag`: what
+    /// a frame states is then of a tick the client ran that long ago.
+    pub lead: u32,
     /// Every frame handed to `app`.
     pub frames: Vec<Arc<StagedFrame>>,
     /// The replicated components of every claimed entity, by server tick.
@@ -2100,6 +2157,7 @@ impl Replication {
             overrun: 0,
             owes_request: false,
             lag: 2,
+            lead: 0,
             frames: Vec::new(),
             history: BTreeMap::new(),
             whole_checks: 0,
@@ -2370,7 +2428,7 @@ impl Replication {
     /// One server tick: the step and its gather into the mirror; the script's changes,
     /// each new region's document cut now; what the server received; the packet; what
     /// the client received; its frames handed to `app`; the client's replicated world
-    /// stepped to `lag` ticks behind; what it sends back.
+    /// stepped to `lag` ticks behind, and `lead` ahead; what it sends back.
     pub fn tick(&mut self, executor: &Executor) {
         let mut server = self.server.take().expect("present between ticks");
         if std::mem::take(&mut self.regather) {
@@ -2578,7 +2636,7 @@ impl Replication {
             }
             self.hand_over();
         }
-        self.step_client(executor, now.saturating_sub(self.lag));
+        self.step_client(executor, (now + self.lead).saturating_sub(self.lag));
     }
 
     /// Sends `upward` to the server on the reliable channel, as a client that is not this

@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use common::*;
 use lactose_asset_api::AssetSet;
 use lactose_bundle::{AuthoredGuid, Baseline, BaselineRow, cooked_net_id};
-use lactose_core::{ComponentKey, StableKey, Tick};
+use lactose_core::{ComponentKey, PlayerId, PredictionKey, StableKey, Tick};
 use lactose_ecs::{Executor, RegionId, WorldKind};
 use lactose_net_api::{RegionChange, StagedFrame, StagedSpawn, Tombstone, TombstoneCause};
 use lactose_reflect::Reflect;
@@ -135,7 +135,10 @@ fn popped_in(
         together.push(frame);
     }
     together.step_to(&executor, 31);
-    assert_eq!(apart.app.load_failures + together.app.load_failures, 0);
+    for app in [&apart.app, &together.app] {
+        assert_eq!((app.load_failures, app.refused_in_replays, app.asked_by_predictor), (0, 0, 0));
+        assert_eq!(*app.reports.skipped.lock().unwrap(), [], "no entry is refused");
+    }
     assert_eq!(
         held(&together),
         held(&apart),
@@ -217,6 +220,32 @@ fn a_frame_before_a_full_frame_of_the_same_step_writes_nothing() {
     });
 }
 
+/// What only the full frame says: no frame of the step names R2, which the full frame's
+/// regions leave out and so unload. The older frame's spawn into it is left out, as one into
+/// a region a frame takes out by name is, and not refused by a world that lacks the region;
+/// and no alias is made for an entity that did not enter.
+#[test]
+fn a_spawn_into_a_region_a_full_frame_of_the_step_drops_is_left_out() {
+    let origin = PredictionKey { player: PlayerId(2), input_tick: Tick(3), ordinal: 1 };
+    let shot = StableKey::Predicted(origin);
+    let build = |client: &LoneClient| {
+        let mut older = StagedFrame::new(Tick(22));
+        let components = vec![data(Position { x: 1, y: 2 })];
+        let spawn = StagedSpawn { origin: Some(origin), region: R2, slot: None, components };
+        older.spawns.insert(net_of(key(77)), spawn);
+        let mut full = StagedFrame::resync(Tick(24));
+        let message = relevance(R1, client.app.baselines.of(R1), Tick(24));
+        full.regions.insert(R1, RegionChange::Relevant(message));
+        vec![older, full]
+    };
+    let setup = |kind| client_with(kind, &[R1, R2]);
+    popped_in_one_step(setup, &build, &[("spawn", shot, R2)], &|client| {
+        assert_eq!(client.world().regions().collect::<Vec<_>>(), [R1]);
+        assert!(!client.world().contains(shot));
+        assert_eq!(client.world().alias(origin), None);
+    });
+}
+
 /// A cooked entity of R1, with the unreplicated `Mover` no spawn carries.
 fn cooked_key() -> StableKey {
     StableKey::Net(cooked_net_id(AuthoredGuid([7; 16]), AuthoredGuid([3; 16]), &[]))
@@ -257,7 +286,7 @@ fn a_row_of_an_earlier_frame_does_not_reach_what_a_later_frame_of_the_step_loade
         older.removed.insert((cooked_key(), Health::KEY));
         vec![older, region_frame(23, R2, false, client), region_frame(24, R1, true, client)]
     };
-    let left_out = [("remove", cooked_key(), R1), ("row", cooked_key(), R1)];
+    let left_out = [("removal", cooked_key(), R1), ("row", cooked_key(), R1)];
     popped_in_one_step(held_in_r2_and_cooked_in_r1, &build, &left_out, &|client| {
         let world = client.world();
         assert_eq!(world.region_of(cooked_key()), Some(R1));

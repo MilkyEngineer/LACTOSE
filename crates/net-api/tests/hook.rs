@@ -226,7 +226,7 @@ fn every_entry_a_later_frame_of_the_step_unmakes_is_left_out() {
         vec![
             ("spawn", predicted, REGION),
             ("move", key(8), REGION),
-            ("remove", cooked(), REGION),
+            ("removal", cooked(), REGION),
             ("row", cooked(), REGION),
             ("tombstone", cooked(), REGION),
         ]

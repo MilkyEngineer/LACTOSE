@@ -3829,8 +3829,7 @@ game's crates, so the first step an engine type needs adds that registration poi
   `ResyncReason::AssetFailure` for a content resync: the spike sends `BehindCatchUp` for
   every resync at milestone 1.
 - The replicated world (`WorldKind::Client`) beside the prediction world: built by
-  `build_client` with `lactose_net_api::ReplicatedHook` as its hook (milestone 4), whose
-  reports `app` logs;
+  `build_client` with `lactose_net_api::ReplicatedHook` as its hook (milestone 4);
   `Client::push` then pushes into both inboxes and `Client::frame` steps both, the
   replicated world first. `build_client` loses its `entity` parameter when
   `JoinAccepted::entity` lands (proposed with D122).

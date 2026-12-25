@@ -1,6 +1,6 @@
 //! What the integration tests share: a game with replicated and unreplicated components
 //! and a server system that writes them, the server and client builds `app` writes, the
-//! crate's client hook with its reports kept, the README's fold, a packer
+//! crate's client hook with what it logs kept, the README's fold, a packer
 //! that turns gathered frames into staged frames for one client that sees everything, and
 //! the helpers.
 
@@ -20,9 +20,8 @@ use lactose_ecs::{
     WorldKind, system,
 };
 use lactose_net_api::{
-    FrameEntry, InterpolationSlot, OverlayPayload, RegionChange, RegionRelevance, RemoteSlot,
-    ReplicatedHook, StagedFrame, StagedInbox, StagedSpawn, StagingFrame, Tombstone, TombstoneCause,
-    Unapplied, UnappliedReason, gather_state,
+    InterpolationSlot, OverlayPayload, RegionChange, RegionRelevance, RemoteSlot, StagedFrame,
+    StagedInbox, StagedSpawn, StagingFrame, Tombstone, TombstoneCause, gather_state,
 };
 use lactose_reflect::{Reflect, Registry, component};
 use lactose_sim::harness::{ChunkCapacity, layout_mode};
@@ -30,6 +29,10 @@ use lactose_sim::{
     RegionControl, Registration, Simulation, SimulationBuilder, Stage, StagedState, TickInput,
     TypeTable,
 };
+
+mod logged;
+
+use logged::{Logged, LoggedHook};
 
 // ---- The game ----
 
@@ -249,13 +252,13 @@ pub type LeftOut = Arc<Mutex<Vec<(&'static str, StableKey, RegionId)>>>;
 /// `slot removed`, `move`, `remove`, `row`, `tombstone` and `tombstone skipped`.
 pub type Paths = Arc<Mutex<BTreeMap<&'static str, usize>>>;
 
-/// The crate's hook with what it reports kept, and a count of the paths each frame takes it
+/// The crate's hook with what it logs kept, and a count of the paths each frame takes it
 /// through, read from the frame and the world before it applies.
 pub struct ClientHook {
     pub skipped: Skipped,
     pub left_out: LeftOut,
     pub paths: Paths,
-    hook: ReplicatedHook,
+    hook: Box<dyn StagedState>,
 }
 
 impl Default for ClientHook {
@@ -263,37 +266,23 @@ impl Default for ClientHook {
         let skipped = Skipped::default();
         let left_out = LeftOut::default();
         let (skips, leaves) = (Arc::clone(&skipped), Arc::clone(&left_out));
-        let hook = ReplicatedHook::new(move |unapplied: Unapplied| {
-            let what = entry_name(unapplied.entry);
-            match unapplied.reason {
-                UnappliedReason::LeftOut(region) => {
-                    leaves.lock().expect("never poisoned").push((what, unapplied.key, region));
+        let hook = LoggedHook::new(move |logged| {
+            let skip = match logged {
+                Logged::LeftOut { what, key, region } => {
+                    leaves.lock().expect("never poisoned").push((what, key, region));
+                    return;
                 }
-                UnappliedReason::Unreplicated(_) => {
-                    let what = match unapplied.entry {
-                        FrameEntry::Row(_) => "unreplicated row",
-                        _ => "unreplicated component",
-                    };
-                    let skip = (what, unapplied.key, ErrorKind::InvalidData);
-                    skips.lock().expect("never poisoned").push(skip);
+                Logged::Unreplicated { what: "row", key } => {
+                    ("unreplicated row", key, ErrorKind::InvalidData)
                 }
-                UnappliedReason::Refused(error) => {
-                    let skip = (what, unapplied.key, error.kind());
-                    skips.lock().expect("never poisoned").push(skip);
+                Logged::Unreplicated { key, .. } => {
+                    ("unreplicated component", key, ErrorKind::InvalidData)
                 }
-            }
+                Logged::Refused { what, key, kind, .. } => (what, key, kind),
+            };
+            skips.lock().expect("never poisoned").push(skip);
         });
-        Self { skipped, left_out, paths: Paths::default(), hook }
-    }
-}
-
-pub fn entry_name(entry: FrameEntry) -> &'static str {
-    match entry {
-        FrameEntry::Spawn(_) => "spawn",
-        FrameEntry::Move(_) => "move",
-        FrameEntry::Removal(_) => "remove",
-        FrameEntry::Row(_) => "row",
-        FrameEntry::Tombstone => "tombstone",
+        Self { skipped, left_out, paths: Paths::default(), hook: Box::new(hook) }
     }
 }
 

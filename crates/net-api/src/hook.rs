@@ -21,63 +21,21 @@ use crate::step::StepChanges;
 /// tombstones, in that order and each ascending by key, as the README states, but for the
 /// entries a later frame of the step unmakes ([`StepChanges`]). It writes replicated
 /// components and [`RemoteSlot`] alone, and applies a move and a tombstone to the one entity
-/// named. An entry that is not applied is reported and the rest of the frame applies; the
-/// hook fails only if the world holds no inbox.
+/// named. An entry that is not applied is logged at target `net-api` and the rest of the
+/// frame applies: at debug one the step unmakes, which is no fault, and at warn one the
+/// world refuses or a component that is not a replicated one. The hook fails only if the
+/// world holds no inbox.
+#[derive(Default, Debug)]
 pub struct ReplicatedHook {
-    report: Box<dyn FnMut(Unapplied) + Send + Sync>,
+    _private: (),
 }
 
 impl ReplicatedHook {
-    /// The hook, handing `report` everything a frame named that it did not apply, as it
-    /// meets it and inside the tick. This crate logs nothing itself, so `report` is where an
-    /// entry is logged: a [`LeftOut`](UnappliedReason::LeftOut) one below warning, any other
-    /// at warning. It is told of the world and cannot reach it, so it decides no state.
-    pub fn new(report: impl FnMut(Unapplied) + Send + Sync + 'static) -> Self {
-        Self { report: Box::new(report) }
+    /// The hook. It keeps nothing between steps.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { _private: () }
     }
-}
-
-/// An entry of a staged frame that [`ReplicatedHook`] did not apply, or a component of a
-/// spawn it applied the rest of.
-#[derive(Debug)]
-pub struct Unapplied {
-    /// The frame's tick.
-    pub tick: Tick,
-    /// The entry.
-    pub entry: FrameEntry,
-    /// The entity it names, by origin key.
-    pub key: StableKey,
-    /// Why it was not applied.
-    pub reason: UnappliedReason,
-}
-
-/// Which entry of a staged frame.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FrameEntry {
-    /// A spawn, in the region it names.
-    Spawn(RegionId),
-    /// A move, into the region it names.
-    Move(RegionId),
-    /// The removal of a component.
-    Removal(ComponentKey),
-    /// A row of a component.
-    Row(ComponentKey),
-    /// A tombstone.
-    Tombstone,
-}
-
-/// Why [`ReplicatedHook`] did not apply an entry.
-#[derive(Debug)]
-pub enum UnappliedReason {
-    /// A later frame of the same step changes the relevance of this region, the one the
-    /// entry names or the one its entity resides in ([`StepChanges`]). No fault: the region
-    /// itself settles the entity.
-    LeftOut(RegionId),
-    /// The frame names this component, which the registry lacks or holds as unreplicated: a
-    /// defect of the sender. The rest of a spawn that carries it applies.
-    Unreplicated(ComponentKey),
-    /// The world refused the entry.
-    Refused(Error),
 }
 
 impl StagedState for ReplicatedHook {
@@ -89,10 +47,19 @@ impl StagedState for ReplicatedHook {
             core::iter::from_fn(|| inbox.pop_through(tick)).collect();
         let changes = StepChanges::of(&frames);
         for (at, frame) in frames.iter().enumerate() {
-            Application { world, frame, at, changes: &changes, report: &mut *self.report }.run();
+            Application { world, frame, at, changes: &changes }.run();
         }
         Ok(())
     }
+}
+
+/// An entry of a frame: what a log calls it, the entity it names, and the region a spawn or
+/// a move names.
+#[derive(Clone, Copy)]
+struct Entry {
+    what: &'static str,
+    key: StableKey,
+    into: Option<RegionId>,
 }
 
 /// One frame being applied, `at` its place among the step's.
@@ -101,42 +68,40 @@ struct Application<'a> {
     frame: &'a StagedFrame,
     at: usize,
     changes: &'a StepChanges,
-    report: &'a mut (dyn FnMut(Unapplied) + Send + Sync),
 }
 
 impl Application<'_> {
     fn run(&mut self) {
         let frame = self.frame;
         for (&net, spawn) in &frame.spawns {
-            let key = spawn.key(net);
-            let entry = FrameEntry::Spawn(spawn.region);
-            if !self.left_out(entry, key, Some(spawn.region)) {
-                let result = self.spawn(key, net, spawn);
-                self.refused(entry, key, result);
+            let entry = Entry { what: "a spawn", key: spawn.key(net), into: Some(spawn.region) };
+            if !self.leaves_out(entry) {
+                let result = self.spawn(entry, net, spawn);
+                self.refused(entry, result);
             }
         }
         for (&key, &region) in &frame.moves {
-            let entry = FrameEntry::Move(region);
-            if !self.left_out(entry, key, Some(region))
+            let entry = Entry { what: "a move", key, into: Some(region) };
+            if !self.leaves_out(entry)
                 && self.world.region_of(key).is_some_and(|resides| resides != region)
             {
                 let result = self.world.move_alone_to_region(key, region);
-                self.refused(entry, key, result);
+                self.refused(entry, result);
             }
         }
         for &(key, component) in &frame.removed {
-            let entry = FrameEntry::Removal(component);
-            if !self.left_out(entry, key, None) && self.world.contains(key) {
+            let entry = Entry { what: "a removal", key, into: None };
+            if !self.leaves_out(entry) && self.world.contains(key) {
                 let result = self.world.remove_erased(key, component).map(drop);
-                self.refused(entry, key, result);
+                self.refused(entry, result);
             }
         }
         // One buffer for every row, since the world takes a component's bytes owned.
         let mut data = ComponentData { component: ComponentKey(0), bytes: Vec::new() };
         for row in frame.rows() {
-            let entry = FrameEntry::Row(row.component);
-            if self.left_out(entry, row.key, None)
-                || !self.replicated(entry, row.key, row.component)
+            let entry = Entry { what: "a row", key: row.key, into: None };
+            if self.leaves_out(entry)
+                || !self.replicated(entry, row.component)
                 || !self.world.contains(row.key)
             {
                 continue;
@@ -145,29 +110,28 @@ impl Application<'_> {
             data.bytes.clear();
             data.bytes.extend_from_slice(row.bytes);
             let result = self.world.insert_erased(row.key, &data).map(drop);
-            self.refused(entry, row.key, result);
+            self.refused(entry, result);
         }
         for (&key, tombstone) in &frame.despawns {
+            let entry = Entry { what: "a tombstone", key, into: None };
             // An entity that left the client's set into the region it resides in here is that
             // region's to settle: its unload is still to come, or a load placed it.
             let settled = tombstone.cause == TombstoneCause::Left
                 && self.world.region_of(key) == Some(tombstone.region);
-            if !self.left_out(FrameEntry::Tombstone, key, None)
-                && !settled
-                && self.world.contains(key)
-            {
+            if !self.leaves_out(entry) && !settled && self.world.contains(key) {
                 let result = self.world.despawn_alone(key);
-                self.refused(FrameEntry::Tombstone, key, result);
+                self.refused(entry, result);
             }
         }
     }
 
-    /// The spawn of `key`: an upsert if it is live, else the entity with its bind and slot.
-    fn spawn(&mut self, key: StableKey, net: NetId, spawn: &StagedSpawn) -> Result<()> {
-        let entry = FrameEntry::Spawn(spawn.region);
+    /// The spawn of `entry`: an upsert if its entity is live, else the entity with its bind
+    /// and slot.
+    fn spawn(&mut self, entry: Entry, net: NetId, spawn: &StagedSpawn) -> Result<()> {
+        let key = entry.key;
         let mut components = Vec::with_capacity(spawn.components.len());
         for data in &spawn.components {
-            if self.replicated(entry, key, data.component) {
+            if self.replicated(entry, data.component) {
                 components.push(data.clone());
             }
         }
@@ -196,34 +160,54 @@ impl Application<'_> {
         }
     }
 
-    /// Whether the step's later frames leave the entry out, reported if so.
-    fn left_out(&mut self, entry: FrameEntry, key: StableKey, into: Option<RegionId>) -> bool {
+    /// Whether a later frame of the step unmakes the entry ([`StepChanges::left_out`]).
+    fn leaves_out(&self, entry: Entry) -> bool {
+        let Entry { what, key, into } = entry;
         let region = self.changes.left_out(self.at, self.world, key, into);
         if let Some(region) = region {
-            self.unapplied(entry, key, UnappliedReason::LeftOut(region));
+            tracing::debug!(
+                target: "net-api",
+                tick = self.frame.tick.0,
+                ?key,
+                ?region,
+                "{what} left out: a later frame of the step changes the region"
+            );
         }
         region.is_some()
     }
 
-    /// Whether `component` is one a frame writes, reported if not.
-    fn replicated(&mut self, entry: FrameEntry, key: StableKey, component: ComponentKey) -> bool {
+    /// Whether `component` is one a frame writes: a registered replicated component. Any
+    /// other is a defect of the sender, and the rest of a spawn that carries it applies.
+    fn replicated(&self, entry: Entry, component: ComponentKey) -> bool {
         let replicated =
             self.world.registry().get(component).is_some_and(|info| {
                 info.role() == TypeRole::Component && info.tracking().replicated
             });
         if !replicated {
-            self.unapplied(entry, key, UnappliedReason::Unreplicated(component));
+            tracing::warn!(
+                target: "net-api",
+                tick = self.frame.tick.0,
+                key = ?entry.key,
+                component = component.0,
+                "{} names a component that is not a registered replicated one: skipped",
+                entry.what
+            );
         }
         replicated
     }
 
-    fn refused(&mut self, entry: FrameEntry, key: StableKey, result: Result<()>) {
+    /// Logs an entry the world refused; the rest of the frame applies.
+    fn refused(&self, entry: Entry, result: Result<()>) {
         if let Err(error) = result {
-            self.unapplied(entry, key, UnappliedReason::Refused(error));
+            tracing::warn!(
+                target: "net-api",
+                tick = self.frame.tick.0,
+                key = ?entry.key,
+                region = entry.into.map(tracing::field::debug),
+                %error,
+                "{} refused: skipped",
+                entry.what
+            );
         }
-    }
-
-    fn unapplied(&mut self, entry: FrameEntry, key: StableKey, reason: UnappliedReason) {
-        (self.report)(Unapplied { tick: self.frame.tick, entry, key, reason });
     }
 }

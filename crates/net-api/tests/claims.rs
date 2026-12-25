@@ -351,6 +351,29 @@ fn a_merge_keeps_the_newer_statement_of_each_entity() {
     assert_eq!((superseded.claims, superseded.binds), (full.claims, full.binds));
 }
 
+/// An entity spawned under a predicted key whose region unloads before the gather: the world
+/// keeps its bind, for the region's reload, and the log says it was spawned; it is not live,
+/// so no bind is stated of it.
+#[test]
+fn no_bind_is_stated_of_an_entity_whose_region_has_unloaded() {
+    let executor = executor(1);
+    let mut server = claims_server(LayoutConfig::default());
+    create_regions(server.world_mut(), &[REGION, OTHER_REGION]);
+    server = passes(&executor, step(&executor, server, TickInput::default()));
+    assert!(take(&mut server).full);
+    spawn_predicted(server.world_mut(), 1, net(901));
+    server = step(&executor, server, TickInput::default());
+    let mut unload = TickInput::default();
+    unload.unloaded.insert(REGION);
+    server = passes(&executor, step(&executor, server, unload));
+    let key = StableKey::Predicted(predicted(1));
+    assert_eq!(server.world().alias(predicted(1)), Some(net(901)), "kept for the reload");
+    let frame = take(&mut server);
+    let spawned = |entry: &LogEntry| matches!(entry.change, StructuralChange::Spawned { key: spawned, .. } if spawned == key);
+    assert!(!frame.full && frame.structural().iter().any(spawned));
+    assert_eq!(frame.binds, Binds::new());
+}
+
 /// A frame that holds a claim alone, or a bind alone, is one a packer must read.
 #[test]
 fn a_claim_or_a_bind_alone_makes_a_frame_that_is_not_empty() {

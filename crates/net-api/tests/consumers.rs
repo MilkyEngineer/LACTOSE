@@ -16,7 +16,7 @@ use lactose_core::{ComponentKey, Error, ErrorKind, PlayerId, Result, StableKey, 
 use lactose_ecs::{RegionId, RegionMode, World, WorldKind};
 use lactose_net_api::{
     RegionChange, RegionRelevance, RemoteSlot, ReplicatedHook, StagedFrame, StagedInbox,
-    StagedSpawn, StagingFrame, UnappliedReason, gather_state,
+    StagedSpawn, StagingFrame, gather_state,
 };
 use lactose_reflect::{Reflect, component, decode};
 use lactose_sim::{RegionExport, Simulation, SimulationBuilder, StagedState, TickInput, TypeTable};
@@ -64,17 +64,9 @@ fn app_build(
 
 // ---- 2. The client's hook: a staged frame into the replicated world ----
 
-/// `app`'s replicated-world hook: the crate's, with its reports logged. The sketch has no
-/// logger.
+/// `app`'s replicated-world hook: the crate's, which logs what it does not apply.
 fn client_hook() -> Box<dyn StagedState> {
-    Box::new(ReplicatedHook::new(|unapplied| match &unapplied.reason {
-        UnappliedReason::LeftOut(region) => {
-            let _debug = (unapplied.entry, unapplied.key, region);
-        }
-        reason => {
-            let _warn = (unapplied.tick, unapplied.entry, unapplied.key, reason);
-        }
-    }))
+    Box::new(ReplicatedHook::new())
 }
 
 /// One frame entry that failed: logged and skipped, never the hook's error, since the
