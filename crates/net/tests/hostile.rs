@@ -3,16 +3,20 @@
 //! input makes one panic, and none makes it ask for more memory than its cap, which the
 //! tagged global allocator this binary installs counts. The crates that parse forbid
 //! `unsafe`, so a read past the input is a panic; and what a parser accepts encodes to the
-//! input again, so nothing came from anywhere else and a value has one encoding.
+//! input again, so nothing came from anywhere else and a value has one encoding. That last
+//! is the encoder's own opinion, so every input of the wire is also given to a second reader
+//! written from the text (`common::reader`): the two accept the same inputs as the same
+//! values, and refuse the same.
 //!
 //! [`attack`] is the harness: a parser is one call of it, with the inputs it accepts, its
-//! cap, and what must hold of an input that parsed. Every input a parser ever failed on is
-//! a line of `hostile_corpus.txt`, which each call replays first, and a failure prints the
-//! line to add. The two ends of the reliable channel, which keep state from one datagram to
-//! the next, are attacked beside a model of what they hold.
+//! cap, and what must hold of what it answers. Every input a parser ever failed on is a line
+//! of `hostile_corpus.txt`, which each call replays first, and a failure prints the line to
+//! add. The two ends of the reliable channel, which keep state from one datagram to the
+//! next, are attacked beside a model of what they hold.
 //!
-//! `LACTOSE_HOSTILE_DATAGRAMS` sets another number than [`DATAGRAMS`]: the nightly
-//! workflow's is larger, and its first inputs are the ones every run has.
+//! `LACTOSE_HOSTILE_DATAGRAMS` sets another number than [`DATAGRAMS`], and
+//! `LACTOSE_HOSTILE_SEED` other inputs than those every run has: the nightly workflow gives
+//! a larger number, and the number of its run as the seed. A failure prints the seed.
 //!
 //! The allocator's counters are the whole process's, so each test here runs alone in one:
 //! nextest gives it that, and `cargo test` only with `--test-threads=1`.
@@ -27,28 +31,40 @@
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lactose_core::{AllocTag, ErrorKind, Result, TaggedAlloc, xxh64};
+use lactose_bundle::ComponentData;
+use lactose_core::{
+    AllocTag, ComponentKey, ErrorKind, NetId, PlayerId, PredictionKey, Result, TaggedAlloc, Tick,
+    xxh64,
+};
+use lactose_ecs::{RegionId, RegionMode};
 use lactose_net::channel::{ChannelReceiver, ChannelSender, Direction};
 use lactose_net::transport::{UdpPacket, UdpRefusal};
 use lactose_net::wire::{
-    ClientMessage, Compressor, Fragment, FromClient, FromServer, InputDatagram, Receipt,
-    encode_end, encode_fragment, encode_input, encode_receipt, expand, parse_from_client,
+    ClientMessage, Compressor, Fragment, FromClient, FromServer, FullFrame, InputDatagram, Receipt,
+    ReceiptEntry, ServerMessage, WireSpawn, encode_end, encode_fragment, encode_input,
+    encode_receipt, expand, parse_from_client,
 };
+use lactose_net_api::{OverlayPayload, RegionRelevance};
 use lactose_net_host::Handshake;
 use lactose_net_host::message::{EndReason, MessageSequence};
+use lactose_net_host::packet::EntityHandle;
 use lactose_net_host::transport::MAX_DATAGRAM_BYTES;
 use lactose_net_host::wire::{
     COOKIE_BYTES, FRAGMENT_PAYLOAD_BYTES, MAX_CREDENTIAL_BYTES, MAX_EXPANDED_MESSAGE_BYTES,
     MAX_FRAGMENTS_PER_MESSAGE, MAX_MESSAGE_BYTES, MAX_MESSAGES_IN_FLIGHT, MAX_REASSEMBLY_BYTES,
     SUBSTITUTED_WINDOW_TICKS, TRANSPORT_HEADROOM_BYTES,
 };
+use lactose_reflect::Reflect;
+use lactose_sim::TimeScale;
 
-use common::{Draws, schema};
+use common::{Clip, Draws, Marked, reader, schema};
 
 #[global_allocator]
 static ALLOCATOR: TaggedAlloc = TaggedAlloc::system();
@@ -59,6 +75,14 @@ const DATAGRAMS: usize = 400_000;
 fn datagrams() -> usize {
     std::env::var("LACTOSE_HOSTILE_DATAGRAMS")
         .map_or(DATAGRAMS, |count| count.parse().expect("a number of datagrams"))
+}
+
+/// Draws from a test's own seed, below 256, and the run's, so that no two runs share one.
+fn drawn(own: u64) -> Draws {
+    let run = std::env::var("LACTOSE_HOSTILE_SEED")
+        .map_or(0, |seed| seed.parse::<u64>().expect("a number for a seed"));
+    println!("LACTOSE_HOSTILE_SEED={run}");
+    Draws::new(own + (run << 8))
 }
 
 /// A parser's name and an input it once failed on, in hexadecimal, a line.
@@ -152,16 +176,30 @@ fn corpus(name: &str) -> impl Iterator<Item = Vec<u8>> {
     })
 }
 
-/// Gives the parser `name` its lines of the corpus and [`datagrams`] inputs, each one of
-/// `valid` changed one to four times, and answers how many of them it accepted. Panics with
-/// the input for one that makes `parse` panic or ask for more bytes than `cap` says of an
-/// input of its length, or that `holds` fails for: what is true of an input that parsed.
+/// A valid input that one bit parts from one a parser must refuse, by a check that changes
+/// at random do not reach: the input, the byte, and the bit in it.
+type Near = (Vec<u8>, usize, u8);
+
+/// The near input that is `valid` and has its `bit` in the first byte of `field`, which
+/// `valid` holds once.
+fn near(valid: Vec<u8>, field: &[u8], bit: u8) -> Near {
+    let starts = (0..valid.len()).filter(|&at| valid[at..].starts_with(field));
+    let starts: Vec<_> = starts.collect();
+    assert_eq!(starts.len(), 1, "{field:02x?}");
+    (valid, starts[0], bit)
+}
+
+/// Gives the parser `name` its lines of the corpus, each input of `nearly` as it is and with
+/// its bit changed, and [`datagrams`] inputs, each one of `valid` changed one to four times;
+/// answers how many of the last it accepted. Panics with the input for one that makes
+/// `parse` panic or ask for more bytes than `cap` says of an input of its length, or that
+/// `holds` fails for, which is given what `parse` made of it: `None` is a refusal.
 fn attack<R>(
     (name, seed): (&str, u64),
-    valid: &[Vec<u8>],
+    (valid, nearly): (&[Vec<u8>], &[Near]),
     cap: impl Fn(usize) -> usize,
     parse: impl Fn(&[u8]) -> Result<R>,
-    holds: impl Fn(&[u8], R),
+    holds: impl Fn(&[u8], Option<R>),
 ) -> usize {
     assert!(PARSERS.contains(&name));
     let attempt = |input: &[u8]| {
@@ -172,7 +210,9 @@ fn attack<R>(
             let bytes = asked() - before;
             drop(scope);
             assert!(bytes <= cap(input.len()) as u64, "{bytes} bytes for {}", input.len());
-            parsed.map(|parsed| holds(input, parsed)).is_ok()
+            let accepted = parsed.is_ok();
+            holds(input, parsed.ok());
+            accepted
         }));
         result.unwrap_or_else(|_| {
             let mut hex = String::new();
@@ -186,7 +226,13 @@ fn attack<R>(
     corpus(name).for_each(|input| {
         attempt(&input);
     });
-    let mut draws = Draws::new(seed);
+    for (input, at, bit) in nearly {
+        let mut input = input.clone();
+        assert!(attempt(&input), "a valid one is refused");
+        input[*at] ^= bit;
+        assert!(!attempt(&input), "bit {bit:#04x} of byte {at} makes no refusal");
+    }
+    let mut draws = drawn(seed);
     let mut accepted = 0;
     for _ in 0..datagrams() {
         let mut input = valid[draws.below(valid.len())].clone();
@@ -218,7 +264,7 @@ fn every_line_of_the_corpus_is_some_parsers() {
 // ---- The transport ----
 
 fn transport_datagrams(seed: u64) -> Vec<Vec<u8>> {
-    let mut draws = Draws::new(seed);
+    let mut draws = drawn(seed);
     let (nonce, token) = (draws.word(), draws.word());
     let mut drawn = |len| draws.bytes(len);
     let handshake = drawn(Handshake::ENCODED_LEN).try_into().expect("as many as asked");
@@ -257,8 +303,8 @@ fn no_datagram_breaks_the_transports_parser() {
     let parse = |bytes: &[u8]| UdpPacket::parse(bytes).map(|_| ());
     let nothing = |_| 0;
     let accepted =
-        attack(("transport", 41), &transport_datagrams(40), nothing, parse, |bytes, ()| {
-            let packet = UdpPacket::parse(bytes).expect("it parsed before");
+        attack(("transport", 41), (&transport_datagrams(40), &[]), nothing, parse, |bytes, _| {
+            let Ok(packet) = UdpPacket::parse(bytes) else { return };
             assert!(bytes.len() <= MAX_DATAGRAM_BYTES + TRANSPORT_HEADROOM_BYTES);
             // What `encode` would refuse it refuses through the parser, so the bounds are stated
             // here again.
@@ -326,7 +372,7 @@ fn datagrams_of_the_channel(draws: &mut Draws, fragments: usize) -> Vec<Vec<u8>>
 
 #[test]
 fn no_datagram_breaks_a_clients_parser() {
-    let (schema, mut draws) = (schema(), Draws::new(42));
+    let (schema, mut draws) = (schema(), drawn(42));
     let mut valid = datagrams_of_the_channel(&mut draws, MAX_FRAGMENTS_PER_MESSAGE);
     for round in 0..200 {
         let state = draws.state(1 + round % 3);
@@ -334,11 +380,29 @@ fn no_datagram_breaks_a_clients_parser() {
         let receipt = draws.receipt(1);
         valid.push(encoded(|out| encode_receipt(&receipt, out)));
     }
+    // Two spawns of one origin, and two of one network ID.
+    let mut pair = |nets: [u64; 2], ordinals: [u32; 2]| {
+        let mut state = draws.state(0);
+        for (index, (net, ordinal)) in (1..).zip(nets.into_iter().zip(ordinals)) {
+            let key = PredictionKey { player: PlayerId(3), input_tick: Tick(4), ordinal };
+            state.spawns.push(WireSpawn { origin: Some(key), ..spawn(index, net) });
+        }
+        encoded(|out| schema.encode_state(&state, out))
+    };
+    let (net, ordinal) = (0xc1c2_c3c4_c5c6_c7c8_u64, 0xb1b2_b3b4_u32);
+    let nearly = [
+        near(pair([1, 2], [ordinal, ordinal + 1]), &(ordinal + 1).to_le_bytes(), 1),
+        near(pair([net, net + 1], [1, 2]), &(net + 1).to_le_bytes(), 1),
+    ];
+    valid.extend(nearly.iter().map(|(input, ..)| input.clone()));
     let cap = |len: usize| ASKED_FOR_TICKS + ASKED_PER_BYTE * len.min(MAX_DATAGRAM_BYTES);
     let parse = |bytes: &[u8]| schema.parse_from_server(bytes).map(|_| ());
-    let accepted = attack(("from_server", 43), &valid, cap, parse, |bytes, ()| {
+    let accepted = attack(("from_server", 43), (&valid, &nearly), cap, parse, |bytes, _| {
+        let parsed = schema.parse_from_server(bytes).ok();
+        assert_eq!(parsed, reader::from_server(bytes), "what the text says");
+        let Some(parsed) = parsed else { return };
         assert!(bytes.len() <= MAX_DATAGRAM_BYTES);
-        let again = encoded(|out| match schema.parse_from_server(bytes)? {
+        let again = encoded(|out| match parsed {
             FromServer::State(state) => {
                 assert_eq!(schema.state_len(&state).expect("it parsed"), bytes.len());
                 schema.encode_state(&state, out)
@@ -358,9 +422,21 @@ fn no_datagram_breaks_a_clients_parser() {
     some(accepted);
 }
 
+/// An unclaimed spawn of no components, for the near inputs.
+fn spawn(index: u16, net: u64) -> WireSpawn {
+    WireSpawn {
+        handle: EntityHandle { index, generation: 1 },
+        net: NetId::from_bits(net).expect("not zero"),
+        origin: None,
+        region: RegionId(1),
+        claimed: false,
+        components: Vec::new(),
+    }
+}
+
 #[test]
 fn no_datagram_breaks_a_servers_parser() {
-    let mut draws = Draws::new(44);
+    let mut draws = drawn(44);
     let mut valid = datagrams_of_the_channel(&mut draws, 1);
     for _ in 0..200 {
         let input: InputDatagram = draws.input();
@@ -368,11 +444,25 @@ fn no_datagram_breaks_a_servers_parser() {
         let receipt = draws.receipt(300);
         valid.push(encoded(|out| encode_receipt(&receipt, out)));
     }
+    // Two messages of 1,757 fragments, as many as a receiver may hold; the bitmap of the
+    // second has room for the two more that the bit adds.
+    let entry = |message, count: u16| {
+        let mut held = vec![0; usize::from(count).div_ceil(8)];
+        held[0] = 1;
+        ReceiptEntry { message: MessageSequence(message), count, held }
+    };
+    let partial = vec![entry(0, 1024), entry(1, 733)];
+    let receipt = Receipt { next: MessageSequence(0), partial };
+    let nearly = [near(encoded(|out| encode_receipt(&receipt, out)), &733_u16.to_le_bytes(), 0b10)];
+    valid.extend(nearly.iter().map(|(input, ..)| input.clone()));
     let cap = |len: usize| ASKED_PER_BYTE * len.min(MAX_DATAGRAM_BYTES);
     let parse = |bytes: &[u8]| parse_from_client(bytes).map(|_| ());
-    let accepted = attack(("from_client", 45), &valid, cap, parse, |bytes, ()| {
+    let accepted = attack(("from_client", 45), (&valid, &nearly), cap, parse, |bytes, _| {
+        let parsed = parse_from_client(bytes).ok();
+        assert_eq!(parsed, reader::from_client(bytes), "what the text says");
+        let Some(parsed) = parsed else { return };
         assert!(bytes.len() <= MAX_DATAGRAM_BYTES);
-        let again = encoded(|out| match parse_from_client(bytes)? {
+        let again = encoded(|out| match parsed {
             FromClient::Input(input) => encode_input(&input, out),
             FromClient::Fragment(fragment) => {
                 assert_eq!(fragment.piece.as_ptr_range().end, bytes.as_ptr_range().end);
@@ -400,22 +490,68 @@ fn server_messages(draws: &mut Draws, rounds: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// A full frame of 4,096 spawns, as many as one may have, and of a resource of 64 bytes.
+/// When the resource's length reads zero, its bytes are the fields behind a resource and a
+/// spawn more, whose last value ends with the frame's own fields before its spawns.
+fn a_spawn_from_too_many() -> Near {
+    let component = ComponentKey(0xd1d2_d3d4_d5d6_d7d8);
+    #[rustfmt::skip]
+    let bytes = [
+        &[2, 0][..], &1_u64.to_le_bytes(), &2_u64.to_le_bytes(), // Transient resources.
+        &[0], &4097_u16.to_le_bytes(), // No table; the spawns.
+        // The first: handle, network ID, region, flags, and two components, the second of
+        // which has eight bytes, five of them the frame's.
+        &[0, 0, 1, 0], &0xffff_u64.to_le_bytes(), &1_u64.to_le_bytes(), &[0], &[2],
+        &Marked::KEY.0.to_le_bytes(), &[0],
+        &Clip::KEY.0.to_le_bytes(), &[0], &[0; 3],
+    ].concat();
+    assert_eq!(bytes.len(), 64);
+    let relevance = RegionRelevance {
+        region: RegionId(1),
+        stamp: Tick(9),
+        mode: RegionMode::Simulated,
+        seed: 0,
+        baseline_hash: 0,
+        overlay: OverlayPayload::Cooked,
+        resources: vec![ComponentData { component, bytes }],
+        transient_resources: Vec::new(),
+        assets: None,
+    };
+    let frame = ServerMessage::Full(FullFrame {
+        tick: Tick(9),
+        epoch: 0,
+        time_scale: TimeScale { thousandths: 1000 },
+        applied_input: Tick(9),
+        regions: vec![Arc::new(relevance)],
+        spawns: (1..=4096).map(|index| spawn(index, index.into())).collect(),
+        statements: Vec::new(),
+    });
+    let frame = encoded(|out| schema().encode_message(&frame, out));
+    let length = [&component.0.to_le_bytes()[..], &64_u16.to_le_bytes()].concat();
+    let (frame, at, bit) = near(frame, &length, 64);
+    (frame, at + size_of_val(&component.0), bit)
+}
+
 #[test]
 fn no_message_breaks_a_clients_parser() {
     let schema = schema();
-    let valid = server_messages(&mut Draws::new(46), 30);
+    let valid = server_messages(&mut drawn(46), 30);
     let cap = |len| ASKED_PER_BYTE * len;
     let parse = |bytes: &[u8]| schema.parse_message(bytes);
-    let accepted = attack(("server_message", 47), &valid, cap, parse, |bytes, message| {
-        let again = encoded(|out| schema.encode_message(&message, out));
-        assert_eq!(again, bytes, "one message has one byte form");
-    });
+    let nearly = [a_spawn_from_too_many()];
+    let accepted =
+        attack(("server_message", 47), (&valid, &nearly), cap, parse, |bytes, message| {
+            assert_eq!(message, reader::server_message(bytes), "what the text says");
+            let Some(message) = message else { return };
+            let again = encoded(|out| schema.encode_message(&message, out));
+            assert_eq!(again, bytes, "one message has one byte form");
+        });
     some(accepted);
 }
 
 #[test]
 fn no_message_breaks_a_servers_parser() {
-    let mut draws = Draws::new(48);
+    let mut draws = drawn(48);
     let kinds = (0..20).flat_map(|_| 0..Draws::CLIENT_MESSAGES);
     let valid: Vec<_> = kinds
         .map(|which| {
@@ -426,10 +562,12 @@ fn no_message_breaks_a_servers_parser() {
         .collect();
     let accepted = attack(
         ("client_message", 49),
-        &valid,
+        (&valid, &[]),
         |_| 0,
         ClientMessage::parse,
         |bytes, message| {
+            assert_eq!(message, reader::client_message(bytes), "what the text says");
+            let Some(message) = message else { return };
             let mut again = Vec::new();
             message.encode(&mut again);
             assert_eq!(again, bytes, "one message has one byte form");
@@ -439,19 +577,26 @@ fn no_message_breaks_a_servers_parser() {
 }
 
 /// What a client was sent under the name of a frame: it asks for no more than a message
-/// expands to, and what comes out goes to the parser of messages as it does in a client.
+/// expands to, a frame nobody changed is the message it was made of, and what comes out goes
+/// to the parser of messages as it does in a client.
 #[test]
 fn no_frame_breaks_what_expands_it() {
     let (schema, mut compressor) = (schema(), Compressor::new().expect("a context"));
-    let messages = server_messages(&mut Draws::new(50), 6);
+    let mut messages = server_messages(&mut drawn(50), 6);
+    for len in [300_000, MAX_EXPANDED_MESSAGE_BYTES] {
+        messages.push((0..len).map(|at| (at % 251) as u8).collect());
+    }
     let valid: Vec<_> = messages
         .iter()
-        .chain([&vec![0; 300_000], &vec![0; MAX_EXPANDED_MESSAGE_BYTES]])
         .map(|message| compressor.compress(message).expect("a frame").to_vec())
         .collect();
     let cap = |_| MAX_EXPANDED_MESSAGE_BYTES;
-    let accepted = attack(("frame", 51), &valid, cap, expand, |_, message| {
+    let accepted = attack(("frame", 51), (&valid, &[]), cap, expand, |bytes, message| {
+        let Some(message) = message else { return };
         assert!(message.len() <= MAX_EXPANDED_MESSAGE_BYTES);
+        if let Some(at) = valid.iter().position(|frame| frame == bytes) {
+            assert!(message == messages[at], "not the message it was made of");
+        }
         // Refused or not.
         drop(schema.parse_message(&message));
     });
@@ -484,21 +629,25 @@ fn a_frame_is_given_room_for_what_it_states_and_never_past_the_cap() {
 // ---- The ends of the channel ----
 
 /// Fragments for a receiver, half of them wrong in one field, beside a model that says
-/// which it must refuse and what it then holds. The receiver holds no more memory than its
-/// cap and what a window of messages takes to describe.
+/// which it must refuse and what it then holds, to the byte: of two fragments of one place
+/// the first counts. The receiver holds no more memory than its cap and what a window of
+/// messages takes to describe.
 #[test]
 fn no_fragment_breaks_the_reassembly() {
     /// Each message's bitmap and its place in the window.
     const DESCRIBED: usize = MAX_MESSAGES_IN_FLIGHT * 256;
+    /// A message's count, and of each fragment held which cut of the pattern it was.
+    type Held = Option<(usize, BTreeMap<usize, Range<usize>>)>;
     let now = Instant::now();
-    let mut draws = Draws::new(52);
-    let piece = [9; FRAGMENT_PAYLOAD_BYTES + 1];
+    let mut draws = drawn(52);
+    // Every piece is cut from here, at a place of its own.
+    let pattern = draws.bytes(8 * FRAGMENT_PAYLOAD_BYTES);
     let _scope = AllocTag::Tools.scope();
     let mut receiver = ChannelReceiver::new(Direction::ToClient);
     let empty = ALLOCATOR.stats(AllocTag::Tools).live_bytes;
     let mut most = 0;
-    // For each message from `next` on, its count and the fragments held.
-    let mut held: Vec<Option<(usize, BTreeSet<usize>)>> = vec![None; MAX_MESSAGES_IN_FLIGHT];
+    // For each message from `next` on.
+    let mut held: Vec<Held> = vec![None; MAX_MESSAGES_IN_FLIGHT];
     let (mut next, mut refused, mut taken) = (65_000_u16, 0, 0);
     for sequence in 0..next {
         let message = MessageSequence(sequence);
@@ -521,7 +670,7 @@ fn no_fragment_breaks_the_reassembly() {
             0 => 1 + (usize::from(message) * 37) % MAX_FRAGMENTS_PER_MESSAGE,
             other => other.div_ceil(3),
         };
-        let lacked = |held: &BTreeSet<usize>| (0..count).find(|index| !held.contains(index));
+        let lacked = |held: &BTreeMap<usize, _>| (0..count).find(|at| !held.contains_key(at));
         let index = match &held[ahead] {
             Some((_, held)) if ahead == 0 => lacked(held).unwrap_or(0),
             _ => draws.below(count),
@@ -532,16 +681,17 @@ fn no_fragment_breaks_the_reassembly() {
             0 => message = boundary(&mut draws) as u16,
             1 => index = usize::from(boundary(&mut draws) as u16),
             2 => count = usize::from(boundary(&mut draws) as u16),
-            3 => len = draws.below(piece.len() + 1),
+            3 => len = draws.below(FRAGMENT_PAYLOAD_BYTES + 2),
             4 => message = next.wrapping_sub(1 + draws.below(40) as u16),
             5 => message = next.wrapping_add(32 + draws.below(40) as u16),
             _ => {}
         }
+        let from = draws.below(pattern.len() - len);
         let fragment = Fragment {
             message: MessageSequence(message),
             index: index as u16,
             count: count as u16,
-            piece: &piece[..len],
+            piece: &pattern[from..from + len],
         };
         let at = usize::from(message.wrapping_sub(next));
         let total: usize = held.iter().flatten().map(|(count, _)| count).sum();
@@ -561,14 +711,17 @@ fn no_fragment_breaks_the_reassembly() {
         assert_eq!(answer.is_ok(), expected, "step {step}: {fragment:?}, {total} held");
         refused += usize::from(!expected);
         if let Some(held) = held.get_mut(at).filter(|_| expected) {
-            held.get_or_insert((count, BTreeSet::new())).1.insert(index);
+            let (_, held) = held.get_or_insert((count, BTreeMap::new()));
+            held.entry(index).or_insert(from..from + len);
         }
-        let whole = |held: &Option<(usize, BTreeSet<usize>)>| {
-            held.as_ref().is_some_and(|(count, held)| held.len() == *count)
-        };
         if draws.below(8) == 0 {
-            assert_eq!(receiver.take().is_some(), whole(&held[0]), "step {step}");
-            if whole(&held[0]) {
+            let whole = held[0].as_ref().filter(|(count, held)| held.len() == *count);
+            let message = receiver.take();
+            assert_eq!(message.is_some(), whole.is_some(), "step {step}");
+            if let (Some((sequence, message)), Some((_, cuts))) = (message, whole) {
+                assert_eq!(sequence, MessageSequence(next), "step {step}");
+                let sent: Vec<_> = cuts.values().map(|cut| &pattern[cut.clone()]).collect();
+                assert!(message == sent.concat(), "step {step}: other bytes than came first");
                 held.remove(0);
                 held.push(None);
                 next = next.wrapping_add(1);
@@ -605,7 +758,7 @@ fn no_fragment_breaks_the_reassembly() {
 #[test]
 fn no_receipt_breaks_the_sender() {
     let began = Instant::now();
-    let mut draws = Draws::new(53);
+    let mut draws = drawn(53);
     let mut sender = ChannelSender::new(Direction::ToClient);
     let mut receiver = ChannelReceiver::new(Direction::ToClient);
     let (schema, mut now) = (schema(), Duration::ZERO);

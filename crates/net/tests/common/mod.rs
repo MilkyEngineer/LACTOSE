@@ -1,8 +1,10 @@
 //! What the wire's tests share: a registry with a component of each shape the wire tells
-//! apart, and every datagram and message of the wire drawn from a seed, valid as
-//! `lactose_net_host::wire` states it.
+//! apart, every datagram and message of the wire drawn from a seed, valid as
+//! `lactose_net_host::wire` states it, and a second reader of them all ([`reader`]).
 
 #![allow(dead_code, reason = "each test binary uses part of the shared module")]
+
+pub mod reader;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -218,8 +220,8 @@ impl Draws {
         }
     }
 
-    /// A value of `component`: for the one that holds the transform, either form.
-    pub fn component(&mut self, component: ComponentKey) -> WireComponent {
+    /// A value of `component`: for the one that holds the transform, in the form asked for.
+    pub fn component(&mut self, component: ComponentKey, quantised: bool) -> WireComponent {
         let body = |mut bytes: Vec<u8>, alert| {
             // `alert`, the padding after it and the padding at the end.
             bytes[4..8].copy_from_slice(&[u8::from(alert), 0, 0, 0]);
@@ -228,7 +230,7 @@ impl Draws {
             bytes
         };
         let alert = self.flip();
-        let value = if component == Body::KEY && self.flip() {
+        let value = if component == Body::KEY && quantised {
             WireValue::Quantised {
                 position: QuantisedPosition {
                     x: self.word() as i32,
@@ -264,14 +266,16 @@ impl Draws {
         let handles = self.handles(most);
         let spawn = |handle| {
             let origin = self.flip().then(|| self.origin());
-            let keys = self.set(4, Self::replicated);
+            let (keys, claimed) = (self.set(4, Self::replicated), self.flip());
+            let component = |key| self.component(key, !claimed);
+            let components = keys.into_iter().map(component).collect();
             WireSpawn {
                 handle,
                 net: self.net(),
                 origin,
                 region: self.region(),
-                claimed: self.flip(),
-                components: keys.into_iter().map(|key| self.component(key)).collect(),
+                claimed,
+                components,
             }
         };
         handles.into_iter().map(spawn).collect()
@@ -304,10 +308,10 @@ impl Draws {
             let named = |(at, key): (usize, ComponentKey)| Some((*handles.get(at)?, key));
             pairs.into_iter().filter_map(named).collect::<Vec<_>>()
         };
-        let row = |draws: &mut Self, (handle, key)| WireRow {
-            handle,
-            component: draws.component(key),
-            tick: draws.tick(),
+        // No row states whether its entity is claimed, so either form is one.
+        let row = |draws: &mut Self, (handle, key)| {
+            let quantised = draws.flip();
+            WireRow { handle, component: draws.component(key, quantised), tick: draws.tick() }
         };
         let header = self.header();
         StateDatagram {

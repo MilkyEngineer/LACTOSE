@@ -375,9 +375,9 @@ impl PlayerInput {
     /// The value whose image `bytes` is: exactly [`SAMPLE_SIZE`] bytes, read through the
     /// component's `CheckedBitPattern` ([`lactose_reflect::decode`]) and then
     /// [`validate`](Self::validate)d. Fails with `InvalidData` otherwise. `net` must run it
-    /// on every received sample and treat a failure as a lost sample (substitute), so that
-    /// a malformed image never reaches a frame; the applier runs it again and drops what
-    /// fails, and the tick runs.
+    /// on every received sample and drop the datagram that holds one that fails, whole, so
+    /// that its ticks are lost samples (substitute) and a malformed image never reaches a
+    /// frame; the applier runs it again and drops what fails, and the tick runs.
     pub fn from_sample_bytes(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != SAMPLE_SIZE {
             return Err(invalid(format!(

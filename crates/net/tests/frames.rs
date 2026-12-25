@@ -184,6 +184,16 @@ fn a_frame_that_lies_or_is_not_one_frame_is_refused() {
         frame[4] |= 1 << bit;
         refused(&frame, "a bit of the descriptor a server never sets");
     }
+    // The bits alone shift every field after them. With the ID they announce written as
+    // zero, which names no dictionary, zstd expands the frame: the refusal is this crate's.
+    for (bits, len) in [(1, 1), (2, 2), (3, 4)] {
+        let (mut named, at) = (frame.to_vec(), size_at(&frame));
+        named[4] |= bits;
+        named.splice(at..at, vec![0; len]);
+        let expanded = zstd::bulk::decompress(&named, message.len()).expect("one of zstd's");
+        assert!(expanded == message);
+        refused(&named, "a dictionary's ID of zero");
+    }
 }
 
 /// A frame of a few bytes that expands to the cap is a frame like any other, and one that

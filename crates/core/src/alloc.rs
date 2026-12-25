@@ -131,7 +131,7 @@ pub struct TagStats {
     pub total_allocations: u64,
     /// Bytes ever asked for, as requested by callers: each allocation's size and each
     /// `realloc`'s growth. A free and a shrink take nothing off it, so the difference of two
-    /// readings bounds the room taken between them, what was freed again included.
+    /// readings bounds the bytes asked for between them, what was freed again included.
     pub total_bytes: u64,
 }
 

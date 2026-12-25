@@ -3,20 +3,26 @@
 //! `lactose_net_host::wire` does not allow. A mutation the text's prose names is a test
 //! here; the mutations nobody thought of are `hostile.rs`'s.
 
+use std::sync::Arc;
+
+use lactose_asset_api::{AssetFailure, AssetId, AssetVersion, VersionTable};
+use lactose_bundle::ComponentData;
 use lactose_core::{
     ComponentKey, ErrorKind, NetId, PlayerId, PredictionKey, Result, StableKey, Tick,
 };
 use lactose_ecs::{RegionId, RegionMode};
-use lactose_input::REDUNDANT_SAMPLES;
+use lactose_input::{Actions, Axis2, Pitch, PlayerInput, REDUNDANT_SAMPLES, Yaw};
 use lactose_net::wire::{
     ClientMessage, Fragment, FromClient, FromServer, FullFrame, InputDatagram, PhaseForm, Receipt,
     ReceiptEntry, ServerMessage, StateDatagram, TransformForm, WireComponent, WireForm, WireRow,
     WireSchema, WireSpawn, WireValue, encode_end, encode_fragment, encode_input, encode_receipt,
     encode_relevance, parse_from_client,
 };
-use lactose_net_api::{OverlayPayload, RegionChange, Tombstone, TombstoneCause};
+use lactose_net_api::{OverlayPayload, RegionChange, RegionRelevance, Tombstone, TombstoneCause};
 use lactose_net_host::handshake::ProtocolHash;
-use lactose_net_host::message::{EndReason, JoinAccepted, MessageSequence};
+use lactose_net_host::message::{
+    ClientReady, EndReason, JoinAccepted, MessageSequence, ResyncReason, ResyncRequest,
+};
 use lactose_net_host::packet::{AckField, EntityHandle, PacketSequence, TickHeader};
 use lactose_net_host::transport::MAX_DATAGRAM_BYTES;
 use lactose_net_host::wire::{
@@ -25,11 +31,11 @@ use lactose_net_host::wire::{
 };
 use lactose_net_host::{QuantisedPosition, QuantisedRotation};
 use lactose_reflect::Reflect;
-use lactose_sim::TimeScale;
+use lactose_sim::{AssetFailureEvent, TimeScale};
 
 use crate::common::{
-    Awake, Body, Clip, Draws, Grounded, Marked, Purse, Stunned, form, phase_form, registry, schema,
-    transform_form,
+    Awake, BODY_REST, Body, Clip, Draws, Grounded, Marked, Purse, Stunned, form, phase_form,
+    reader, registry, schema, transform_form,
 };
 
 const ROUNDS: u64 = if cfg!(miri) { 3 } else { 2_000 };
@@ -68,12 +74,14 @@ fn state_round_trips(schema: &WireSchema, state: &StateDatagram) -> Vec<u8> {
         FromServer::State(parsed) => assert_eq!(&parsed, state),
         other => panic!("{other:?}"),
     }
+    assert_eq!(reader::from_server(&bytes), Some(FromServer::State(state.clone())));
     bytes
 }
 
 fn message_round_trips(schema: &WireSchema, message: &ServerMessage) -> Vec<u8> {
     let bytes = encoded(|out| schema.encode_message(message, out));
     assert_eq!(&schema.parse_message(&bytes).expect("what an encoder writes"), message);
+    assert_eq!(reader::server_message(&bytes).as_ref(), Some(message));
     bytes
 }
 
@@ -186,7 +194,7 @@ fn a_state_datagram_round_trips_at_its_fields_bounds() {
         net,
         origin: Some(origin),
         region,
-        claimed: true,
+        claimed: false,
         components: vec![quantised(vec![0; 24])],
     };
     greatest.spawns = vec![spawn];
@@ -299,6 +307,335 @@ fn every_message_round_trips_at_its_fields_bounds() {
     let end = bytes.len() - 2;
     bytes.splice(end..end, entry);
     assert!(schema.parse_message(&bytes).is_err());
+}
+
+/// A state datagram written by hand from the text, with every section and every field
+/// another value, so that no two of one width can change places. What a second build of the
+/// wire is held to.
+#[test]
+fn a_state_datagram_is_the_texts_bytes() {
+    let schema = schema();
+    let handle = |index, generation| EntityHandle { index, generation };
+    let net = |bits| NetId::from_bits(bits).expect("not zero");
+    let origin = |player, tick, ordinal| PredictionKey {
+        player: PlayerId(player),
+        input_tick: Tick(tick),
+        ordinal,
+    };
+    let tombstone =
+        |region, tick, cause| Tombstone { region: RegionId(region), tick: Tick(tick), cause };
+    // An exact `Body`, and what a quantised one carries beside its transform. Each is a value
+    // of it: a bool behind the first four bytes, then padding of zero, as at the end.
+    let mut body: Vec<u8> = (1..=size_of::<Body>() as u8).collect();
+    let mut rest: Vec<u8> = (0xc1..).take(BODY_REST).collect();
+    for bytes in [&mut body, &mut rest] {
+        let tail = bytes.len() - 4;
+        bytes[4..8].copy_from_slice(&[1, 0, 0, 0]);
+        bytes[tail..].fill(0);
+    }
+    let position = QuantisedPosition { x: 0x7473_7271, y: -2, z: 0x7c7b_7a79 };
+    let rotation = QuantisedRotation { x: 0x0281, y: -3, z: 0x0685, w: 0x0887 };
+    let moving = WireValue::Quantised { position, rotation, rest: rest.clone() };
+    let clip = [0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8];
+    let state = StateDatagram {
+        header: TickHeader {
+            sequence: PacketSequence(0x0201),
+            tick: Tick(0x0605_0403),
+            ack: Some(AckField { latest: PacketSequence(0x0807), bits: 0x0c0b_0a09 }),
+        },
+        epoch: 0x0d,
+        applied_input: Tick(0x1110_0f0e),
+        margin: -2,
+        held: 0x13,
+        substituted: vec![Tick(0x0605_03e4), Tick(0x0605_03f9), Tick(0x0605_0403)],
+        spawns: vec![
+            WireSpawn {
+                handle: handle(0x0021, 0x0322),
+                net: net(0x2827_2625_2423_2221),
+                origin: None,
+                region: RegionId(0x3837_3635_3433_3231),
+                claimed: true,
+                components: vec![exact(Marked::KEY, &[]), exact(Body::KEY, &body)],
+            },
+            WireSpawn {
+                handle: handle(0x0122, 0x0423),
+                net: net(0x4847_4645_4443_4241),
+                origin: Some(origin(0x5453_5251, 0x5857_5655, 0x5c5b_5a59)),
+                region: RegionId(0x6867_6665_6463_6261),
+                claimed: false,
+                components: vec![WireComponent { component: Body::KEY, value: moving }],
+            },
+        ],
+        moves: vec![(handle(0x0223, 0x0524), RegionId(0x9897_9695_9493_9291))],
+        removals: vec![(handle(0x0324, 0x0625), Clip::KEY)],
+        rows: vec![
+            WireRow {
+                handle: handle(0x0425, 0x0726),
+                component: exact(Awake::KEY, &[1]),
+                tick: Tick(0xa4a3_a2a1),
+            },
+            WireRow {
+                handle: handle(0x0526, 0x0827),
+                component: exact(Clip::KEY, &clip),
+                tick: Tick(0xa8a7_a6a5),
+            },
+        ],
+        tombstones: vec![
+            (handle(0x0627, 0x0928), tombstone(0x18, 0x19, TombstoneCause::Destroyed)),
+            (handle(0x0728, 0x0a29), tombstone(0x1a, 0x1b, TombstoneCause::Left)),
+        ],
+        key_tombstones: vec![
+            (net(0x1c).into(), tombstone(0x1d, 0x1e, TombstoneCause::Left)),
+            (origin(0x1f, 0x2a, 0x2b).into(), tombstone(0x2c, 0x2d, TombstoneCause::Destroyed)),
+        ],
+        statements: vec![(handle(0x0829, 0x0b2a), vec![Grounded::KEY, Stunned::KEY])],
+    };
+    let key = |key: ComponentKey| key.0.to_le_bytes();
+    let word = |byte: u8| [byte, 0, 0, 0, 0, 0, 0, 0];
+    #[rustfmt::skip]
+    let stated = joined(&[
+        &[0x10], &[1, 2], &[3, 4, 5, 6], // The kind; the sequence; the tick.
+        &[1], &[7, 8], &[9, 0x0a, 0x0b, 0x0c], // A field follows; its latest; its bits.
+        &[0x0d], &[0x0e, 0x0f, 0x10, 0x11], &[0xfe], &[0x13], // Epoch; applied; margin; held.
+        &[0x01, 0x04, 0x00, 0x80], // The ticks 0, 10 and 31 back.
+        // Spawns: handle, network ID, region, flags, the origin if they say so, components.
+        &[1], &[2, 0],
+        &[0x21, 0, 0x22, 3], &[0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28],
+        &[0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38], &[0b01], &[2],
+        &key(Marked::KEY), &[0],
+        &key(Body::KEY), &[0], &body,
+        &[0x22, 1, 0x23, 4], &[0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48],
+        &[0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68], &[0b10],
+        &[0x51, 0x52, 0x53, 0x54], &[0x55, 0x56, 0x57, 0x58], &[0x59, 0x5a, 0x5b, 0x5c],
+        &[1], &key(Body::KEY), &[1],
+        &[0x71, 0x72, 0x73, 0x74], &[0xfe, 0xff, 0xff, 0xff], &[0x79, 0x7a, 0x7b, 0x7c],
+        &[0x81, 2], &[0xfd, 0xff], &[0x85, 6], &[0x87, 8], &rest,
+        // Moves: handle, region.
+        &[2], &[1, 0],
+        &[0x23, 2, 0x24, 5], &[0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98],
+        // Removals: handle, component.
+        &[3], &[1, 0],
+        &[0x24, 3, 0x25, 6], &key(Clip::KEY),
+        // Rows: handle, component, form, value, tick.
+        &[4], &[2, 0],
+        &[0x25, 4, 0x26, 7], &key(Awake::KEY), &[0], &[1], &[0xa1, 0xa2, 0xa3, 0xa4],
+        &[0x26, 5, 0x27, 8], &key(Clip::KEY), &[0], &clip, &[0xa5, 0xa6, 0xa7, 0xa8],
+        // Tombstones: handle, region, tick, cause.
+        &[5], &[2, 0],
+        &[0x27, 6, 0x28, 9], &word(0x18), &[0x19, 0, 0, 0], &[1],
+        &[0x28, 7, 0x29, 0x0a], &word(0x1a), &[0x1b, 0, 0, 0], &[2],
+        // By key: its tag, its form, then the same.
+        &[6], &[2, 0],
+        &[0], &word(0x1c), &word(0x1d), &[0x1e, 0, 0, 0], &[2],
+        &[1], &[0x1f, 0, 0, 0], &[0x2a, 0, 0, 0], &[0x2b, 0, 0, 0],
+        &word(0x2c), &[0x2d, 0, 0, 0], &[1],
+        // Statements: handle, count, components.
+        &[7], &[1, 0],
+        &[0x29, 8, 0x2a, 0x0b], &[2], &key(Grounded::KEY), &key(Stunned::KEY),
+    ]);
+    assert_eq!(state_round_trips(&schema, &state), stated);
+}
+
+/// Bytes written a field at a time.
+fn joined(fields: &[&[u8]]) -> Vec<u8> {
+    fields.concat()
+}
+
+/// Input and a fragment by hand from the text, as the state datagram above.
+#[test]
+fn an_input_datagram_and_a_fragment_are_the_texts_bytes() {
+    let sample = |x, y, yaw, pitch, [held, pressed, released]: [u32; 3]| PlayerInput {
+        movement: Axis2 { x, y },
+        yaw: Yaw(yaw),
+        pitch: Pitch(pitch),
+        held: Actions(held),
+        pressed: Actions(pressed),
+        released: Actions(released),
+    };
+    let input = InputDatagram {
+        header: TickHeader { sequence: PacketSequence(0x0201), tick: Tick(0x0605_0403), ack: None },
+        samples: vec![
+            sample(0x1211, -2, 0x1615, 0x1817, [0x00ff_1e1b, 0x0001_0203, 0x0800_0000]),
+            sample(0x2221, 0x2423, 0x2625, -3, [0x2c2b_2a29, 0x2002_0221, 0x1010_1010]),
+        ],
+    };
+    #[rustfmt::skip]
+    let stated = joined(&[
+        &[0x11], &[1, 2], &[3, 4, 5, 6], &[0], &[2],
+        // The newest first: movement x and y, yaw, pitch; held, pressed, released.
+        &[0x11, 0x12], &[0xfe, 0xff], &[0x15, 0x16], &[0x17, 0x18],
+        &[0x1b, 0x1e, 0xff, 0], &[3, 2, 1, 0], &[0, 0, 0, 8],
+        &[0x21, 0x22], &[0x23, 0x24], &[0x25, 0x26], &[0xfd, 0xff],
+        &[0x29, 0x2a, 0x2b, 0x2c], &[0x21, 2, 2, 0x20], &[0x10, 0x10, 0x10, 0x10],
+    ]);
+    assert_eq!(encoded(|out| encode_input(&input, out)), stated);
+    assert_eq!(parse_from_client(&stated).expect("the text's"), FromClient::Input(input));
+
+    // The kind; the message, the index and the count; the piece.
+    let stated = [0x12, 1, 2, 3, 2, 4, 2, 0xaa, 0xbb, 0xcc];
+    let (message, piece) = (MessageSequence(0x0201), &stated[7..]);
+    let fragment = Fragment { message, index: 0x0203, count: 0x0204, piece };
+    assert_eq!(encoded(|out| encode_fragment(&fragment, out)), stated);
+    let schema = schema();
+    let parsed = schema.parse_from_server(&stated).expect("the text's");
+    assert_eq!(parsed, FromServer::Fragment(fragment));
+}
+
+/// Each message to a client by hand from the text, with each way a tag of one can go.
+#[test]
+fn every_message_of_a_server_is_the_texts_bytes() {
+    let schema = schema();
+    let is = |message: ServerMessage, stated: &[&[u8]]| {
+        assert_eq!(message_round_trips(&schema, &message), joined(stated), "{message:?}");
+    };
+    let word = |byte: u8| [byte, 0, 0, 0, 0, 0, 0, 0];
+    let (player, tick) = (PlayerId(0x0403_0201), Tick(0x0807_0605));
+    let net = NetId::from_bits(0x1817_1615_1413_1211).expect("not zero");
+    let net_bytes = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18];
+    let origin = PredictionKey { player: PlayerId(9), input_tick: Tick(10), ordinal: 11 };
+    let origin_bytes = [9, 0, 0, 0, 10, 0, 0, 0, 11, 0, 0, 0];
+    is(
+        ServerMessage::Accepted(JoinAccepted { player, tick, entity: net.into() }),
+        &[&[1], &[1, 2, 3, 4], &[5, 6, 7, 8], &[0], &net_bytes],
+    );
+    is(
+        ServerMessage::Accepted(JoinAccepted { player, tick, entity: origin.into() }),
+        &[&[1], &[1, 2, 3, 4], &[5, 6, 7, 8], &[1], &origin_bytes],
+    );
+
+    let (stamp, stamp_bytes) = (Tick(0x2423_2221), [0x21, 0x22, 0x23, 0x24]);
+    let region = RegionId(0x3837_3635_3433_3231);
+    let region_bytes = [0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38];
+    let overlay = Draws::new(22).overlay();
+    let document = overlay.encode();
+    let resource =
+        |key, bytes: &[u8]| ComponentData { component: ComponentKey(key), bytes: bytes.to_vec() };
+    let version =
+        |id, version| (AssetId::from_bits(id), AssetVersion::from_bits(version).expect("not zero"));
+    let table: VersionTable = [version(0x41, 0x42), version(0x43, 0x44)].into_iter().collect();
+    let table_bytes = joined(&[&[2, 0, 0, 0], &word(0x41), &word(0x42), &word(0x43), &word(0x44)]);
+    let relevant = RegionRelevance {
+        region,
+        stamp,
+        mode: RegionMode::Frozen,
+        seed: 0x45,
+        baseline_hash: 0x46,
+        overlay: OverlayPayload::Full(Arc::new(overlay)),
+        resources: vec![resource(0x47, &[0x48, 0x49, 0x4a]), resource(0x4b, &[])],
+        transient_resources: vec![ComponentKey(0x4c), ComponentKey(0x4d)],
+        assets: Some(table.clone()),
+    };
+    #[rustfmt::skip]
+    let relevant_bytes = joined(&[
+        &word(0x45), &word(0x46), &[1], // Seed; hash; mode.
+        &[1], &(document.len() as u32).to_le_bytes(), &document,
+        // The resources, the transient ones, the table.
+        &[2, 0], &word(0x47), &[3, 0], &[0x48, 0x49, 0x4a], &word(0x4b), &[0, 0],
+        &[2, 0], &word(0x4c), &word(0x4d),
+        &[1], &table_bytes,
+    ]);
+    let cooked = RegionRelevance {
+        region: RegionId(0x51),
+        stamp,
+        mode: RegionMode::Simulated,
+        seed: 0x52,
+        baseline_hash: 0x53,
+        overlay: OverlayPayload::Cooked,
+        resources: Vec::new(),
+        transient_resources: Vec::new(),
+        assets: None,
+    };
+    let cooked_bytes = joined(&[&word(0x52), &word(0x53), &[0], &[0], &[0, 0], &[0, 0], &[0]]);
+
+    let frame = FullFrame {
+        tick: stamp,
+        epoch: 0x61,
+        time_scale: TimeScale { thousandths: 0x6564_6362 },
+        applied_input: Tick(0x6968_6766),
+        regions: vec![Arc::new(cooked), Arc::new(relevant.clone())],
+        spawns: vec![WireSpawn {
+            handle: EntityHandle { index: 0x71, generation: 0x72 },
+            net,
+            origin: Some(origin),
+            region: RegionId(0x73),
+            claimed: true,
+            components: vec![exact(Awake::KEY, &[1])],
+        }],
+        statements: vec![(EntityHandle { index: 0x74, generation: 0x75 }, vec![Stunned::KEY])],
+    };
+    #[rustfmt::skip]
+    let stated: [&[u8]; 26] = [
+        // Tick, epoch, time scale, applied input.
+        &[2], &stamp_bytes, &[0x61], &[0x62, 0x63, 0x64, 0x65], &[0x66, 0x67, 0x68, 0x69],
+        &[2, 0], &word(0x51), &cooked_bytes, &region_bytes, &relevant_bytes,
+        &[1, 0], &[0x71, 0], &[0x72, 0], &net_bytes, &word(0x73), &[0b11], &origin_bytes,
+        &[1], &Awake::KEY.0.to_le_bytes(), &[0], &[1],
+        &[1, 0], &[0x74, 0], &[0x75, 0], &[1], &Stunned::KEY.0.to_le_bytes(),
+    ];
+    is(ServerMessage::Full(frame), &stated);
+
+    let changes = [
+        (RegionChange::Relevant(relevant), joined(&[&[1], &relevant_bytes])),
+        (RegionChange::Irrelevant, vec![2]),
+        (RegionChange::Assets(table), joined(&[&[3], &table_bytes])),
+        (RegionChange::Mode(RegionMode::Simulated), vec![4, 0]),
+        (RegionChange::Mode(RegionMode::Frozen), vec![4, 1]),
+    ];
+    for (change, stated) in changes {
+        let message = ServerMessage::Region { stamp, region, change };
+        is(message, &[&[3], &stamp_bytes, &region_bytes, &stated]);
+    }
+
+    // The asset's ID, its version or zero, and the code of the error's kind.
+    let failure = |version, kind| AssetFailureEvent {
+        tick,
+        failure: AssetFailure { id: AssetId::from_bits(0x81), version, kind },
+    };
+    is(
+        ServerMessage::Failure(failure(AssetVersion::from_bits(0x82), ErrorKind::InvalidData)),
+        &[&[4], &[5, 6, 7, 8], &word(0x81), &word(0x82), &[2]],
+    );
+    is(
+        ServerMessage::Failure(failure(None, ErrorKind::NotFound)),
+        &[&[4], &[5, 6, 7, 8], &word(0x81), &word(0), &[1]],
+    );
+    let scale = TimeScale { thousandths: 0x0403_0201 };
+    is(ServerMessage::TimeScale { from: tick, scale }, &[&[5], &[5, 6, 7, 8], &[1, 2, 3, 4]]);
+}
+
+/// And each message to a server.
+#[test]
+fn every_message_of_a_client_is_the_texts_bytes() {
+    let region = RegionId(0x3837_3635_3433_3231);
+    let tick = Tick(0x2423_2221);
+    let failure = AssetFailure {
+        id: AssetId::from_bits(0x81),
+        version: AssetVersion::from_bits(0x82),
+        kind: ErrorKind::InvalidData,
+    };
+    let failed = AssetFailureEvent { tick: Tick(0x0807_0605), failure };
+    let ask = |reason| ClientMessage::Resync(ResyncRequest { tick, reason });
+    #[rustfmt::skip]
+    let cases: [(ClientMessage, &[u8]); 4] = [
+        (ClientMessage::Ready(ClientReady { region, tick }), &[
+            0x21, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x21, 0x22, 0x23, 0x24,
+        ]),
+        (ask(ResyncReason::AssetFailure(failed)), &[
+            0x22, 0x21, 0x22, 0x23, 0x24, 1, 5, 6, 7, 8,
+            0x81, 0, 0, 0, 0, 0, 0, 0, 0x82, 0, 0, 0, 0, 0, 0, 0, 2,
+        ]),
+        (ask(ResyncReason::BehindCatchUp), &[0x22, 0x21, 0x22, 0x23, 0x24, 2]),
+        (ask(ResyncReason::Divergence { region }), &[
+            0x22, 0x21, 0x22, 0x23, 0x24, 3, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
+        ]),
+    ];
+    for (message, stated) in cases {
+        let mut bytes = Vec::new();
+        message.encode(&mut bytes);
+        assert_eq!(bytes, stated, "{message:?}");
+        assert_eq!(ClientMessage::parse(stated).expect("the text's"), message);
+        assert_eq!(reader::client_message(stated), Some(message));
+    }
 }
 
 #[test]
@@ -458,6 +795,19 @@ fn an_encoder_refuses_every_state_the_text_does_not_allow() {
         ("a spawn's component twice", &|state| {
             state.spawns[0].components[1] = state.spawns[0].components[0].clone();
         }),
+        ("a spawn's second component that is no value", &|state| {
+            let components = &mut state.spawns[1].components;
+            let awake = components.iter().position(|component| component.component == Awake::KEY);
+            assert_eq!(awake, Some(1));
+            components[1] = exact(Awake::KEY, &[2]);
+        }),
+        ("a claimed spawn with a quantised transform", &|state| {
+            state.spawns[1].claimed = true;
+            state.spawns[1].components = vec![quantised(Body::KEY, vec![0; BODY_REST])];
+        }),
+        ("an unclaimed spawn with an exact transform", &|state| {
+            state.spawns[1].components = vec![exact(Body::KEY, &[0; size_of::<Body>()])];
+        }),
         ("an empty handle", &|state| state.spawns[0].handle = EntityHandle::NONE),
         ("moves out of order", &|state| state.moves.reverse()),
         ("a move of no entity", &|state| state.moves[0].0 = EntityHandle::NONE),
@@ -479,6 +829,9 @@ fn an_encoder_refuses_every_state_the_text_does_not_allow() {
         ("bytes that are no value", &|state| {
             state.rows[0].component = exact(Awake::KEY, &[2]);
         }),
+        ("bytes that are no value in the second row", &|state| {
+            state.rows[1].component = exact(Awake::KEY, &[2]);
+        }),
         ("a quantised value of what holds no transform", &|state| {
             state.rows[0].component = quantised(Awake::KEY, vec![1]);
         }),
@@ -491,6 +844,12 @@ fn an_encoder_refuses_every_state_the_text_does_not_allow() {
         ("a quantised value whose rest is no value", &|state| {
             let mut rest = vec![0; 24];
             rest[4] = 2;
+            state.rows[0].component = quantised(Body::KEY, rest);
+        }),
+        ("one whose rest is no value behind the transform", &|state| {
+            // The padding at the end of a `Body`, which is zero in every value of one.
+            let mut rest = vec![0; BODY_REST];
+            rest[BODY_REST - 1] = 1;
             state.rows[0].component = quantised(Body::KEY, rest);
         }),
         ("tombstones out of order", &|state| state.tombstones.reverse()),
@@ -516,6 +875,14 @@ fn an_encoder_refuses_every_state_the_text_does_not_allow() {
         assert!(schema.state_len(&state).is_err(), "{what}");
         refused(|out| schema.encode_state(&state, out));
     }
+    // The forms the claim asks for are the ones it takes, and a row may have either.
+    let mut either = valid.clone();
+    either.spawns[0].claimed = true;
+    either.spawns[0].components = vec![exact(Body::KEY, &[0; size_of::<Body>()])];
+    either.spawns[1].components = vec![quantised(Body::KEY, vec![0; BODY_REST])];
+    either.rows[0].component = exact(Body::KEY, &[0; size_of::<Body>()]);
+    either.rows[1].component = quantised(Body::KEY, vec![0; BODY_REST]);
+    state_round_trips(&schema, &either);
 }
 
 fn quantised(component: ComponentKey, rest: Vec<u8>) -> WireComponent {
@@ -609,6 +976,17 @@ fn a_parser_refuses_what_only_bytes_can_say() {
     assert!(parses(&with(&awake)));
     *awake.last_mut().expect("the value") = 2;
     assert!(!parses(&with(&awake)), "a value of no bool");
+    // The flag that says claimed, against the transform's form.
+    for (form, len) in [(0, size_of::<Body>()), (1, 3 * 4 + 4 * 2 + BODY_REST)] {
+        for claimed in [0, 1] {
+            let mut body = spawn.clone();
+            (body[23], body[24]) = (claimed, 1);
+            body.extend(Body::KEY.0.to_le_bytes());
+            body.push(form);
+            body.resize(body.len() + len, 0);
+            assert_eq!(parses(&with(&body)), form != claimed, "form {form}, claimed {claimed}");
+        }
+    }
     spawn[7] = 0;
     assert!(!parses(&with(&spawn)), "a network ID of zero");
     // Longer than a datagram: refused whole, whatever it holds.
@@ -663,8 +1041,8 @@ fn an_input_datagram_carries_one_to_eight_valid_samples() {
     assert!(parse_from_client(&nine).is_err());
     // An edge of an action that is not held.
     let mut forged = sample;
-    forged.held = lactose_input::Actions(0);
-    forged.pressed = lactose_input::Actions(1);
+    forged.held = Actions(0);
+    forged.pressed = Actions(1);
     input.samples = vec![sample, forged];
     refused(|out| encode_input(&input, out));
     let mut bytes = bytes;
@@ -779,12 +1157,11 @@ fn an_encoder_refuses_every_message_the_text_does_not_allow() {
         });
     };
     let mut valid = draws.relevance(region, stamp);
-    let resource =
-        |key| lactose_bundle::ComponentData { component: ComponentKey(key), bytes: vec![] };
+    let resource = |key| ComponentData { component: ComponentKey(key), bytes: vec![] };
     valid.resources = vec![resource(1), resource(2)];
     valid.transient_resources = vec![ComponentKey(1), ComponentKey(2)];
     encoded(|out| encode_relevance(&valid, out));
-    let changes: &[&dyn Fn(&mut lactose_net_api::RegionRelevance)] = &[
+    let changes: &[&dyn Fn(&mut RegionRelevance)] = &[
         &|relevance| relevance.overlay = OverlayPayload::Digest(1),
         &|relevance| relevance.mode = RegionMode::Replicated,
         &|relevance| relevance.resources.reverse(),

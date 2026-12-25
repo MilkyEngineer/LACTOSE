@@ -111,7 +111,7 @@ impl InputQueue {
     /// From then on every tick has an entry: the sample received for it, or
     /// `substitute()` of the last entry given, marked `substituted`. The first received
     /// sample after one or more substitutes is repaired with `after_substitute` before it
-    /// is given. Fails with `InvalidInput`, changing nothing, for a tick that is not
+    /// is given. Fails with `InvalidData`, changing nothing, for a tick that is not
     /// after the last taken.
     pub fn take(&mut self, tick: Tick) -> Result<Option<TakenInput>> {
         todo!()

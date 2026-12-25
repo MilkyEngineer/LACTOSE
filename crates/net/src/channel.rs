@@ -87,7 +87,8 @@ pub struct ChannelCounters {
 /// first write, which reads long and, under the cap, never short: so a link whose round
 /// trip passes the resend delay is learnt, and a fragment the link lost is measured at
 /// least a resend delay too long, which the cap bounds. A round trip above the cap reads
-/// short, and above a second and a half each fragment is written twice (`wire`).
+/// short, and above a second and a half each fragment is written twice or more, once more
+/// for each resend delay in the round trip (`wire`).
 ///
 /// **A message covered whole and not passed is asked after.** Its peer holds it, and either
 /// has not handed it on or has said so in a receipt the link lost, after which it owes
@@ -347,7 +348,9 @@ impl ChannelSender {
     /// anew or passed a message for `UNREPORTED_STALL_SECONDS` at `now`, counted from the
     /// later of the last such receipt and the instant the oldest unreported message was
     /// begun: the caller ends the connection, which holds no place and no memory for a
-    /// peer that reports nothing.
+    /// peer that reports nothing. The owner's own silence counts too: a sender whose
+    /// [`next`](Self::next) is not called for that long in the middle of a message stalls,
+    /// though its peer has reported all it was sent.
     #[must_use]
     pub fn stalled(&self, now: Instant) -> bool {
         let begun = self.messages.front().and_then(|message| message.written.first());
@@ -548,7 +551,8 @@ impl ChannelReceiver {
     /// before one it holds, and no fragment it lacked has arrived for
     /// `PARTIAL_MESSAGE_SECONDS` at `now`: the caller ends the connection. The limit is on
     /// standing still, not on a message's length: a fragment that fills a gap, of any
-    /// message held, starts the count over. Messages that are whole and wait for
+    /// message held, starts the count over. What its owner has not yet given it has not
+    /// arrived, so the owner's own silence counts too. Messages that are whole and wait for
     /// [`take`](Self::take) alone are their reader's delay and never expire.
     #[must_use]
     pub fn expired(&self, now: Instant) -> bool {

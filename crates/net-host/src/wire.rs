@@ -203,13 +203,16 @@
 //! has not claimed: a `QuantisedPosition` relative to the origin of the region the
 //! receiver's mirror has the entity in once the datagram's own spawns and moves are
 //! counted, three `i32`; a `QuantisedRotation`, four `i16`; then the component's remaining
-//! bytes in layout order. A row carries no region of its own. Which component holds the
-//! transform, and where its translation and rotation lie, is a parameter of both ends
-//! that the protocol hash covers: `lactose_net::wire::WireSchema::protocol` folds it into
-//! the registry's. A key the registry lacks or holds as unreplicated is a parse error, since
-//! its length is then unknown. A transient statement names components of the other kind,
-//! which no row carries: a key the registry lacks, or holds as replicated or as not
-//! transient, is a parse error in one.
+//! bytes in layout order. A spawn states whether the receiving player has claimed its
+//! entity, so a transform in the other form is a parse error in one. A row does not state
+//! it, and its form is the receiver's to judge, against its mirror. Nor does a row carry a
+//! region. Which component holds the transform, and where its translation and rotation lie,
+//! is a parameter of both ends that the protocol hash covers:
+//! `lactose_net::wire::WireSchema::protocol` folds it into the registry's. A key the
+//! registry lacks or holds as unreplicated is a parse error, since its length is then
+//! unknown. A transient statement names components of the other kind, which no row carries:
+//! a key the registry lacks, or holds as replicated or as not transient, is a parse error
+//! in one.
 //!
 //! A state datagram is staged only if its epoch is that of the last full frame the
 //! receiver staged: one of another epoch names handles of another table, and is dropped
@@ -347,9 +350,10 @@
 //!   the link's round trip and a lost fragment waits longer for its resend; the cap bounds
 //!   that, and without it heavy loss would feed each long measure into the next delay. A
 //!   round trip above the cap reads short. Up to a second and a half the delay still
-//!   covers it; above that each fragment is sent twice for as long as the link stays so,
-//!   and the message still arrives. Before its first receipt a sender knows nothing of the
-//!   link and resends at its first delay.
+//!   covers it; above that each fragment is sent twice or more, once more for each resend
+//!   delay in the round trip, for as long as the link stays so, and the message still
+//!   arrives. Before its first receipt a sender knows nothing of the link and resends at its
+//!   first delay.
 //! - A sender resends a fragment no receipt has covered once a round trip and a half and
 //!   one `RECEIPT_INTERVAL_MILLIS` have passed since it last sent it, never sooner, so the
 //!   delay is never zero and a fragment is not sent again before the receipt that would
@@ -580,8 +584,10 @@ pub const MAX_ENTITIES_PER_CLIENT: usize = 4096;
 /// prediction ring can take: the tick before one named 31 ticks late is 32 ticks before
 /// the datagram's, which a ring of sixty slots, the deepest, holds for a client whose
 /// newest tick is up to 27 past the datagram's. An older tick told would cost the client
-/// a resync. Untold it rolls nothing back, and the rows the client is sent correct what
-/// its substitute changed, as they correct any other difference.
+/// a resync. Untold it rolls nothing back, and the rows the client is sent correct what a
+/// row states of what its substitute changed. They do not correct a claim, or a move
+/// between regions, that the client predicted from its own sample of the tick: no row
+/// states either (`crates/net-api/README.md`, "The staged frame").
 pub const SUBSTITUTED_WINDOW_TICKS: usize = 32;
 
 /// The most bytes of messages a sender keeps queued and not reported delivered, counted

@@ -420,9 +420,18 @@ move the mark. `app` orders another crate's exclusive system of `Pass::Gather` a
   hold region changes alone, or in no frame's. It is in none if a full frame is accepted at
   or after *t* first (its rebuild supersedes the substitution), or if that first frame's
   tick is 32 or more after *t* (`SUBSTITUTED_WINDOW_TICKS` in `lactose_net_host::wire`,
-  what a prediction ring can take): the client staged no such frame in that time, nothing
-  is rolled back for *t*, and the rows the client is sent correct what the substitute
-  changed, as they correct any other difference. A tick may be repeated in later frames:
+  what a prediction ring can take): the client staged no such frame in that time, and
+  nothing is rolled back for *t*. The rows the client is sent then correct what a row
+  states, as they correct any other difference. They do not correct what no row states:
+  who has claimed an entity, and the region it resides in. A claim that a system of the
+  prediction world made from the client's own sample of *t* stands, and the prediction
+  hook skips the dequantised rows the server sends of that entity, as of one the player
+  has not claimed. A region such a system moved an entity to stands too, unless a system
+  takes the region again from what the rows state. Each stands until a full frame, or
+  until the server itself claims, releases or moves the entity. Nothing is built against
+  it in milestone 4, and a row of `docs/verification.md` gates the first system of a
+  prediction world that writes a claim, or moves an entity's region on an input (D200,
+  the addendum decided before lane `net-wire`). A tick may be repeated in later frames:
   `lactose-net`'s sender puts *t* in every packet whose tick is at or after *t* and less
   than 32 after it, until it sees acknowledged a packet that carried it, and in none later;
   the wire's form has a bit for every such tick in every packet, so none waits for a later

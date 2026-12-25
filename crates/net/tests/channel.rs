@@ -611,6 +611,31 @@ fn a_fragment_outside_the_window_changes_nothing_but_the_count() {
     }
 }
 
+/// What a duplicate holds is not looked at: the message is what came first.
+#[test]
+fn a_duplicate_with_other_bytes_changes_nothing() {
+    let now = Instant::now();
+    let sent = message(&mut Draws::new(21), 2 * FRAGMENT_PAYLOAD_BYTES + 700);
+    let pieces: Vec<_> = sent.chunks(FRAGMENT_PAYLOAD_BYTES).collect();
+    let of = |index: usize, piece| Fragment {
+        message: MessageSequence(0),
+        index: index as u16,
+        count: 3,
+        piece,
+    };
+    let others = [0xee; FRAGMENT_PAYLOAD_BYTES];
+    let mut receiver = ChannelReceiver::new(Direction::ToClient);
+    // Before the message is whole and after, and a last piece of another length too.
+    for (index, other) in [(2, 700), (0, FRAGMENT_PAYLOAD_BYTES), (1, FRAGMENT_PAYLOAD_BYTES)] {
+        receiver.fragment(now, of(index, pieces[index])).expect("honest");
+        receiver.fragment(now, of(index, &others[..other])).expect("counted");
+        receiver.fragment(now, of(2, &others[..9])).expect("counted");
+    }
+    assert_eq!(receiver.counters().duplicate, 6);
+    let (_, taken) = receiver.take().expect("whole");
+    assert!(taken == sent[..], "the bytes that came first");
+}
+
 // ---- A peer that does not keep the rules, or falls silent ----
 
 /// Two messages written whole, a third of three fragments with one written, a fourth not
@@ -774,6 +799,30 @@ fn a_sender_stalls_when_nothing_is_reported_and_a_receiver_expires_when_nothing_
     // Whole, it waits for its reader for as long as that takes.
     give(&mut receiver, 2, end);
     assert!(!receiver.expired(clock.at(end + 9 * limit)));
+}
+
+/// A receipt that passes a message is news, though every fragment was covered long before:
+/// the peer's consumer took it.
+#[test]
+fn a_message_passed_starts_the_senders_count_over() {
+    let (schema, clock, direction) = (schema(), Clock::new(), Direction::ToClient);
+    let mut sender = ChannelSender::new(direction);
+    let mut receiver = ChannelReceiver::new(direction);
+    for _ in 0..2 {
+        sender.queue(message_of(1)).expect("room");
+    }
+    for (_, bytes) in drain(&mut sender, clock.at(0)) {
+        receiver.fragment(clock.at(0), fragment(&schema, direction, &bytes)).expect("honest");
+    }
+    let mut delivered = Vec::new();
+    sender.receipt(clock.at(0), &receiver.receipt(), &mut delivered).expect("honest");
+    receiver.take().expect("whole");
+    let (limit, taken) = (UNREPORTED_STALL_SECONDS * SECOND, 19 * SECOND);
+    sender.receipt(clock.at(taken), &receiver.receipt(), &mut delivered).expect("honest");
+    assert_eq!((delivered.len(), sender.unreported()), (1, 1));
+    assert!(!sender.stalled(clock.at(21 * SECOND)));
+    assert!(!sender.stalled(clock.at(taken + limit - 1)));
+    assert!(sender.stalled(clock.at(taken + limit)));
 }
 
 /// A message that is missing whole, before one that is held, is lacked as a fragment is.

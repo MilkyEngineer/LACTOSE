@@ -238,6 +238,7 @@ impl WireSchema {
             spawns.iter().filter_map(|spawn| spawn.origin),
             "two spawns share an origin",
         )?;
+        let transform = self.form.transform.as_ref().map(|form| form.component);
         for spawn in spawns {
             ascending(
                 spawn.components.iter().map(|component| component.component),
@@ -245,6 +246,10 @@ impl WireSchema {
             )?;
             for component in &spawn.components {
                 self.check_component(component)?;
+                let quantised = matches!(component.value, WireValue::Quantised { .. });
+                if transform == Some(component.component) && quantised == spawn.claimed {
+                    return Err(invalid("a spawn's transform is not in the form its claim says"));
+                }
             }
         }
         Ok(())
