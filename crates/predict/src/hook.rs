@@ -89,7 +89,7 @@ impl StagedState for PredictionHook {
         }
         keep_local(world, local, replaying);
         for fact in facts.iter_mut().flatten() {
-            if let Fact::Destroyed { key, raised } = fact {
+            if let Fact::Destroyed { key, raised, .. } = fact {
                 *raised = world.contains(*key) && !claimed_by(world, local, *key);
             }
         }
@@ -611,10 +611,11 @@ fn apply_delta(
         if step.leaves_out("a tombstone", world, key, None) {
             continue;
         }
-        if claimed_by(world, local, key) || !world.contains(key) {
+        let claimed = claimed_by(world, local, key);
+        if claimed || !world.contains(key) {
             step.destroyed.insert(key);
             // Raised or not, the step's end says.
-            facts.push(Fact::Destroyed { key, raised: false });
+            facts.push(Fact::Destroyed { key, claimed, raised: false });
         } else if !settled_by_its_region(world, key, tombstone)
             && let Err(error) = world.despawn_alone(key)
         {

@@ -565,8 +565,19 @@ impl State {
                 return Err(kept(error, simulation));
             }
             let facts = plan.facts.get(&tick).map_or(&[][..], Vec::as_slice);
-            let Checked { mismatches, absorbed } = self.check(world.registry(), plan, tick);
+            let Checked { mut mismatches, absorbed } = self.check(world.registry(), plan, tick);
             self.stats.absorbed.add(&absorbed);
+            // The record holds the claimed alone, and a replay claims nothing: an entity a
+            // fact of the tick claims and a later one ends stands here as the proxy it was
+            // before its claim, which the record does not show.
+            for resolved in facts {
+                match resolved.fact {
+                    Fact::Destroyed { key, claimed: true, .. } if world.contains(key) => {
+                        mismatches.entry(key).or_insert(0);
+                    }
+                    _ => {}
+                }
+            }
             if !mismatches.is_empty() {
                 let cause = CorrectionCause::Mismatch;
                 out.corrections

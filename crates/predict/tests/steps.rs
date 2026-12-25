@@ -398,3 +398,67 @@ fn a_statement_of_a_tick_before_the_client_reloaded_its_region_holds_in_the_new_
         }
     }
 }
+
+/// A region a document placed the entity in loads at 21. One step or three pop its claim,
+/// of tick 19, whose slot lacks the region; a change of the cart, at 20; and its tombstone,
+/// at 24. The claim and the tombstone are compared where the claim was popped, and a replay
+/// from the cart's correction reaches that slot with the entity unclaimed, as the document
+/// left it: a `Left` tombstone naming the region a proxy is in does not take the proxy. The
+/// entity must go there, and stay gone when a later call replays the slot again, the
+/// tombstone told twice.
+#[test]
+fn a_replay_ends_an_entity_claimed_and_destroyed_that_a_document_placed() {
+    const NEW: RegionId = RegionId(4);
+    for clumped in [false, true] {
+        for vanished in [false, true] {
+            let what = format!("one step: {clumped}, despawned by the client first: {vanished}");
+            let mut client = Client::new(None);
+            let mut loads = StagedFrame::new(Tick(17));
+            let baseline =
+                Baseline::from_rows(AssetSet::new(), schemas(client.rig.world()), [cooked_row()]);
+            let message = client.message(NEW, Tick(17), baseline.expect("a baseline"));
+            loads.regions.insert(NEW, message);
+            client.rig.push(loads);
+            client.step();
+            assert_eq!(client.rig.world().region_of(it()), Some(NEW));
+
+            let StableKey::Net(id) = it() else { panic!("a NetId") };
+            let mut claims = StagedFrame::new(Tick(19));
+            claims.spawns.insert(id, claimed(NEW, components(6)));
+            let mut changes = StagedFrame::new(Tick(20));
+            let cart_at = |x| claimed(REGION, vec![data(at(x, 0)), data(Health(10))]);
+            changes.spawns.insert(net(2), cart_at(60));
+            let gone = |tick| {
+                let mut gone = StagedFrame::new(Tick(tick));
+                let cause = TombstoneCause::Left;
+                gone.despawns.insert(it(), Tombstone { region: NEW, tick: Tick(24), cause });
+                gone
+            };
+            client.step_to(30);
+            client.rig.push(claims);
+            if !clumped || vanished {
+                client.step();
+            }
+            if vanished {
+                client.rig.world_mut().despawn(it()).expect("live");
+            }
+            client.rig.push(changes);
+            if !clumped {
+                client.step();
+            }
+            client.rig.push(gone(24));
+            client.step();
+            assert!(!client.rig.world().contains(it()), "{what}");
+
+            client.rig.push(gone(25));
+            client.step();
+            let mut again = StagedFrame::new(Tick(26));
+            again.spawns.insert(net(2), cart_at(70));
+            client.rig.push(again);
+            let reconciled = client.step();
+            let through = client.rig.tick().0 - 26;
+            assert_eq!(reconciled.resimulated, through, "{what}: the slot of 31 among them");
+            assert!(!client.rig.world().contains(it()), "{what}: after a later rollback");
+        }
+    }
+}

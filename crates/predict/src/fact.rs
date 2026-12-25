@@ -55,12 +55,13 @@ pub(crate) enum Fact {
         region: Option<RegionId>,
         claimed: bool,
     },
-    /// The entity is gone. `raised` is whether a later frame of the step that popped the
-    /// tombstone raised it again as a proxy: that step's own slot then holds the proxy, and
-    /// the tombstone is not compared there (`State::keep`). Written there it would despawn
-    /// what the server has sent and will not send again, with no replay of the spawn to
-    /// follow.
-    Destroyed { key: StableKey, raised: bool },
+    /// The entity is gone. `claimed` is whether the hook found it claimed for the local
+    /// player or, once the fact is resolved, the predictor knew it so. `raised` is whether a
+    /// later frame of the step that popped the tombstone raised it again as a proxy: that
+    /// step's own slot then holds the proxy, and the tombstone is not compared there
+    /// (`State::keep`). Written there it would despawn what the server has sent and will not
+    /// send again, with no replay of the spawn to follow.
+    Destroyed { key: StableKey, claimed: bool, raised: bool },
 }
 
 impl Fact {
@@ -80,11 +81,15 @@ impl Fact {
     /// about an entity the server has or had claimed (one the hook found claimed, or one
     /// in `known`), and the region it would be re-spawned in if a slot lacks it. `None` if
     /// it is about neither, such as the move of a proxy whose spawn was lost.
-    pub(crate) fn resolve(self, known: &BTreeMap<StableKey, RegionId>) -> Option<Resolved> {
+    pub(crate) fn resolve(mut self, known: &BTreeMap<StableKey, RegionId>) -> Option<Resolved> {
         let key = self.key();
-        let region = match &self {
+        let region = match &mut self {
             Self::Claimed { region, .. } => Some(*region),
-            Self::Released { .. } | Self::Destroyed { .. } => None,
+            Self::Released { .. } => None,
+            Self::Destroyed { claimed, .. } => {
+                *claimed |= known.contains_key(&key);
+                None
+            }
             Self::Moved { region, claimed, .. } => {
                 (*claimed || known.contains_key(&key)).then_some(())?;
                 Some(*region)
@@ -135,7 +140,8 @@ pub(crate) struct Resolved {
 /// fact: a claimed spawn or exact rows from a frame that holds none for the entity keep
 /// the one the statement they replace held, as writing both in order would. Whether `new`
 /// is kept, which a move, removal or exact rows after a release or tombstone of the entity
-/// are not: the server states nothing else about one it no longer claims.
+/// are not: the server states nothing else about one it no longer claims. A tombstone told
+/// again is of the claimed entity the first was of, whom the predictor has forgotten since.
 pub(crate) fn fold(kept: &mut Vec<Resolved>, mut new: Resolved) -> bool {
     let key = new.fact.key();
     let ours = |resolved: &Resolved| resolved.fact.key() == key;
@@ -153,6 +159,12 @@ pub(crate) fn fold(kept: &mut Vec<Resolved>, mut new: Resolved) -> bool {
         | Fact::Rows { transient: statement @ None, .. } = &mut new.fact
     {
         statement.clone_from(kept_statement);
+    }
+    if let Fact::Destroyed { claimed, .. } = &mut new.fact {
+        let ended_claim = kept.iter().any(|resolved| {
+            ours(resolved) && matches!(resolved.fact, Fact::Destroyed { claimed: true, .. })
+        });
+        *claimed |= ended_claim;
     }
     match &new.fact {
         Fact::Claimed { .. } | Fact::Released { .. } | Fact::Destroyed { .. } => {
