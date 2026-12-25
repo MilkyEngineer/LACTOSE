@@ -886,6 +886,13 @@ not do in its place: two runs from one start with one identity write segment zer
 same bytes, and their later segments would join wherever the first ticks fit, which they
 always do, a segment's ticks being a function of its number. Two runs whose segments are
 equal byte for byte up to some number are one journal up to it, which is what they are.
+So the chain does not tell a run from an earlier run it repeats byte for byte, which a
+recorded run under a constant identity is meant to do. Where the later run died after
+segment 3, the earlier run's segments from 4 on follow in the chain, and the reader takes
+them and answers `Stopped`. Every frame it returns is true of both runs. What `Stopped`
+does not prove is that the last run into the directory stopped: a directory that held no
+file of an earlier run proves that, and nothing in the bytes can
+(`crates/app/README.md`, "The session", *The files it finds*).
 
 *The checkpoint* is the state the frames start from, in a form that travels:
 
@@ -979,7 +986,7 @@ in ascending key order, and a reader refuses one that is not strictly ascending.
 | 24..28 | segment number, `u32` | the number its name gives |
 | 28..32 | flags, `u32`: bit 0 is "last" | other bits zero; never set in segment zero |
 | 32..36 | first tick, `u32`: the checkpoint's tick in segment zero, the first frame's tick after | the tick the number calls for |
-| 36..40 | frame count, `u32` | zero in segment zero; at most 60; under 60 only when last |
+| 36..40 | frame count, `u32` | zero in segment zero; from segment one on at most 60, and under 60 only when last |
 | 40..48 | `previous`, `u64`: the checksum of the segment before | zero in segment zero; bytes 56..64 of segment *n* - 1 in segment *n* |
 | 48..56 | body length, `u64` | the bytes that follow, at most `MAX_SEGMENT_BYTES - 64` |
 | 56..64 | checksum: xxh64, seed zero, of bytes 0..56 and then the body | exact |
@@ -1070,9 +1077,10 @@ access: `wants` names a number, `give` takes that file's bytes or `None` for no 
      segment zero that is not zero, a first tick that is not the one its number calls
      for, a flag with no meaning, an option's or a flag's byte that is neither 0 nor 1,
      gravity bits that are not canonical, a table entry for `AssetId::NONE`, a field
-     outside its bound, a map or set out of order, bytes left over, frames that do not
-     ascend by one, more than sixty frames, fewer in a segment not marked last: refused,
-     `InvalidData`.
+     outside its bound, a map or set out of order, bytes left over, a frame or the
+     flag for the last in segment zero, and from segment one on frames that do not
+     ascend by one, more than sixty frames, fewer in a segment not marked last:
+     refused, `InvalidData`.
   8. Marked last: ends the journal (`Stopped`).
 - **What the order costs.** A damaged segment refuses the journal and is never taken as
   its end, so a replay cannot pass on a recording that damage cut short. A whole segment

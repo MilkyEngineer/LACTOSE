@@ -115,7 +115,9 @@ pub const fn service_key(name: &str) -> u64 {
 /// segment from one on names the checksum of the segment before it (`previous`), so a
 /// segment a different run left under the same identity does not follow, and the journal
 /// ends before it ([`JournalEnd::Foreign`]). Two runs whose segments are equal byte for
-/// byte up to some number are one journal up to it, which is what they are.
+/// byte up to some number are one journal up to it, which is what they are: the chain
+/// does not tell a run from an earlier run it repeats, and only a directory with no file
+/// of an earlier run says whose end a reader found ([`JournalEnd::Stopped`]).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct SessionId(pub [u8; 16]);
 
@@ -425,7 +427,10 @@ pub fn encode_frames(
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum JournalEnd {
     /// At the segment its writer marked last: a session that stopped cleanly and lost no
-    /// tick.
+    /// tick. Whose session is not in the bytes: where a run repeated an earlier run byte
+    /// for byte and ended sooner, the earlier run's later segments follow in the chain
+    /// and this is that run's stop. A directory that held no file of an earlier run is
+    /// what proves the last run stopped.
     Stopped,
     /// Before segment `number`, which no file holds: the process ended before it wrote
     /// the segment, or the segment's write failed. What lies past the gap is not read.
@@ -473,8 +478,9 @@ pub enum JournalEnd {
 ///    number calls for, a flag with no meaning, an option's or a flag's byte that is
 ///    neither 0 nor 1, gravity bits that are not canonical, a table entry for
 ///    `AssetId::NONE`, a field outside its bound, a map or set out of order, bytes left
-///    over, frames that do not ascend by one, more than [`SEGMENT_TICKS`] frames, or fewer
-///    in a segment not marked last: refused, `InvalidData`.
+///    over, a frame or the flag for the last in segment zero, and from segment one on
+///    frames that do not ascend by one, more than [`SEGMENT_TICKS`] frames, or fewer in a
+///    segment not marked last: refused, `InvalidData`.
 /// 8. Marked last: ends the journal ([`JournalEnd::Stopped`]).
 ///
 /// So a damaged segment refuses the whole journal and is never taken as its end, and a
