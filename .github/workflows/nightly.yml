@@ -187,7 +187,8 @@ jobs:
 
   # The mutation harness over lactose-net's parsers and the two ends of its reliable channel
   # (crates/net/tests/hostile.rs), with a hundred times the changed inputs of a pull request,
-  # which runs 400,000 for each parser in the test profile and in release. One test at a time,
+  # which runs 400,000 for each parser in the test profile and in release, and with the run's
+  # number as the seed, so that no two nights draw the same inputs. One test at a time,
   # since each reads its process's allocator, and not under nextest, whose limit on a test
   # (.config/nextest.toml) is for a pull request's count.
   hostile:
@@ -201,6 +202,7 @@ jobs:
       - run: cargo test -p lactose-net --test hostile --release --locked -- --test-threads=1
         env:
           LACTOSE_HOSTILE_DATAGRAMS: '40000000'
+          LACTOSE_HOSTILE_SEED: ${{ github.run_number }}
 
   # SOUR, the determinism harness (architecture section 8.3): every mode, on every platform
   # of architecture mode. Each platform also emits its baseline hashes, which the next job
