@@ -109,11 +109,19 @@ enum Slot<H> {
     Running,
     /// The thread has ended, and its half waits for `stop`.
     Ended(H),
-    /// Nobody will take it: the thread drops it.
+    /// Nobody will take it: the thread drops it. Without this state the half would be
+    /// dropped by whichever of the thread and the dropped handle let go of the slot last, and
+    /// so at times by the caller, which dropping a handle promises not to do.
     Abandoned,
 }
 
 impl<H> Shared<H> {
+    /// Asks the loop to end: `Release`, against the `Acquire` of [`run`], so that what the
+    /// caller handed to the half before is there for the last pump.
+    fn ask_to_end(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
     /// Nothing panics while it holds the lock.
     fn slot(&self) -> MutexGuard<'_, Slot<H>> {
         self.slot.lock().unwrap_or_else(PoisonError::into_inner)
@@ -151,7 +159,7 @@ impl<H: NetworkHalf> NetworkThread<H> {
     /// ([`MAX_WAIT`] as the platform keeps it) and two pumps. Fails with `Cancelled` if
     /// the thread ended without handing the half back, which only a panic on it does.
     pub fn stop(mut self) -> Result<H> {
-        self.shared.stop.store(true, Ordering::Release);
+        self.shared.ask_to_end();
         if let Some(thread) = self.thread.take() {
             thread.join();
         }
@@ -170,14 +178,14 @@ impl<H: NetworkHalf> Drop for NetworkThread<H> {
         // The flag after the slot, so that a thread that ends for the flag finds the slot
         // abandoned.
         let left = std::mem::replace(&mut *self.shared.slot(), Slot::Abandoned);
-        self.shared.stop.store(true, Ordering::Release);
+        self.shared.ask_to_end();
         drop(left);
     }
 }
 
 /// The thread's loop. The flag is read before the pump and acted on after it: `Acquire`
-/// against the `Release` of whoever set it, so what was handed to the half before is there
-/// for the pump.
+/// against the `Release` of [`Shared::ask_to_end`], so what was handed to the half before is
+/// there for the pump.
 fn run<H: NetworkHalf>(mut half: H, stop: &AtomicBool) -> H {
     loop {
         let last = stop.load(Ordering::Acquire);

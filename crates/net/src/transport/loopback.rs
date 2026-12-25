@@ -95,10 +95,12 @@ type Dials = Mutex<Option<Vec<Dial>>>;
 /// either end. It has no timeout and reports a round trip of zero.
 ///
 /// The order of one `poll` is fixed: the connections its owner closed since the last, in
-/// the order closed; the dials made since the last, in the order they were made, each
-/// given the next connection ID; then the connections in ascending ID order, each one's
-/// datagrams in the order sent and its close last. So a run over it is a function of the
-/// calls made, and no map of it is iterated in an order of its hasher.
+/// the order closed; then the connections in ascending ID order, each one's datagrams in
+/// the order sent and its close last; then the dials made since the last, in the order they
+/// were made, each given the next connection ID, and one whose client was dropped since
+/// yielded as made and closed. So a client that leaves a full server leaves its seat to the
+/// dial that follows it, as over UDP; and a run over it is a function of the calls made, and
+/// no map of it is iterated in an order of its hasher.
 pub struct LoopbackServer {
     config: LoopbackConfig,
     dials: Arc<Dials>,
@@ -139,6 +141,28 @@ impl LoopbackServer {
         }
     }
 
+    /// Yields what the client of a live connection sent, and ends the connection if the
+    /// client closed it.
+    fn read(&mut self, id: ConnectionId, events: &mut Vec<TransportEvent>) {
+        let connection = self.connections.get_mut(&id).expect("live");
+        for crossing in connection.wire.up.take() {
+            match crossing {
+                Crossing::Data(payload) => {
+                    events.push(received(id, payload, &mut connection.stats));
+                }
+                Crossing::Closed => {
+                    let reason = DisconnectReason::Remote;
+                    events.push(TransportEvent::Disconnected { connection: id, reason });
+                    self.forget(id);
+                    return;
+                }
+                Crossing::Accepted | Crossing::DialOver(_) => {
+                    unreachable!("a client answers no dial")
+                }
+            }
+        }
+    }
+
     fn forget(&mut self, connection: ConnectionId) -> Option<Connection> {
         let ended = self.connections.remove(&connection)?;
         self.seats.remove(ended.key, connection);
@@ -160,7 +184,13 @@ impl Transport for LoopbackServer {
             let reason = DisconnectReason::Local;
             events.push(TransportEvent::Disconnected { connection, reason });
         }
+        // Taken before the connections are read, so that a close made before a dial on
+        // another thread is read before the dial is answered.
         let dials = lock(&self.dials).as_mut().map(std::mem::take).unwrap_or_default();
+        let ids: Vec<ConnectionId> = self.connections.keys().copied().collect();
+        for id in ids {
+            self.read(id, events);
+        }
         for dial in dials {
             if let Some(refusal) = self.refuses(&dial) {
                 let reason = DisconnectReason::Refused(refusal);
@@ -173,28 +203,7 @@ impl Transport for LoopbackServer {
             self.seats.insert(dial.key, id, ());
             self.connections.insert(id, Connection { wire: dial.wire, key: dial.key, stats: NEW });
             events.push(TransportEvent::Connected(id));
-        }
-        let mut closed = Vec::new();
-        for (&id, connection) in &mut self.connections {
-            for crossing in connection.wire.up.take() {
-                match crossing {
-                    Crossing::Data(payload) => {
-                        events.push(received(id, payload, &mut connection.stats));
-                    }
-                    Crossing::Closed => {
-                        let reason = DisconnectReason::Remote;
-                        events.push(TransportEvent::Disconnected { connection: id, reason });
-                        closed.push(id);
-                        break;
-                    }
-                    Crossing::Accepted | Crossing::DialOver(_) => {
-                        unreachable!("a client answers no dial")
-                    }
-                }
-            }
-        }
-        for connection in closed {
-            self.forget(connection);
+            self.read(id, events);
         }
     }
 
@@ -358,4 +367,100 @@ fn received(connection: ConnectionId, payload: Vec<u8>, stats: &mut LinkStats) -
     count_received(stats, &payload);
     let datagram = Datagram::new(connection, payload).expect("checked when it was sent");
     TransportEvent::Received(datagram)
+}
+
+#[cfg(test)]
+mod tests {
+    use lactose_net_host::handshake::{BoundaryBuildId, CookedDataHash, ProtocolHash};
+
+    use super::*;
+
+    const HANDSHAKE: Handshake = Handshake {
+        protocol: ProtocolHash(1),
+        build: BoundaryBuildId(2),
+        cooked: CookedDataHash(3),
+    };
+
+    fn server(connections: usize) -> (LoopbackServer, LoopbackDialer) {
+        LoopbackServer::new(LoopbackConfig { handshake: HANDSHAKE, connections })
+    }
+
+    /// What one poll yields, printed: events have no equality.
+    fn polled(end: &mut impl Transport) -> Vec<String> {
+        let mut events = Vec::new();
+        end.poll(Instant::now(), &mut events);
+        events.iter().map(|event| format!("{event:?}")).collect()
+    }
+
+    fn connected(id: u32) -> String {
+        format!("{:?}", TransportEvent::Connected(ConnectionId(id)))
+    }
+
+    fn ended(id: u32, reason: DisconnectReason) -> String {
+        let connection = ConnectionId(id);
+        format!("{:?}", TransportEvent::Disconnected { connection, reason })
+    }
+
+    /// What the two ends' drops say: to a client connected, to one that waits for its answer
+    /// and to one that dials after, and to a server whose client was dropped while it dialled.
+    #[test]
+    fn an_end_that_is_dropped_is_heard_whatever_its_peer_waits_for() {
+        let (mut server, dialer) = server(4);
+        let dial = |key| dialer.dial(HANDSHAKE, &[key; 16]).unwrap();
+        let mut client = dial(1);
+        drop(dial(2));
+        let remote = DisconnectReason::Remote;
+        assert_eq!(polled(&mut server), [connected(1), connected(2), ended(2, remote)]);
+        assert_eq!(polled(&mut client), [connected(1)]);
+        let mut waiting = dial(3);
+        drop(server);
+        assert_eq!(polled(&mut client), [ended(1, remote)]);
+        assert_eq!(polled(&mut waiting), [ended(1, DisconnectReason::Failed)]);
+        assert_eq!(polled(&mut dial(4)), [ended(1, DisconnectReason::Failed)]);
+    }
+
+    /// A full server, and between two of its polls one client leaves and another dials.
+    #[test]
+    fn a_client_that_leaves_a_full_server_leaves_its_seat_to_the_next_dial() {
+        let (mut server, dialer) = server(2);
+        let dial = |key| dialer.dial(HANDSHAKE, &[key; 16]).unwrap();
+        let (mut stays, mut leaves) = (dial(1), dial(2));
+        assert_eq!(polled(&mut server), [connected(1), connected(2)]);
+        assert_eq!((polled(&mut stays).len(), polled(&mut leaves).len()), (1, 1));
+        leaves.disconnect(THE_SERVER);
+        let mut follows = dial(3);
+        assert_eq!(polled(&mut server), [ended(2, DisconnectReason::Remote), connected(3)]);
+        assert_eq!(polled(&mut follows), [connected(1)]);
+        let full = DisconnectReason::Refused(Refusal::Full);
+        let mut fourth = dial(4);
+        assert_eq!(polled(&mut server), [""; 0]);
+        assert_eq!(polled(&mut fourth), [ended(1, full)]);
+    }
+
+    /// Everything one poll can yield, in the order it states.
+    #[test]
+    fn one_poll_has_one_order() {
+        let (mut server, dialer) = server(4);
+        let dial = |key| dialer.dial(HANDSHAKE, &[key; 16]).unwrap();
+        let mut clients = [dial(1), dial(2), dial(3)];
+        polled(&mut server);
+        for client in &mut clients {
+            polled(client);
+        }
+        let fourth = dial(4);
+        clients[2].send(THE_SERVER, &[3]).unwrap();
+        clients[1].send(THE_SERVER, &[2]).unwrap();
+        clients[1].disconnect(THE_SERVER);
+        server.disconnect(ConnectionId(1));
+        let sent = |id, byte| {
+            let datagram = Datagram::new(ConnectionId(id), vec![byte]).unwrap();
+            format!("{:?}", TransportEvent::Received(datagram))
+        };
+        let (local, remote) = (DisconnectReason::Local, DisconnectReason::Remote);
+        assert_eq!(
+            polled(&mut server),
+            [ended(1, local), sent(2, 2), ended(2, remote), sent(3, 3), connected(4)]
+        );
+        drop(fourth);
+    }
 }

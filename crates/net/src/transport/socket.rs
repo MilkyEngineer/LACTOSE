@@ -25,6 +25,23 @@ const RECEIVE_BYTES: usize = MAX_DATAGRAM_BYTES + TRANSPORT_HEADROOM_BYTES + 1;
 ///   uses a high-resolution timer.
 const WAITS_IN_THE_SOCKET: bool = cfg!(target_vendor = "apple");
 
+/// The system's code for a datagram it has no room to send, for which the standard library
+/// has no kind of its own.
+///
+/// - **Apple.** `ENOBUFS`, 55 in `sys/errno.h`: `send(2)` gives it for a full output queue of
+///   the interface, "caused by transient congestion".
+/// - **Windows.** `WSAENOBUFS`, 10055: Microsoft's "Windows Sockets Error Codes", an operation
+///   not performed for lack of buffer space or because a queue was full.
+/// - **Linux.** `ENOBUFS`, 105 in `asm-generic/errno.h`: `send(2)` gives it for a full output
+///   queue, and says that Linux normally drops the packet silently in its place.
+const NO_ROOM: i32 = if cfg!(target_vendor = "apple") {
+    55
+} else if cfg!(windows) {
+    10055
+} else {
+    105
+};
+
 /// A peer's address and port: sixteen address bytes, an IPv4 address mapped, so that a
 /// peer is one value whether a socket of either family reports it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -74,6 +91,9 @@ pub(super) struct Socket {
     blocking: bool,
     /// Set when a poll ended at its bound, with the socket not read empty.
     pub(super) unread: bool,
+    /// The most reads of one [`drain`](Self::drain): [`MAX_DATAGRAMS_PER_POLL`], and fewer
+    /// in a test.
+    at_most: usize,
     buffer: Vec<u8>,
 }
 
@@ -88,7 +108,13 @@ impl Socket {
             Error::new(ErrorKind::Network, format!("no socket on {address}: {error}"))
                 .with_source(error)
         })?;
-        Ok(Self { socket, blocking: false, unread: false, buffer: vec![0; RECEIVE_BYTES] })
+        Ok(Self {
+            socket,
+            blocking: false,
+            unread: false,
+            at_most: MAX_DATAGRAMS_PER_POLL,
+            buffer: vec![0; RECEIVE_BYTES],
+        })
     }
 
     pub(super) fn local_address(&self) -> Result<SocketAddr> {
@@ -105,7 +131,7 @@ impl Socket {
             return;
         }
         let mut buffer = std::mem::take(&mut self.buffer);
-        for left in (0..MAX_DATAGRAMS_PER_POLL).rev() {
+        for left in (0..self.at_most).rev() {
             let received = match self.socket.recv_from(&mut buffer) {
                 Ok((len, from)) => Received::Datagram(&buffer[..len], from),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
@@ -124,18 +150,15 @@ impl Socket {
     }
 
     /// Sends one datagram, or drops it where the system has no room for it or says that an
-    /// earlier one found no port. Fails with `Network` for any other error.
+    /// earlier one found no port. Fails with `Network` for any other error, without the
+    /// system's own: a stranger can cause one for each datagram it sends, from an address
+    /// that has no route, so none is formatted or boxed.
     pub(super) fn send(&self, to: SocketAddr, bytes: &[u8]) -> Result<()> {
-        use io::ErrorKind as Io;
         match self.socket.send_to(bytes, to) {
-            Ok(_) => Ok(()),
-            Err(error) => match error.kind() {
-                Io::WouldBlock | Io::Interrupted | Io::ConnectionReset | Io::ConnectionRefused => {
-                    Ok(())
-                }
-                _ => Err(Error::new(ErrorKind::Network, format!("a datagram not sent: {error}"))
-                    .with_source(error)),
-            },
+            Err(error) if !is_a_drop(&error) => {
+                Err(Error::new(ErrorKind::Network, "the system refused to send a datagram"))
+            }
+            Ok(_) | Err(_) => Ok(()),
         }
     }
 
@@ -171,6 +194,15 @@ impl Socket {
     }
 }
 
+/// Whether a send that failed with `error` lost its datagram as a link does.
+fn is_a_drop(error: &io::Error) -> bool {
+    use io::ErrorKind as Io;
+    matches!(
+        error.kind(),
+        Io::WouldBlock | Io::Interrupted | Io::ConnectionReset | Io::ConnectionRefused
+    ) || error.raw_os_error() == Some(NO_ROOM)
+}
+
 /// Windows answers a datagram longer than the buffer with `WSAEMSGSIZE`; the others cut it.
 fn is_oversize(error: &io::Error) -> bool {
     cfg!(windows) && error.raw_os_error() == Some(10040)
@@ -188,9 +220,13 @@ mod tests {
         Socket::bind("127.0.0.1:0".parse().unwrap()).unwrap()
     }
 
+    /// How many waits are measured each way. Fewer on Windows, where one in the socket was
+    /// half a second longer than asked once and may be still.
+    const WAITS: usize = if cfg!(windows) { 50 } else { 500 };
+
     /// The median, the 99th percentile and the longest of many waits.
     fn lasted(mut wait: impl FnMut()) -> [Duration; 3] {
-        let mut lasted: Vec<Duration> = (0..500)
+        let mut lasted: Vec<Duration> = (0..WAITS)
             .map(|_| {
                 let began = Instant::now();
                 wait();
@@ -212,7 +248,7 @@ mod tests {
         let asleep = lasted(|| std::thread::sleep(ASKED));
         let used = lasted(|| socket.wait(ASKED));
         let os = std::env::consts::OS;
-        println!("wait of 1 ms on {os}, median, 99th percentile, longest of 500:");
+        println!("wait of 1 ms on {os}, median, 99th percentile, longest of {WAITS}:");
         println!("wait of 1 ms on {os}, in the socket: {in_the_socket:?}");
         println!("wait of 1 ms on {os}, asleep: {asleep:?}");
         println!("wait of 1 ms on {os}, as used: {used:?}");
@@ -251,6 +287,54 @@ mod tests {
         let began = Instant::now();
         socket.wait(Duration::from_secs(20));
         assert!(began.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A drain reads its bound and no more; a wait behind one that did is none; and once
+    /// the socket is empty the next drain says so, or every later wait would be none.
+    #[test]
+    #[cfg_attr(miri, ignore = "a socket")]
+    fn a_drain_ends_at_its_bound() {
+        let (mut reads, sends) = (socket(), socket());
+        assert_eq!(reads.at_most, MAX_DATAGRAMS_PER_POLL);
+        reads.at_most = 4;
+        let to = reads.local_address().unwrap();
+        for _ in 0..20 {
+            sends.send(to, &[1]).unwrap();
+        }
+        let (began, mut read) = (Instant::now(), 0);
+        while read < 20 {
+            let mut now = 0;
+            reads.drain(|_, _| {
+                now += 1;
+                true
+            });
+            assert!(now <= 4, "{now} in one drain");
+            assert_eq!(reads.unread, now == 4, "after a drain of {now}");
+            if reads.unread {
+                reads.wait(Duration::from_secs(120));
+            }
+            read += now;
+            assert!(began.elapsed() < Duration::from_secs(60), "{read} of 20 read");
+        }
+        reads.drain(|_, _| true);
+        assert!(!reads.unread, "a drain that read nothing left something");
+    }
+
+    /// No room and no port are a link's losses; anything else is the socket's failure, told
+    /// without the system's error, whose text and box a stranger could have made at will.
+    #[test]
+    #[cfg_attr(miri, ignore = "a socket")]
+    fn a_failed_send_is_a_loss_or_an_error() {
+        assert!(is_a_drop(&io::Error::from_raw_os_error(NO_ROOM)));
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::ConnectionReset] {
+            assert!(is_a_drop(&kind.into()));
+        }
+        assert!(!is_a_drop(&io::ErrorKind::HostUnreachable.into()));
+        // A socket of one family sends nothing to an address of the other.
+        let error = socket().send("[::1]:9".parse().unwrap(), &[1]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Network);
+        assert!(std::error::Error::source(&error).is_none());
+        assert!(!error.to_string().contains("os error"), "{error}");
     }
 
     /// `each` that ends a drain leaves the rest in the socket.

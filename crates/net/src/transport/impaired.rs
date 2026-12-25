@@ -65,6 +65,16 @@ pub struct ImpairedConfig {
 /// the inner transport's round trip leaves this link's delay out, and the ends above
 /// measure their own.
 ///
+/// **At a server's end** it passes a `Connected` at once and holds an end back, so the
+/// caller has a connection for as long as this link holds datagrams of it after the inner
+/// server gave its seat away: more connections at a time than the inner server has, and
+/// than twice its cap. Each is `Connected` once and then ended, as ever.
+///
+/// **The order of one `poll`** among connections is: what the caller closed since the last,
+/// in the order closed; the inner transport's `Connected`s, in its order; then what this
+/// link held and is due, by the instant it was due and, at one instant, in the inner
+/// transport's order.
+///
 /// Under the conformance suite it answers `Delivery::Unordered` with no loss and
 /// `Delivery::Lossy` with any: its jitter reorders.
 pub struct Impaired<T: Transport> {
@@ -289,5 +299,189 @@ impl<H> Link<H> {
     /// Takes every one `of` answers, in the order they are due.
     fn take(&mut self, of: impl Fn(&H) -> bool) -> Vec<H> {
         self.held.extract_if(.., |_, held| of(held)).map(|(_, held)| held).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lactose_net_host::transport::Datagram;
+
+    use super::*;
+
+    /// A transport that yields what it is told to and keeps what is asked of it.
+    #[derive(Default)]
+    struct Told {
+        yields: Vec<TransportEvent>,
+        sent: Vec<Vec<u8>>,
+        waits: Vec<Duration>,
+    }
+
+    impl Transport for Told {
+        fn send(&mut self, _to: ConnectionId, payload: &[u8]) -> Result<()> {
+            self.sent.push(payload.to_vec());
+            Ok(())
+        }
+
+        fn poll(&mut self, _now: Instant, events: &mut Vec<TransportEvent>) {
+            events.append(&mut self.yields);
+        }
+
+        fn player_key(&self, connection: ConnectionId) -> Option<PlayerKey> {
+            Some(PlayerKey([connection.0 as u8; 16]))
+        }
+
+        fn stats(&self, _connection: ConnectionId) -> Option<LinkStats> {
+            let rtt = Some(Duration::from_millis(5));
+            Some(LinkStats { rtt, loss_permille: Some(3), ..LinkStats::default() })
+        }
+
+        fn disconnect(&mut self, _connection: ConnectionId) {}
+    }
+
+    impl Wait for Told {
+        fn wait(&mut self, at_most: Duration) {
+            self.waits.push(at_most);
+        }
+    }
+
+    const DELAY: Duration = Duration::from_millis(40);
+
+    fn connected(id: u32) -> TransportEvent {
+        TransportEvent::Connected(ConnectionId(id))
+    }
+
+    fn ended(id: u32, reason: DisconnectReason) -> TransportEvent {
+        TransportEvent::Disconnected { connection: ConnectionId(id), reason }
+    }
+
+    fn received(id: u32, byte: u8) -> TransportEvent {
+        TransportEvent::Received(Datagram::new(ConnectionId(id), vec![byte]).unwrap())
+    }
+
+    /// A server's end of `connections` connections behind `impairment` both ways.
+    fn link(impairment: Impairment, connections: u32, now: Instant) -> Impaired<Told> {
+        let inner = Told { yields: (1..=connections).map(connected).collect(), ..Told::default() };
+        let config = ImpairedConfig { send: impairment, receive: impairment, seed: 1 };
+        let mut link = Impaired::new(inner, config);
+        assert_eq!(polled(&mut link, now).len(), connections as usize);
+        link
+    }
+
+    /// What one poll yields, printed: events have no equality.
+    fn polled(link: &mut Impaired<Told>, now: Instant) -> Vec<String> {
+        let mut events = Vec::new();
+        link.poll(now, &mut events);
+        printed(&events)
+    }
+
+    fn printed(events: &[TransportEvent]) -> Vec<String> {
+        events.iter().map(|event| format!("{event:?}")).collect()
+    }
+
+    /// A wait ends when what is held is due, whichever way it goes, and is as asked else.
+    #[test]
+    fn a_wait_ends_when_a_held_datagram_is_due() {
+        let (start, ms) = (Instant::now(), Duration::from_millis);
+        for sends in [true, false] {
+            let mut link = link(Impairment { delay: DELAY, ..Default::default() }, 1, start);
+            link.wait(ms(100));
+            if sends {
+                link.send(ConnectionId(1), &[1]).unwrap();
+            } else {
+                link.inner.yields.push(received(1, 1));
+                assert_eq!(polled(&mut link, start), [""; 0]);
+            }
+            link.wait(ms(100));
+            link.wait(ms(10));
+            polled(&mut link, start + ms(30));
+            link.wait(ms(100));
+            polled(&mut link, start + DELAY);
+            link.wait(ms(100));
+            assert_eq!(link.inner.waits, [ms(100), DELAY, ms(10), ms(10), ms(100)], "{sends}");
+        }
+    }
+
+    /// The inner round trip leaves this link's delay out, so none is told; the inner loss
+    /// is, and the counts are the caller's.
+    #[test]
+    fn an_impaired_link_tells_no_round_trip() {
+        let mut link =
+            link(Impairment { loss_permille: 1000, ..Default::default() }, 1, Instant::now());
+        link.send(ConnectionId(1), &[1, 2]).unwrap();
+        let expected = LinkStats {
+            loss_permille: Some(3),
+            datagrams_sent: 1,
+            bytes_sent: 2,
+            ..LinkStats::default()
+        };
+        assert_eq!(link.stats(ConnectionId(1)), Some(expected));
+    }
+
+    /// One seed with a loss and without: what is not lost is due when it was, or a sweep of
+    /// a link's loss would compare links that differ in more.
+    #[test]
+    fn a_loss_does_not_move_the_delays() {
+        let start = Instant::now();
+        // The step at which the inner transport is given each.
+        let steps = |loss_permille| {
+            let jitter = Duration::from_millis(10);
+            let mut link = link(Impairment { delay: DELAY, jitter, loss_permille }, 1, start);
+            for byte in 0..200 {
+                link.send(ConnectionId(1), &[byte]).unwrap();
+            }
+            let (mut steps, mut given) = (BTreeMap::new(), 0);
+            for step in 0..=100u32 {
+                polled(&mut link, start + Duration::from_micros(500) * step);
+                for payload in &link.inner.sent[given..] {
+                    steps.insert(payload[0], step);
+                }
+                given = link.inner.sent.len();
+            }
+            steps
+        };
+        let (every, some) = (steps(0), steps(250));
+        assert_eq!(every.len(), 200);
+        assert!((100..200).contains(&some.len()), "{} arrived", some.len());
+        assert!(some.iter().all(|(byte, step)| every[byte] == *step), "{every:?} {some:?}");
+    }
+
+    /// Everything one poll can yield, in the order it states, across connections.
+    #[test]
+    fn one_poll_has_one_order() {
+        let start = Instant::now();
+        let mut link = link(Impairment { delay: DELAY, ..Default::default() }, 4, start);
+        link.inner.yields.push(received(3, 3));
+        assert_eq!(polled(&mut link, start), [""; 0]);
+        let remote = DisconnectReason::Remote;
+        link.inner.yields.extend([received(2, 2), ended(3, remote), received(1, 1)]);
+        assert_eq!(polled(&mut link, start + Duration::from_millis(1)), [""; 0]);
+        link.disconnect(ConnectionId(4));
+        link.inner.yields.extend([received(1, 9), connected(5)]);
+        let due = [
+            ended(4, DisconnectReason::Local),
+            connected(5),
+            received(3, 3),
+            ended(3, remote),
+            received(2, 2),
+            received(1, 1),
+        ];
+        // The end of the third is due with its last datagram and so before the second's.
+        assert_eq!(polled(&mut link, start + DELAY + Duration::from_millis(1)), printed(&due));
+    }
+
+    /// At a server's end the caller still has a connection whose seat the inner server gave
+    /// away: more at a time than the inner server's caps allow.
+    #[test]
+    fn a_held_end_leaves_the_caller_its_connection() {
+        let start = Instant::now();
+        let mut link = link(Impairment { delay: DELAY, ..Default::default() }, 1, start);
+        let remote = DisconnectReason::Remote;
+        for id in 2..=5 {
+            link.inner.yields.extend([received(id - 1, 7), ended(id - 1, remote), connected(id)]);
+            assert_eq!(polled(&mut link, start), printed(&[connected(id)]));
+        }
+        assert_eq!((1..=5).filter(|&id| link.player_key(ConnectionId(id)).is_some()).count(), 5);
+        polled(&mut link, start + DELAY);
+        assert_eq!((1..=5).filter(|&id| link.player_key(ConnectionId(id)).is_some()).count(), 1);
     }
 }

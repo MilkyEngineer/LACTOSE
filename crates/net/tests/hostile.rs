@@ -26,7 +26,10 @@ static ALLOCATOR: TaggedAlloc = TaggedAlloc::system();
 /// How many datagrams each parser is given, in the test profile and in release alike.
 const DATAGRAMS: usize = 400_000;
 
-/// The most one parse may allocate.
+/// The most one parse may allocate, as [`TaggedAlloc`] counts it: a room that is freed
+/// before the parse returns is one allocation whatever its size, and one that grows in
+/// place of a new one is none. So a cap of none is held whole, and any other says nothing of
+/// how large a parser's room gets for a while.
 #[derive(Clone, Copy)]
 struct Cap {
     allocations: u64,
@@ -183,13 +186,14 @@ fn transport_datagrams(seed: u64) -> Vec<Vec<u8>> {
     packets.iter().map(encoded).collect()
 }
 
-/// The transport's datagrams: none allocates, but for the error of one that is refused;
-/// what one borrows lies within it, up to its end; and it has one byte form.
+/// The transport's datagrams: none allocates, one that is refused among them; what one
+/// borrows lies within it, up to its end, and within the bound its field has; and it has one
+/// byte form.
 #[test]
 fn no_datagram_breaks_the_transports_parser() {
-    let refusal = Cap { allocations: 1, bytes: 256 };
+    let nothing = Cap { allocations: 0, bytes: 0 };
     let parse = |bytes: &[u8]| UdpPacket::parse(bytes).map(|_| ());
-    let accepted = attack(41, &transport_datagrams(40), refusal, parse, |bytes| {
+    let accepted = attack(41, &transport_datagrams(40), nothing, parse, |bytes| {
         let scope = AllocTag::Tools.scope();
         let before = ALLOCATOR.stats(AllocTag::Tools).total_allocations;
         let packet = UdpPacket::parse(bytes).expect("it parsed before");
@@ -197,6 +201,18 @@ fn no_datagram_breaks_the_transports_parser() {
         drop(scope);
         assert_eq!(allocations, 0, "for {packet:?}");
         assert!(bytes.len() <= MAX_DATAGRAM_BYTES + TRANSPORT_HEADROOM_BYTES);
+        // What `encode` would refuse it refuses through the parser, so the bounds are stated
+        // here again.
+        match packet {
+            UdpPacket::Data { payload, .. } => {
+                assert!((1..=MAX_DATAGRAM_BYTES).contains(&payload.len()), "{packet:?}");
+            }
+            UdpPacket::Connect { credential, .. } => {
+                assert!(credential.len() <= MAX_CREDENTIAL_BYTES, "{packet:?}");
+            }
+            UdpPacket::Cookie { cookie, .. } => assert_eq!(cookie.len(), COOKIE_BYTES),
+            _ => {}
+        }
         if let UdpPacket::Data { payload: tail, .. }
         | UdpPacket::Connect { credential: tail, .. }
         | UdpPacket::Cookie { cookie: tail, .. } = packet

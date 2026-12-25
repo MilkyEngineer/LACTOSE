@@ -71,9 +71,24 @@ impl Table {
 
     /// Steps the time by a poll that reads nothing.
     fn pass(&mut self, time: Duration) {
+        self.poll(time, &[]);
+    }
+
+    /// Steps the time by a poll that reads `datagrams`.
+    fn poll(&mut self, time: Duration, datagrams: &[(Vec<u8>, SocketAddr)]) {
         self.now += time;
-        self.end.begin(self.now, &mut self.events);
-        self.end.time_out(self.now, &mut self.events);
+        let now = self.now;
+        self.end.pass(now, &mut self.events, |end, events| {
+            for (bytes, from) in datagrams {
+                end.receive(Received::Datagram(bytes, *from), now, events);
+            }
+        });
+    }
+
+    /// As `UdpServer::disconnect`, but for the close it sends.
+    fn close(&mut self, connection: ConnectionId) {
+        self.end.forget(connection).expect("it was live");
+        self.end.ended.push(connection);
     }
 
     fn give(&mut self, bytes: &[u8], from: SocketAddr) -> Option<Vec<u8>> {
@@ -83,7 +98,9 @@ impl Table {
         Some(answer.to_vec())
     }
 
+    /// A hello and its cookie, in a poll of their own: one poll answers a bounded number.
     fn cookie(&mut self, nonce: u64, from: SocketAddr) -> [u8; COOKIE_BYTES] {
+        self.pass(Duration::ZERO);
         let answer = self.give(&bytes(&UdpPacket::Hello { nonce }), from).expect("a cookie");
         match UdpPacket::parse(&answer) {
             Ok(UdpPacket::Cookie { nonce: answered, cookie }) if answered == nonce => {
@@ -313,12 +330,188 @@ fn a_connect_that_repeats_an_ended_connection_is_dropped() {
     }
 }
 
+/// One key of one address dials and leaves as fast as it can: it makes four connections for
+/// each its cap allows, whatever the key, and one more when the first is forgotten. Nobody
+/// else is refused for it.
+#[test]
+fn an_address_ends_a_bounded_number_of_connections() {
+    for (per_address, bound) in [(4, 16), (32, 128)] {
+        if cfg!(miri) && bound > 16 {
+            continue;
+        }
+        let mut table = Table::new(64, per_address);
+        assert_eq!(per_address * CLOSED_PER_ADDRESS_CAP, bound);
+        let from = |nonce: u64| SocketAddr::new(host(1).ip(), 4000 + nonce as u16);
+        for nonce in 0..bound as u64 {
+            table.dial(nonce, key(1), from(nonce)).unwrap();
+            table.close(ConnectionId(table.end.last));
+        }
+        table.pass(Duration::from_secs(2 * COOKIE_SECONDS) - Duration::from_millis(1));
+        for player in [1, 2] {
+            assert_eq!(table.dial(1_000, key(player), host(1)), Err(UdpRefusal::AddressFull));
+        }
+        table.dial(1, key(1), host(2)).unwrap();
+        table.pass(Duration::from_millis(1));
+        table.dial(1_000, key(1), host(1)).unwrap();
+    }
+}
+
+/// The hellos of one poll past its bound are counted and get no cookie; the next poll
+/// answers again, and with it the client whose hello was among them.
+#[test]
+fn a_poll_answers_a_bounded_number_of_hellos() {
+    let mut table = Table::new(8, 8);
+    let mut client = Dialler::new(1);
+    let hello = bytes(&UdpPacket::Hello { nonce: 1 });
+    let answered = (0..40).filter(|&index| table.give(&hello, host(index)).is_some()).count();
+    assert_eq!((answered, table.end.counters.hellos_over), (MAX_HELLOS_PER_POLL, 8));
+    let first = client.poll(table.now, &[]).expect("a hello");
+    assert_eq!(table.give(&first, client.own), None);
+    assert_eq!(table.end.counters.hellos_over, 9);
+    // What is no hello is taken all the same.
+    assert_eq!(table.give(&connect(1, &[0; COOKIE_BYTES], key(1)), host(1)), None);
+    assert_eq!(table.end.counters.bad_cookie, 1);
+    table.pass(DIAL_RESEND);
+    let again = client.poll(table.now, &[]).expect("the hello again");
+    let cookie = table.give(&again, client.own).expect("a cookie");
+    let connect = client.poll(table.now, &[(cookie, host(SERVER))]).expect("a connect");
+    let accept = table.give(&connect, client.own).expect("an accept");
+    client.poll(table.now, &[(accept, host(SERVER))]);
+    assert_events(&client.events, &[TransportEvent::Connected(THE_SERVER)]);
+}
+
+/// Everything one poll can yield, in the order it states: what its owner closed, in the
+/// order closed; what the socket held; who timed out.
+#[test]
+fn one_poll_has_one_order() {
+    let mut table = Table::new(8, 8);
+    let tokens: Vec<u64> =
+        (0..5).map(|player| table.dial(1, key(player), host(player as u32)).unwrap()).collect();
+    table.close(ConnectionId(3));
+    table.close(ConnectionId(1));
+    table.events.clear();
+    let data = bytes(&UdpPacket::Data { token: tokens[4], payload: b"five" });
+    let close = bytes(&UdpPacket::Close { token: tokens[3] });
+    table.poll(CONNECTION_TIMEOUT, &[(data, host(4)), (close, host(3))]);
+    let ended = |id, reason| TransportEvent::Disconnected { connection: ConnectionId(id), reason };
+    let five = Datagram::new(ConnectionId(5), b"five".to_vec()).unwrap();
+    assert_events(
+        &table.events,
+        &[
+            ended(3, DisconnectReason::Local),
+            ended(1, DisconnectReason::Local),
+            TransportEvent::Received(five),
+            ended(4, DisconnectReason::Remote),
+            ended(2, DisconnectReason::TimedOut),
+        ],
+    );
+}
+
+/// A peer heard at nine seconds stands at ten and is gone at nineteen, at either end; what
+/// lies in the socket behind the bound of a poll is not heard yet.
+#[test]
+fn a_silence_is_counted_from_the_last_datagram_read() {
+    let mut table = Table::new(8, 8);
+    let token = table.dial(1, key(1), host(1)).unwrap();
+    let mut client = Dialler::new(1);
+    let (nonce, began) = (client.end.dial.nonce, table.now);
+    client.poll(began, &[(bytes(&UdpPacket::Accept { nonce, token }), host(SERVER))]);
+    let data = bytes(&UdpPacket::Data { token, payload: b"here" });
+    for (seconds, heard, events) in [(9, true, 2), (10, false, 2), (18, false, 2), (19, false, 3)] {
+        let now = began + Duration::from_secs(seconds);
+        let read = |from| if heard { vec![(data.clone(), from)] } else { Vec::new() };
+        table.poll(now - table.now, &read(host(1)));
+        client.poll(now, &read(host(SERVER)));
+        assert_eq!(table.events.len(), events, "the server at {seconds} s: {:?}", table.events);
+        assert_eq!(client.events.len(), events, "the client at {seconds} s: {:?}", client.events);
+    }
+    for (events, connection) in [(&table.events, ConnectionId(1)), (&client.events, THE_SERVER)] {
+        let reason = DisconnectReason::TimedOut;
+        assert_events(&events[2..], &[TransportEvent::Disconnected { connection, reason }]);
+    }
+}
+
+/// A payload over what a datagram may hold loses its sender that datagram and nothing else, at
+/// both ends, whether the parser refuses it or an end does whose parser let it through.
+#[test]
+fn a_payload_over_its_bound_costs_the_datagram_alone() {
+    let mut table = Table::new(8, 8);
+    let token = table.dial(1, key(1), host(1)).unwrap();
+    let mut client = Dialler::new(1);
+    let accept = UdpPacket::Accept { nonce: client.end.dial.nonce, token };
+    client.poll(table.now, &[(bytes(&accept), host(SERVER))]);
+    let mut over = bytes(&UdpPacket::Data { token, payload: &[7; MAX_DATAGRAM_BYTES] });
+    over.push(7);
+    table.poll(Duration::ZERO, &[(over.clone(), host(1))]);
+    client.poll(table.now, &[(over.clone(), host(SERVER))]);
+    assert_eq!((table.end.counters.malformed, client.end.counters.malformed), (1, 1));
+    assert_eq!((table.events.len(), client.events.len()), (1, 1), "both are connected, no more");
+    over.pop();
+    table.poll(Duration::ZERO, &[(over.clone(), host(1))]);
+    client.poll(table.now, &[(over, host(SERVER))]);
+    for events in [&table.events, &client.events] {
+        assert!(matches!(&events[1..], [TransportEvent::Received(_)]), "{events:?}");
+    }
+}
+
+/// The last ID is given, and after it none again.
+#[test]
+fn a_server_out_of_ids_is_full() {
+    let mut table = Table::new(8, 8);
+    table.end.last = u32::MAX - 1;
+    table.dial(1, key(1), host(1)).unwrap();
+    assert!(table.end.connections.contains_key(&ConnectionId(u32::MAX)));
+    table.close(ConnectionId(u32::MAX));
+    assert_eq!(table.dial(1, key(2), host(2)), Err(UdpRefusal::Full));
+    assert!(table.end.connections.is_empty());
+}
+
+/// What each address dialled is sent to, and what the client's socket is bound to.
+#[test]
+fn a_dial_leaves_from_the_family_it_goes_to() {
+    for (dialled, sent_to, bound_to) in [
+        ("127.0.0.1:7", "127.0.0.1:7", "127.0.0.1:0"),
+        ("192.0.2.1:7", "192.0.2.1:7", "0.0.0.0:0"),
+        ("[::ffff:127.0.0.1]:7", "127.0.0.1:7", "127.0.0.1:0"),
+        ("[::ffff:192.0.2.1]:7", "192.0.2.1:7", "0.0.0.0:0"),
+        ("[::1]:7", "[::1]:7", "[::1]:0"),
+        ("[2001:db8::1]:7", "[2001:db8::1]:7", "[::]:0"),
+    ] {
+        let at = |text: &str| text.parse::<SocketAddr>().unwrap();
+        assert_eq!(route(at(dialled)), (at(sent_to), at(bound_to)), "{dialled}");
+    }
+}
+
+/// A close is sent as often as the wire says, since each of them may be lost.
+#[test]
+#[cfg_attr(miri, ignore = "a socket")]
+fn a_close_is_repeated() {
+    let at = || Socket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let (mut hears, closes) = (at(), at());
+    close(&closes, hears.local_address().unwrap(), 7, &mut Vec::new());
+    // Behind the closes, so that one too many is read before it.
+    closes.send(hears.local_address().unwrap(), &[0]).unwrap();
+    let (began, mut read) = (Instant::now(), Vec::new());
+    while read.last().is_none_or(|last| last != &[0]) {
+        hears.drain(|_, received| {
+            if let Received::Datagram(bytes, _) = received {
+                read.push(bytes.to_vec());
+            }
+            true
+        });
+        assert!(began.elapsed() < Duration::from_secs(60), "the closes, only {read:?}");
+    }
+    let close = bytes(&UdpPacket::Close { token: 7 });
+    assert_eq!(read[..read.len() - 1], vec![close; CLOSE_REPEATS]);
+}
+
 #[test]
 #[cfg_attr(miri, ignore = "a thousand dials, each of which hashes, on one thread")]
 fn what_is_remembered_of_ended_connections_is_bounded() {
     let mut table = Table::new(8, 8);
     let extra = 10;
     let count = MAX_CLOSED_REMEMBERED as u32 + extra;
+    let last = host(count - 1);
     for index in 0..count {
         table.dial(1, key(1), host(index)).unwrap();
         table.end.forget(ConnectionId(index + 1)).unwrap();
@@ -326,6 +519,7 @@ fn what_is_remembered_of_ended_connections_is_bounded() {
     assert_eq!(table.end.closed.len(), MAX_CLOSED_REMEMBERED);
     let oldest = table.end.closed.front().unwrap().peer;
     assert!(oldest == Peer::of(host(extra)), "the oldest go first");
+    assert!(table.end.closed.back().unwrap().peer == Peer::of(last));
 }
 
 /// Four keys of one address dial twice each: they hold four of the server's cap, so that a
@@ -454,17 +648,12 @@ impl Dialler {
 
     /// One poll that reads `datagrams`, as `UdpClient::poll` is.
     fn poll(&mut self, now: Instant, datagrams: &[(Vec<u8>, SocketAddr)]) -> Option<Vec<u8>> {
-        if !self.end.begin(now, &mut self.events) {
-            return None;
-        }
-        let ended = datagrams.iter().find_map(|(bytes, from)| {
-            self.end.receive(Received::Datagram(bytes, *from), now, &mut self.events)
+        let step = self.end.pass(now, &mut self.events, |end, events| {
+            datagrams.iter().find_map(|(bytes, from)| {
+                end.receive(Received::Datagram(bytes, *from), now, events)
+            })
         });
-        match ended {
-            Some(reason) => self.end.over(reason, &mut self.events),
-            None => self.end.time_out(now, &mut self.events),
-        }
-        self.end.step(now).map(<[u8]>::to_vec)
+        step.map(<[u8]>::to_vec)
     }
 }
 

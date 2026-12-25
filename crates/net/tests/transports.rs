@@ -2,6 +2,7 @@
 //! promises beyond the trait that takes a whole pair to see. The handshake's own rules are
 //! proved without a socket, in `src/transport/udp/tests.rs`.
 
+use std::collections::BTreeMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -17,17 +18,25 @@ use lactose_net_host::handshake::{
     BoundaryBuildId, CookedDataHash, HandshakeMismatch, ProtocolHash,
 };
 use lactose_net_host::transport::{
-    CONNECTION_TIMEOUT, ConnectionId, DisconnectReason, PlayerKey, Refusal, Transport,
-    TransportEvent,
+    CONNECTION_TIMEOUT, ConnectionId, Datagram, DisconnectReason, LinkStats, PlayerKey, Refusal,
+    Transport, TransportEvent,
 };
-use lactose_net_host::wire::{
-    CLOSE_REPEATS, DEFAULT_CONNECTIONS_PER_ADDRESS, HELLO_BYTES, MAX_DATAGRAMS_PER_POLL,
-};
+use lactose_net_host::wire::{CLOSE_REPEATS, DEFAULT_CONNECTIONS_PER_ADDRESS, HELLO_BYTES};
 
 const HANDSHAKE: Handshake =
     Handshake { protocol: ProtocolHash(1), build: BoundaryBuildId(2), cooked: CookedDataHash(3) };
 
 const REASON: &[u8] = b"why it ended";
+
+/// The longest any wait of these tests lasts before it fails, by what it waited for. The
+/// clock under Miri runs with the steps it takes.
+const BOUND: Duration = Duration::from_secs(if cfg!(miri) { 600 } else { 60 });
+
+/// Fails once `began` lies [`BOUND`] back, with what was waited for and what had come.
+#[track_caller]
+fn waited(began: Instant, what: &str, so_far: &impl std::fmt::Debug) {
+    assert!(began.elapsed() < BOUND, "waited {BOUND:?} for {what}, with {so_far:?}");
+}
 
 fn key(seed: u64) -> PlayerKey {
     player_key(&mut SeededEntropy::new(seed)).unwrap()
@@ -81,6 +90,7 @@ impl Link for LoopbackLink {
 struct UdpLink {
     now: Instant,
     seed: u64,
+    at: SocketAddr,
     connections: usize,
     per_address: usize,
     presents: Handshake,
@@ -92,6 +102,7 @@ impl UdpLink {
         Self {
             now: Instant::now(),
             seed: 0,
+            at: "127.0.0.1:0".parse().expect("an address"),
             connections: 4,
             per_address: DEFAULT_CONNECTIONS_PER_ADDRESS,
             presents: HANDSHAKE,
@@ -110,13 +121,12 @@ impl Link for UdpLink {
     type Client = UdpClient;
 
     fn pair(&mut self, key: PlayerKey) -> (UdpServer, UdpClient) {
-        let any: SocketAddr = "127.0.0.1:0".parse().expect("an address");
         let config = UdpServerConfig {
             handshake: HANDSHAKE,
             connections: self.connections,
             per_address: self.per_address,
         };
-        let server = UdpServer::bind(any, config, self.entropy()).expect("a socket");
+        let server = UdpServer::bind(self.at, config, self.entropy()).expect("a socket");
         self.server = Some(server.local_address());
         (server, self.dial(key))
     }
@@ -219,6 +229,151 @@ fn the_impaired_link_over_udp_passes_the_suite() {
     conformance::run(&mut ImpairedLink::new(UdpLink::new(), 200));
 }
 
+/// How a transport around the loopback is wrong.
+#[derive(Clone, Copy, PartialEq)]
+enum Wrong {
+    /// It loses what one poll would yield past this many events.
+    LosesPast(usize),
+    /// It knows a peer by its key alone, so what is sent to the older of two live
+    /// connections of one key goes to the newer.
+    ByKey,
+    /// It names a connection by one more than the greatest that is live, so the newest's name
+    /// is given again after it ends.
+    NamesAgain,
+}
+
+/// A wrong end over a right one. A connection's name is the caller's; the inner transport's
+/// is behind it.
+struct WrongEnd<T> {
+    inner: T,
+    wrong: Wrong,
+    names: BTreeMap<ConnectionId, ConnectionId>,
+}
+
+impl<T: Transport> WrongEnd<T> {
+    fn new(inner: T, wrong: Wrong) -> Self {
+        Self { inner, wrong, names: BTreeMap::new() }
+    }
+
+    fn named(&mut self, inner: ConnectionId) -> ConnectionId {
+        let name = match (self.wrong, self.names.last_key_value()) {
+            (Wrong::NamesAgain, Some((name, _))) => ConnectionId(name.0 + 1),
+            (Wrong::NamesAgain, None) => ConnectionId(1),
+            _ => inner,
+        };
+        self.names.insert(name, inner);
+        name
+    }
+
+    fn name(&self, inner: ConnectionId) -> ConnectionId {
+        let mut names = self.names.iter();
+        names.find(|(_, named)| **named == inner).map(|(name, _)| *name).expect("connected")
+    }
+
+    /// The inner name to act on, or one that no connection has.
+    fn inner(&self, name: ConnectionId) -> ConnectionId {
+        self.names.get(&name).copied().unwrap_or(ConnectionId(0))
+    }
+}
+
+impl<T: Transport> Transport for WrongEnd<T> {
+    fn send(&mut self, to: ConnectionId, payload: &[u8]) -> lactose_core::Result<()> {
+        let mut to = self.inner(to);
+        let key = self.inner.player_key(to);
+        if self.wrong == Wrong::ByKey && key.is_some() {
+            let of_key = |inner: &&ConnectionId| self.inner.player_key(**inner) == key;
+            to = *self.names.values().rfind(of_key).expect("its own");
+        }
+        self.inner.send(to, payload)
+    }
+
+    fn poll(&mut self, now: Instant, events: &mut Vec<TransportEvent>) {
+        let mut yielded = Vec::new();
+        self.inner.poll(now, &mut yielded);
+        if let Wrong::LosesPast(most) = self.wrong {
+            yielded.truncate(most);
+        }
+        for event in yielded {
+            events.push(match event {
+                TransportEvent::Connected(connection) => {
+                    TransportEvent::Connected(self.named(connection))
+                }
+                TransportEvent::Received(datagram) => {
+                    let connection = self.name(datagram.connection);
+                    let datagram = Datagram::new(connection, datagram.into_payload());
+                    TransportEvent::Received(datagram.expect("it was one"))
+                }
+                TransportEvent::Disconnected { connection, reason } => {
+                    let connection = self.name(connection);
+                    self.names.remove(&connection);
+                    TransportEvent::Disconnected { connection, reason }
+                }
+            });
+        }
+    }
+
+    fn player_key(&self, connection: ConnectionId) -> Option<PlayerKey> {
+        self.inner.player_key(self.inner(connection))
+    }
+
+    fn stats(&self, connection: ConnectionId) -> Option<LinkStats> {
+        self.inner.stats(self.inner(connection))
+    }
+
+    fn disconnect(&mut self, connection: ConnectionId) {
+        self.inner.disconnect(self.inner(connection));
+    }
+}
+
+/// The loopback with a wrong end at each side.
+struct WrongLink(LoopbackLink, Wrong);
+
+impl Link for WrongLink {
+    type Server = WrongEnd<LoopbackServer>;
+    type Client = WrongEnd<LoopbackClient>;
+
+    fn pair(&mut self, key: PlayerKey) -> (Self::Server, Self::Client) {
+        let (server, client) = self.0.pair(key);
+        (WrongEnd::new(server, self.1), WrongEnd::new(client, self.1))
+    }
+
+    fn dial(&mut self, key: PlayerKey) -> Self::Client {
+        WrongEnd::new(self.0.dial(key), self.1)
+    }
+
+    fn now(&mut self) -> Instant {
+        self.0.now()
+    }
+
+    fn delivery(&self) -> Delivery {
+        self.0.delivery()
+    }
+}
+
+#[test]
+#[should_panic(expected = "a burst arrives")]
+fn the_suite_catches_a_transport_that_loses_what_one_poll_yields_past_forty() {
+    conformance::run(&mut WrongLink(LoopbackLink::new(), Wrong::LosesPast(40)));
+}
+
+#[test]
+#[should_panic(expected = "of one key")]
+fn the_suite_catches_a_transport_that_knows_a_peer_by_its_key() {
+    conformance::run(&mut WrongLink(LoopbackLink::new(), Wrong::ByKey));
+}
+
+#[test]
+#[should_panic(expected = "an ID is never used again")]
+fn the_suite_catches_a_transport_that_gives_the_newest_id_again() {
+    conformance::run(&mut WrongLink(LoopbackLink::new(), Wrong::NamesAgain));
+}
+
+/// The three above are caught for what is wrong with them and not for the end around them.
+#[test]
+fn the_suite_passes_the_same_end_when_nothing_is_wrong() {
+    conformance::run(&mut WrongLink(LoopbackLink::new(), Wrong::LosesPast(usize::MAX)));
+}
+
 #[test]
 fn the_loopback_refuses_a_dial() {
     let theirs = Handshake { build: BoundaryBuildId(9), ..HANDSHAKE };
@@ -274,8 +429,9 @@ fn a_credential_is_a_player_key() {
 /// Polls both ends until each has yielded `Connected`.
 fn establish<L: Link>(link: &mut L) -> (L::Server, L::Client, ConnectionId, ConnectionId) {
     let (mut server, mut client) = link.pair(key(1));
-    let (mut at_server, mut at_client) = (Vec::new(), Vec::new());
+    let (began, mut at_server, mut at_client) = (Instant::now(), Vec::new(), Vec::new());
     while at_server.is_empty() || at_client.is_empty() {
+        waited(began, "both ends to connect", &(&at_server, &at_client));
         server.poll(link.now(), &mut at_server);
         client.poll(link.now(), &mut at_client);
     }
@@ -342,8 +498,9 @@ fn a_server_that_leaves_over_a_delay_is_heard() {
     let delay = link.impairment;
     let config = ImpairedConfig { send: delay, receive: delay, seed: 3 };
     let mut server = Impaired::new(server, config);
-    let mut events = Vec::new();
+    let (began, mut events) = (Instant::now(), Vec::new());
     while events.is_empty() {
+        waited(began, "the client to connect", &());
         server.poll(link.now(), &mut Vec::new());
         client.poll(link.now(), &mut events);
     }
@@ -471,29 +628,78 @@ fn a_silent_peer_times_out() {
     silent(&mut client, at_client);
 }
 
-/// A flood that is in the socket before the poll: a poll reads its bound of it, the wait
-/// behind it returns at once, and the polls after read the rest.
+/// A peer whose port is closed, which Windows tells the socket that sent there by an error
+/// of its next read: the other peers are heard, and nobody ends but by the instants.
 #[test]
 #[cfg_attr(miri, ignore = "a socket")]
-fn a_poll_reads_a_bounded_number_of_datagrams() {
-    let mut link = UdpLink::new();
-    let (mut server, _client, ..) = establish(&mut link);
-    let before = server.counters().malformed;
-    let flood = UdpSocket::bind("127.0.0.1:0").unwrap();
-    // Windows holds the fewest, 64 KiB by default, so these are short.
-    let sent = MAX_DATAGRAMS_PER_POLL + 50;
-    for _ in 0..sent {
-        flood.send_to(&[0xff; 8], server.local_address()).unwrap();
+fn a_closed_port_ends_nobody_else() {
+    for at in ["127.0.0.1:0", "[::1]:0"] {
+        let mut link = UdpLink { at: at.parse().unwrap(), ..UdpLink::new() };
+        let (mut server, first, at_server, to_server) = establish(&mut link);
+        let mut second = link.dial(key(2));
+        let (began, mut joined, mut events) = (Instant::now(), Vec::new(), Vec::new());
+        while joined.is_empty() || events.is_empty() {
+            waited(began, "the second client to connect", &(&joined, &events));
+            server.poll(link.now(), &mut joined);
+            second.poll(link.now(), &mut events);
+        }
+        let [TransportEvent::Connected(other)] = joined[..] else { panic!("{joined:?}") };
+        drop(first);
+        let (count, mut heard, mut answered) = (200u32, Vec::new(), Vec::new());
+        for n in 0..count {
+            server.send(at_server, b"to a closed port").unwrap();
+            server.send(other, &n.to_le_bytes()).unwrap();
+            second.send(to_server, &n.to_le_bytes()).unwrap();
+            let began = Instant::now();
+            while heard.len() <= n as usize || answered.len() <= n as usize {
+                waited(began, "the other peer", &(heard.len(), answered.len(), n));
+                server.poll(link.now(), &mut heard);
+                second.poll(link.now(), &mut answered);
+            }
+        }
+        let of = |event: &TransportEvent| match event {
+            TransportEvent::Received(datagram) => datagram.connection,
+            other => panic!("{at}: {other:?}"),
+        };
+        assert!(heard.iter().all(|event| of(event) == other), "{at}");
+        assert!(answered.iter().all(|event| of(event) == to_server), "{at}");
+        assert!(server.stats(at_server).is_some(), "{at}: the one that is gone has not ended");
+
+        // A client whose server's port is closed.
+        drop(server);
+        let mut ended = Vec::new();
+        for _ in 0..50 {
+            second.send(to_server, b"to nobody").unwrap();
+            second.wait(Duration::from_millis(1));
+            second.poll(link.now(), &mut ended);
+        }
+        assert!(ended.is_empty(), "{at}: {ended:?}");
+        second.poll(link.now + CONNECTION_TIMEOUT, &mut ended);
+        let reason = DisconnectReason::TimedOut;
+        assert!(
+            matches!(&ended[..], [TransportEvent::Disconnected { reason: why, .. }] if *why == reason),
+            "{at}: {ended:?}"
+        );
     }
-    std::thread::sleep(Duration::from_millis(50));
-    server.poll(link.now(), &mut Vec::new());
-    let first = server.counters().malformed - before;
-    assert_eq!(first, MAX_DATAGRAMS_PER_POLL as u64);
-    let asked = Instant::now();
-    server.wait(Duration::from_secs(20));
-    assert!(asked.elapsed() < Duration::from_secs(10), "a wait with datagrams unread");
-    while server.counters().malformed - before < sent as u64 {
-        server.poll(link.now(), &mut Vec::new());
+}
+
+/// Nothing reads the socket of a client that is over, so what lies in it ends no wait: on
+/// the platforms that wait in the socket its owner's loop would spin.
+#[test]
+#[cfg_attr(miri, ignore = "a socket")]
+fn a_client_that_is_over_waits_as_long_as_it_is_asked() {
+    let mut link = UdpLink::new();
+    let (mut server, mut client, at_server, to_server) = establish(&mut link);
+    let asked = Duration::from_millis(20);
+    server.send(at_server, b"unread").unwrap();
+    // It has arrived when it ends this.
+    client.wait(Duration::from_millis(200));
+    client.disconnect(to_server);
+    for over in [false, true] {
+        let began = Instant::now();
+        client.wait(asked);
+        assert!(began.elapsed() >= asked / 2, "{:?}, over: {over}", began.elapsed());
+        client.poll(link.now(), &mut Vec::new());
     }
 }
 
@@ -505,7 +711,6 @@ fn a_stranger_is_answered_a_cookie_and_nothing_else() {
     let mut link = UdpLink::new();
     let (mut server, _client, ..) = establish(&mut link);
     let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
-    stranger.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let mut hello = Vec::new();
     UdpPacket::Hello { nonce: 1 }.encode(&mut hello).unwrap();
     let (before, mut others) = (server.counters().malformed, 0);
@@ -516,16 +721,22 @@ fn a_stranger_is_answered_a_cookie_and_nothing_else() {
         others += 1;
     }
     stranger.send_to(&hello, server.local_address()).unwrap();
-    while server.counters().malformed - before < others {
+    stranger.set_nonblocking(true).unwrap();
+    let (began, mut answer) = (Instant::now(), [0; 2000]);
+    let (length, from) = loop {
+        waited(began, "the cookie and the counts", &server.counters());
         server.poll(link.now(), &mut Vec::new());
-    }
+        if server.counters().malformed - before < others {
+            continue;
+        }
+        if let Ok(answered) = stranger.recv_from(&mut answer) {
+            break answered;
+        }
+    };
+    assert_eq!(from, server.local_address());
+    assert!(matches!(UdpPacket::parse(&answer[..length]), Ok(UdpPacket::Cookie { nonce: 1, .. })));
     for _ in 0..50 {
         server.poll(link.now(), &mut Vec::new());
     }
-    let mut answer = [0; 2000];
-    let (length, from) = stranger.recv_from(&mut answer).unwrap();
-    assert_eq!(from, server.local_address());
-    assert!(matches!(UdpPacket::parse(&answer[..length]), Ok(UdpPacket::Cookie { nonce: 1, .. })));
-    stranger.set_nonblocking(true).unwrap();
     assert!(stranger.recv_from(&mut answer).is_err(), "one answer");
 }

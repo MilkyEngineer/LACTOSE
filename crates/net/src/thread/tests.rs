@@ -3,15 +3,17 @@
 //! behind a mutex and a transport of this crate under it. `README.md`, "Proof", says which
 //! of these lane `net-pack` repeats over the real halves.
 
+use std::fmt::Debug;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
+use lactose_core::ThreadClass;
 use lactose_net_host::Handshake;
 use lactose_net_host::transport::{ConnectionId, DisconnectReason, PlayerKey, TransportEvent};
 use lactose_net_host::wire::{CLOSE_REPEATS, MAX_DATAGRAMS_PER_POLL};
-use lactose_task::StdPlatform;
+use lactose_task::{CoreTopology, StdPlatform};
 
 use super::*;
 use crate::random::{SeededEntropy, player_key};
@@ -20,6 +22,24 @@ use crate::transport::{
 };
 
 const REASON: &[u8] = b"why it ended";
+
+/// The longest any wait of these tests lasts before it fails, by what it waited for. The
+/// clock under Miri runs with the steps it takes.
+const BOUND: Duration = Duration::from_secs(if cfg!(miri) { 600 } else { 60 });
+
+/// Fails once `began` lies [`BOUND`] back, with what was waited for and what had come.
+#[track_caller]
+fn waited(began: Instant, what: &str, so_far: &impl Debug) {
+    assert!(began.elapsed() < BOUND, "waited {BOUND:?} for {what}, with {so_far:?}");
+}
+
+/// `thread.stop()`, bounded.
+#[track_caller]
+fn stopped<H: NetworkHalf>(thread: NetworkThread<H>) -> Result<H> {
+    let (stopped, stops) = channel();
+    thread::spawn(move || stopped.send(thread.stop()));
+    stops.recv_timeout(BOUND).expect("`stop` returns")
+}
 
 /// What the test hands the half, as a session half does.
 enum Told {
@@ -156,8 +176,9 @@ where
     S: Transport + Wait,
     C: Transport,
 {
-    let mut events = Vec::new();
+    let (began, mut events) = (Instant::now(), Vec::new());
     while events.is_empty() || server.connections.is_empty() {
+        waited(began, "both ends to connect", &(&events, &server.connections));
         sealed::Sealed::pump(&mut server, Instant::now());
         client.poll(Instant::now(), &mut events);
         thread::yield_now();
@@ -169,8 +190,9 @@ where
 /// Polls `client` until its connection ends, and gives what it heard before that and why it
 /// ended.
 fn hear(client: &mut impl Transport) -> (Vec<Vec<u8>>, DisconnectReason) {
-    let mut heard = Vec::new();
+    let (began, mut heard) = (Instant::now(), Vec::new());
     loop {
+        waited(began, "the end of the connection", &heard);
         let mut events = Vec::new();
         client.poll(Instant::now(), &mut events);
         for event in events {
@@ -192,7 +214,7 @@ fn held_open(pump: u64) -> (Inside, Receiver<()>, Sender<()>) {
     let inside: Inside = Box::new(move |count| {
         if count == pump {
             is_open.send(()).unwrap();
-            released.recv().unwrap();
+            released.recv_timeout(BOUND).expect("the test releases the pump");
         }
     });
     (inside, open, release)
@@ -210,11 +232,13 @@ where
     let (inside, open, release) = held_open(held);
     half.inside = inside;
     let thread = NetworkThread::spawn(&StdPlatform, "network", half).unwrap();
-    open.recv().unwrap();
+    open.recv_timeout(BOUND).expect("the pump that is held open");
     mailbox.lock().unwrap().push(Told::Leave);
     let shared = Arc::clone(&thread.shared);
-    let stopping = thread::spawn(move || thread.stop());
+    let stopping = thread::spawn(move || stopped(thread));
+    let began = Instant::now();
     while !shared.stop.load(Ordering::Acquire) {
+        waited(began, "the flag of `stop`", &());
         thread::yield_now();
     }
     release.send(()).unwrap();
@@ -245,12 +269,13 @@ fn a_handle_dropped_against_a_running_pump_ends_the_thread_behind_the_reason() {
     let (dropped, was_dropped) = channel();
     half.dropped = Some(dropped);
     let thread = NetworkThread::spawn(&StdPlatform, "network", half).unwrap();
-    open.recv().unwrap();
+    open.recv_timeout(BOUND).expect("the pump that is held open");
     mailbox.lock().unwrap().push(Told::Leave);
     drop(thread);
     // The pump is still held: the drop returned without it.
     release.send(()).unwrap();
-    assert_eq!(was_dropped.recv().unwrap().as_deref(), Some("network"));
+    let by = was_dropped.recv_timeout(BOUND).expect("the half is dropped");
+    assert_eq!(by.as_deref(), Some("network"));
     assert_eq!(hear(&mut client), (vec![REASON.to_vec(); CLOSE_REPEATS], DisconnectReason::Remote));
 }
 
@@ -262,7 +287,8 @@ fn a_handle_dropped_alone_ends_the_thread() {
     let (dropped, was_dropped) = channel();
     half.dropped = Some(dropped);
     drop(NetworkThread::spawn(&StdPlatform, "network", half).unwrap());
-    assert_eq!(was_dropped.recv().unwrap().as_deref(), Some("network"));
+    let by = was_dropped.recv_timeout(BOUND).expect("the half is dropped");
+    assert_eq!(by.as_deref(), Some("network"));
     assert_eq!(hear(&mut client), (Vec::new(), DisconnectReason::Remote));
 }
 
@@ -276,16 +302,19 @@ fn a_half_that_closes_ends_its_thread() {
         let (dropped, was_dropped) = channel();
         half.dropped = Some(dropped);
         let thread = NetworkThread::spawn(&StdPlatform, "network", half).unwrap();
+        let began = Instant::now();
         while matches!(*thread.shared.slot(), Slot::Running) {
+            waited(began, "the thread to end by itself", &());
             thread::yield_now();
         }
         assert_eq!(hear(&mut client).1, DisconnectReason::Remote);
         if stop {
-            assert!(thread.stop().expect("the half").closed);
+            assert!(stopped(thread).expect("the half").closed);
         } else {
             drop(thread);
         }
-        assert_ne!(was_dropped.recv().unwrap().as_deref(), Some("network"));
+        let by = was_dropped.recv_timeout(BOUND).expect("the half is dropped");
+        assert_ne!(by.as_deref(), Some("network"));
     }
 }
 
@@ -294,8 +323,98 @@ fn a_panic_on_the_thread_gives_cancelled() {
     let (mut half, _client) = loopback();
     half.inside = Box::new(|_| panic!("the test's own"));
     let thread = NetworkThread::spawn(&StdPlatform, "network", half).unwrap();
-    let error = thread.stop().map(|_| ()).expect_err("no half to hand back");
+    let error = stopped(thread).map(|_| ()).expect_err("no half to hand back");
     assert_eq!(error.kind(), ErrorKind::Cancelled);
+}
+
+/// What another thread stored before the end was asked for is there for the last pump, with
+/// nothing but the flag to publish it: the mailbox of a half is behind a mutex, which would
+/// order it alone. Only Miri sees a flag that does not.
+#[test]
+fn a_bare_store_before_the_end_is_seen_by_the_last_pump() {
+    for round in 0..if cfg!(miri) { 16 } else { 200 } {
+        let (mut half, _client) = loopback();
+        let (told, seen) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(9)));
+        half.inside = {
+            let (told, seen) = (Arc::clone(&told), Arc::clone(&seen));
+            Box::new(move |_| seen.store(told.load(Ordering::Relaxed), Ordering::Relaxed))
+        };
+        let (dropped, was_dropped) = channel();
+        half.dropped = Some(dropped);
+        let thread = NetworkThread::spawn(&StdPlatform, "network", half).unwrap();
+        for _ in 0..round % 7 {
+            thread::yield_now();
+        }
+        told.store(1, Ordering::Relaxed);
+        let by_stop = round % 2 == 0;
+        if by_stop {
+            // On this thread: another would order the store before the flag by its spawn.
+            drop(thread.stop().expect("the half"));
+        } else {
+            drop(thread);
+        }
+        was_dropped.recv_timeout(BOUND).expect("the half is dropped");
+        assert_eq!(seen.load(Ordering::Relaxed), 1, "round {round}, by stop: {by_stop}");
+    }
+}
+
+/// The thread is spawned as what it is: a platform schedules it by its class.
+#[test]
+fn the_thread_is_of_the_network_class() {
+    struct Keeps(Mutex<Vec<ThreadSpec>>);
+
+    impl Platform for Keeps {
+        fn topology(&self) -> CoreTopology {
+            StdPlatform.topology()
+        }
+
+        fn hardware_threads(&self) -> Option<u32> {
+            StdPlatform.hardware_threads()
+        }
+
+        fn spawn_thread(
+            &self,
+            spec: ThreadSpec,
+            body: Box<dyn FnOnce() + Send + 'static>,
+        ) -> Result<ThreadHandle> {
+            self.0.lock().unwrap().push(spec.clone());
+            StdPlatform.spawn_thread(spec, body)
+        }
+    }
+
+    let platform = Keeps(Mutex::default());
+    let (half, _client) = loopback();
+    stopped(NetworkThread::spawn(&platform, "its name", half).unwrap()).unwrap();
+    let spawned = platform.0.lock().unwrap();
+    assert_eq!(spawned.len(), 1);
+    let spec = &spawned[0];
+    assert_eq!((spec.class, spec.index_in_class), (ThreadClass::Network, 0));
+    assert_eq!(spec.name, "its name");
+}
+
+/// Waits until the loop has asked for `count` waits.
+#[track_caller]
+fn after_waits(count: usize, waits: &Mutex<Vec<Duration>>) {
+    let began = Instant::now();
+    while waits.lock().unwrap().len() < count {
+        waited(began, "the loop to wait", &waits.lock().unwrap());
+        thread::yield_now();
+    }
+}
+
+/// The time to what is due is counted from the wait's own beginning and not from the
+/// pump's: behind a pump that outlasts it there is no wait.
+#[test]
+fn a_pump_longer_than_what_is_due_is_followed_by_no_wait() {
+    let (mut half, _client) = loopback();
+    half.next_due = Duration::from_micros(900);
+    half.inside = Box::new(|_| thread::sleep(Duration::from_millis(3)));
+    let waits = Arc::clone(&half.waits);
+    let thread = NetworkThread::spawn(&StdPlatform, "network", half).unwrap();
+    after_waits(5, &waits);
+    stopped(thread).unwrap();
+    let waits = waits.lock().unwrap();
+    assert!(waits.iter().all(Duration::is_zero), "{waits:?}");
 }
 
 /// What the loop asks its transport to wait: never over `MAX_WAIT`, and never past the
@@ -311,10 +430,8 @@ fn a_wait_ends_at_what_is_due_or_at_the_longest() {
         half.next_due = next_due;
         let waits = Arc::clone(&half.waits);
         let thread = NetworkThread::spawn(&StdPlatform, "network", half).unwrap();
-        while waits.lock().unwrap().len() < 3 {
-            thread::yield_now();
-        }
-        thread.stop().unwrap();
+        after_waits(3, &waits);
+        stopped(thread).unwrap();
         let waits = waits.lock().unwrap();
         assert!(waits.iter().all(|&wait| wait <= longest), "{next_due:?}: {waits:?}");
         if next_due > MAX_WAIT {
@@ -349,13 +466,16 @@ fn a_flooded_socket_holds_neither_a_pump_nor_a_stop() {
         .collect();
     let thread = NetworkThread::spawn(&StdPlatform, "network", half).unwrap();
     let bound = MAX_DATAGRAMS_PER_POLL as u64;
-    let (mut heard, mut said) = (Vec::new(), Vec::new());
+    let (began, mut heard, mut said) = (Instant::now(), Vec::new(), Vec::new());
     while said.len() < 20 || most.load(Ordering::Relaxed) < bound {
+        let read = most.load(Ordering::Relaxed);
+        waited(began, "a pump that reads its bound", &(read, said.len()));
         // What the flood lets through keeps the server from timing the client out.
         client.send(ConnectionId(1), b"here").unwrap();
         said.push(said.len().to_le_bytes().to_vec());
         mailbox.lock().unwrap().push(Told::Send(said[said.len() - 1].clone()));
         while heard.len() < said.len() {
+            waited(began, "what the half was told to send", &(heard.len(), said.len()));
             let mut events = Vec::new();
             client.poll(Instant::now(), &mut events);
             heard.extend(events.into_iter().filter_map(|event| match event {
@@ -366,7 +486,7 @@ fn a_flooded_socket_holds_neither_a_pump_nor_a_stop() {
         }
     }
     mailbox.lock().unwrap().push(Told::Leave);
-    let half = thread.stop().expect("the flood does not hold the thread");
+    let half = stopped(thread).expect("the flood does not hold the thread");
     flooding.store(false, Ordering::Relaxed);
     for flood in floods {
         flood.join().unwrap();

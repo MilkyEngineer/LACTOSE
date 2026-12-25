@@ -62,7 +62,7 @@ changeable item is the private trait behind `NetworkHalf`.
 
 | Consumer | Needs | Given by |
 |---|---|---|
-| `net-transport` | The suite run over each transport; the handshake's parser reached with no socket; a server that keeps and sends nothing before the cookie returns, read from counters; the thread over each half | `Link` implemented for the three, each dialling many clients and saying what it keeps of what is sent (sketch 1); `UdpPacket::{parse, encode}` with `UdpRefusal`; `UdpCounters`; `NetworkThread::{spawn, stop}` |
+| `net-transport` | The suite run over each transport; the handshake's parser reached with no socket; a server that keeps and sends nothing before the cookie returns, read from counters; the thread over each half | `Link` implemented for the three, each dialling many clients and saying what it keeps of what is sent (`tests/transports.rs`); `UdpPacket::{parse, encode}` with `UdpRefusal`; `UdpCounters`; `NetworkThread::{spawn, stop}` |
 | `net-wire` | Every type's round trip; two entries the mutation harness feeds; compression apart from parsing, so "refused before it is expanded" and "a server expands nothing" are testable; the channel with no transport and no round trip given, drained at one instant | `WireSchema::{encode_state, encode_message, parse_from_server, parse_message}`, `parse_from_client`, `compress`, `expand`; `ChannelSender::{next, receipt, round_trip, stalled}`, `ChannelReceiver` (sketch 2) |
 | `net-pack` | The models of `crates/net-host/tests` ported over the real packer with no thread and no socket; an interest read by a proof; who holds a place and who waits for one, in order | `Packer::{handle, pack, interest, joining, waiting, counters}` |
 | `net-client` | The receiver against a model packer's values; a buffer filled until the connection ends; the epoch a datagram must carry | `Receiver::{message, state, take, request_full, epoch, counters}`; `client` |
@@ -152,7 +152,11 @@ them. So `net-pack` builds on `net-api-m4`, as `net-client` does.
   network half that does not pump. Both are the server's own parts falling behind, which
   no peer causes, and to drop a gathered frame would cost every client a resync, so
   neither drops: `ServerSession::backlog` reports both, and `app` runs its packer at
-  least once a send interval and logs a backlog that grows. A client's staged frames wait
+  least once a send interval and logs a backlog that grows. Connections and their ends wait
+  for the session and for the packer, two entries for each, and these a peer does cause: UDP
+  bounds them, since an address makes no more once `CLOSED_PER_ADDRESS_CAP` connections for
+  each its cap allows have ended in the last two `COOKIE_SECONDS`, sixteen at the default;
+  the loopback does not, whose dialler is the caller's own. A client's staged frames wait
   for a frame loop that does not poll (a window being dragged, a debugger); they are
   acknowledged before they are read, so the server does not slow down, and they have a
   bound: at one more than `MAX_FRAMES_UNREAD` the network half drops every frame that
@@ -168,10 +172,12 @@ them. So `net-pack` builds on `net-api-m4`, as `net-client` does.
   cloned by `ClientSession::clock`. All three are behind mutexes, held as above. The
   interpolation buffer is `lactose-net-host`'s: its writer is the network half's and its
   reader is given to the caller.
-- A `NetworkThread` shares with its thread a flag (an `AtomicBool` stored once, `Release`,
-  by `stop` or by drop, and loaded with `Acquire` before every pump) and a slot (a mutex
-  over an `Option`) the thread puts the half in as its last act. `stop` joins the thread
-  and then takes the slot. Nothing parks: the thread learns of the flag, and of what was
+- A `NetworkThread` shares with its thread a flag (an `AtomicBool` stored `Release` by
+  `stop` and by drop, the drop at the end of `stop` among them, never cleared, and loaded
+  with `Acquire` before every pump) and a slot (a mutex over three states: the thread has the
+  half, the half waits, nobody will take it). The thread's last act is to put the half into
+  the slot, or to drop it if the handle was dropped before. `stop` joins the thread and then
+  takes the slot. Nothing parks: the thread learns of the flag, and of what was
   handed to its half, at its next pump.
 - **Closed** means one thing on every half. A network half is `closed` when its end is
   over: after `shutdown`, after the session half or the packer task was dropped and the
@@ -248,6 +254,28 @@ three figures of whatever machine runs it, in CI's log too (`.config/nextest.tom
 output shown when it passes), and fails only if the wait in use
 is under half a millisecond or over a hundred at its median.
 
+### What waits in a socket
+
+What arrives between two polls waits in the socket's receive buffer, whose size the standard
+library cannot set, and what arrives while that is full is lost without a word. The buffer is
+the system's default, and a system charges it more for a datagram than the datagram's bytes:
+
+| Platform | Default | Full datagrams (1,209 bytes) | Datagrams of a few bytes | From |
+|---|---|---|---|---|
+| macOS | 786,896 bytes | 634 | 4,099 | Measured on macOS 27.2.1, 25 December 2026, on the loopback address |
+| Linux | 212,992 bytes | about 93 | about 220 | Not measured. The kernel's sources: `SK_RMEM_DEFAULT`, against the memory a datagram occupies (`__udp_enqueue_schedule_skb`), 896 to 960 bytes for the smallest on kernels 6.8 to 7.0. A network card's driver may take more for each |
+| Windows | 64 KiB | at most 54 | not known | Not measured. Arithmetic over the datagrams' bytes alone |
+
+So for whoever sends, which is the packer and each network half (`ChannelSender::next` bounds
+no burst: who drains it does): **at most 32 full datagrams leave for one peer in one pump**, a
+state datagram, the fragments of a message and a close's repeats together, and the rest at
+later pumps, at the connection's send rate. That is a third of what Linux's buffer holds and
+three fifths of what Windows' may; of a burst past about 93 on Linux, or 54 on Windows, the
+last are lost to a peer that does not read meanwhile, and a channel sends them again a round
+trip and a half later. A server's clients share its one socket: 32 clients that each send one
+datagram a tick fill Linux's buffer in seven ticks of a network thread that does not run. A
+test that needs datagrams to wait unread sends fewer than these.
+
 ### The transports
 
 - Each passes `lactose_net_host::conformance::run` under what its link says it keeps of
@@ -262,7 +290,9 @@ is under half a millisecond or over a hundred at its median.
 - **UDP.** The datagrams, the handshake, the cookie, the token and every cap are
   `lactose_net_host::wire`'s ("The engine's own transport"). A server keeps nothing for an
   address before a connect returns its cookie and until then sends that address nothing
-  larger than the datagram it answers. A connect is checked in the order that text gives,
+  larger than the datagram it answers, and to at most `MAX_HELLOS_PER_POLL` hellos a poll:
+  the rest are dropped and counted (`hellos_over`), and a client says hello again. A connect
+  is checked in the order that text gives,
   and the first check that fails decides: the cookie; the credential's length; whether it
   repeats a connect already answered; the handshake; the caps. A repeat of a live
   connection's connect is answered with the same accept whatever the caps say by then, and a
@@ -272,7 +302,15 @@ is under half a millisecond or over a hundred at its median.
   keys: two live connections of one key count as one, and a third is refused `Full`. So the
   player whose link dropped takes the seat back on a full server, where the dead connection
   stands until its timeout (decision 5.8); an address that dials twice with each of its keys
-  takes nobody's place by it; and a server holds at most twice its cap of connections. An
+  takes nobody's place by it; and a server holds at most twice its cap of connections. A
+  connect those caps let pass is refused `AddressFull` all the same, whatever its key, while
+  the server remembers `CLOSED_PER_ADDRESS_CAP` times `per_address` ended connections of its
+  address, sixteen at the default: each of an address's players may drop and come back four
+  times in two `COOKIE_SECONDS`, and no address makes and ends connections without end. A
+  host whose players share an address raises `per_address`, which raises both; a swarm on
+  127.0.0.1 gives it as many as it has clients. A server that has given every connection ID,
+  2^32 - 1 of them, refuses each connect `Full` until it is started again; at the default,
+  one address would take decades to use them up. An
   address is an IPv4 address whole or the first 64 bits of an IPv6 one, and the port is no
   part of it. An IPv4 address mapped into an IPv6 one (`::ffff:0:0/96`) is that IPv4
   address, since a socket that serves both families reports every IPv4 peer so, and by 64
@@ -289,20 +327,30 @@ is under half a millisecond or over a hundred at its median.
   their events in the socket's order; `poll` and `send` never block, and `wait` is the one
   call that may. One server `poll` yields the connections its owner closed since the last
   first, and those that timed out last, by ascending ID. A connection is silent from the
-  poll that read its last datagram with its token; a repeated connect is none. A socket the
+  poll that read its last datagram with its token; a repeated connect is none, and nor is a
+  datagram that still waits in the socket behind a poll's bound: under a flood a peer unheard
+  for the whole of `CONNECTION_TIMEOUT` is timed out though its next datagram has arrived,
+  where a grace would let the flood keep every dead connection. A datagram the system has no
+  room to send is dropped as a link drops one, and `send` answers `Ok`. A socket the
   system has broken reads as silence: nothing here yields `Failed`. Dropping an end tells
   its peer nothing.
+- **Which address a server is bound to** is `server-bin`'s to choose. One bound to `[::]`
+  serves IPv6 alone on Windows, and IPv4 beside it on macOS and by Linux's default. One bound
+  to an unspecified address on a host of several may answer from another of them than the
+  client dialled, and the client drops the answer as a stray. So a host names the address its
+  clients dial, and runs an end on each if there are more than one.
 - **Loopback.** No socket and no handshake's datagrams. A dial is accepted or refused at the
   server's next `poll`: refused `Mismatch` for another handshake and `Full` over
   `connections`, which counts keys as UDP's does. Every datagram arrives once, whole, in the
   order sent, at the first `poll` of the receiving end after its `send`, and a close behind
   them. One server `poll` has one order: the connections its owner closed since the last, in
-  the order closed; the dials since the last, in the order made, each given the next
-  connection ID; then the connections in ascending ID, each one's datagrams and then its
-  close. It has no timeout: a connection ends when an end calls `disconnect` or is dropped,
-  which the other end reports `Remote`, and a dial still waiting when the server's end is
-  dropped ends `Failed`. Each end is `Send`, and the two directions of a connection are
-  queues behind one mutex each.
+  the order closed; the connections in ascending ID, each one's datagrams and then its close;
+  then the dials since the last, in the order made, each given the next connection ID and
+  followed by its close if its client was dropped since. So a client that leaves a full
+  server leaves its seat to the next dial, as over UDP. It has no timeout: a connection ends
+  when an end calls `disconnect` or is dropped, which the other end reports `Remote`, and a
+  dial still waiting when the server's end is dropped ends `Failed`. Each end is `Send`, and
+  the two directions of a connection are queues behind one mutex each.
 - **Impaired.** Wraps either end of either transport. What it does to a datagram is drawn
   from its seed in the order of the calls made on it; see its type's text. A close
   follows the datagrams it holds for the connection, both ways: a `Disconnected` from the
@@ -312,6 +360,9 @@ is under half a millisecond or over a hundred at its median.
   more, so a close that waited for a later `poll` would never leave, and the reason with
   it. So the reason an end sends as its last datagrams crosses the link under the link's
   loss, without what was left of its delay.
+  Around a server's end it passes a `Connected` at once and holds an end back, so its caller
+  may have more connections at a time than twice the inner server's cap. Its type's text has
+  the order of one `poll` among connections.
   Its `stats` answer no round trip. It is the only place a recorded test's loss and delay
   come from (decision 5.1).
 - **What a later backend is owed** (decision 5.7). A join's credential is opaque bytes a
@@ -790,11 +841,16 @@ ignored.
 - Lag compensation's tick the client saw: a field of `PlayerInput`'s next schema
   (`crates/input/README.md`).
 - An encrypted transport: decision 5.7 names what it is owed, above.
-- The size of a UDP socket's receive buffer, which the standard library cannot set. It is
-  the system's default, some hundreds of KiB on macOS and Linux and 64 KiB on Windows, and
-  what arrives while it is full is lost.
+- The size of a UDP socket's receive buffer, which the standard library cannot set ("What
+  waits in a socket").
 - A bound on what a flood costs the network thread: a pump under one reads its bound of
-  datagrams and is followed by the next at once.
+  datagrams and is followed by the next at once. What it answers is bounded, 32 hellos a
+  poll (`MAX_HELLOS_PER_POLL`).
+- What the mutation harness cannot see of a parser that may allocate: the size of a room
+  that is freed before the parse returns, and a room that grows in place, which
+  `lactose_core::TagStats` does not count. The transport's parser allocates nothing, which
+  the harness holds whole; `net-wire`, whose parsers allocate, owes the count of bytes in
+  `lactose-core` or a proof beside the harness.
 
 ## Proof
 
@@ -802,21 +858,30 @@ What is built is proved. Of `net-transport`'s part:
 
 | Where | What |
 |---|---|
-| `tests/transports.rs` | Each transport under the conformance suite, with every refusal of a dial each can give: the loopback `Ordered`, UDP `Unordered`, `Impaired` over either `Unordered` with no loss and `Lossy` with it. An end that leaves over a delay, heard at its peer. An impairment to the microsecond. Two runs of a seed over the impaired link alike. Over sockets: a silence timed out, the bound of a poll, and what a stranger is answered. |
-| `src/transport/udp/tests.rs` | The handshake with no socket: nothing kept and nothing larger sent before a cookie returns; whose a cookie is; what a datagram without its token does; repeats; the caps and the seat taken back; a dial that gives up; what a client drops; two runs of a seed alike, every datagram of the handshake. |
+| `tests/transports.rs` | Each transport under the conformance suite, with every refusal of a dial each can give: the loopback `Ordered`, UDP `Unordered`, `Impaired` over either `Unordered` with no loss and `Lossy` with it. Three wrong transports the suite catches. An end that leaves over a delay, heard at its peer. An impairment to the microsecond. Two runs of a seed over the impaired link alike. Over sockets: a silence timed out, a peer whose port is closed, the wait of a client that is over, and what a stranger is answered. |
+| `src/transport/udp/tests.rs` | The handshake with no socket: nothing kept and nothing larger sent before a cookie returns; whose a cookie is; what a datagram without its token does; repeats; the caps, on what is live and on what ended, and the seat taken back; the hellos one poll answers; the order of one poll; a silence counted from the last datagram read; a payload over its bound, dropped at both ends; IDs that run out; a dial that gives up; what a client drops; two runs of a seed alike, every datagram of the handshake. |
 | `src/transport/seats.rs` | The caps against a list of who holds what. |
-| `tests/hostile.rs` | The mutation harness, `attack`, which counts each parse's allocations, over `UdpPacket::parse`. The parsers of `wire` join it: one call each. |
-| `src/transport/socket.rs` | What a wait of a millisecond lasts, printed; a datagram that ends one. |
-| `src/thread/tests.rs` | The loop, over a half of the tests' own with a mailbox and a transport as the real ones have: a pump held open while a leave and a `stop` run, with the reason heard at the peer, over the loopback and over UDP; a flooded socket; the handle dropped against a running pump; a half that closes by itself; a panic; how long it waits. |
+| `src/transport/packet.rs` | No packet prints a nonce, a cookie, a token, a credential or a payload. |
+| `src/transport/loopback.rs` | An end that is dropped, heard by a peer that is connected, that waits and that dials after; a full server's seat left to the next dial; the order of one poll. |
+| `src/transport/impaired.rs` | Over a transport of the test's: the wait cut to what is held, no round trip, a loss that moves no delay, the order of one poll, a held end beside a new connection. |
+| `tests/hostile.rs` | The mutation harness, `attack`, which counts each parse's allocations, over `UdpPacket::parse`, in the test profile and in release. The parsers of `wire` join it: one call each. |
+| `src/transport/socket.rs` | What a wait of a millisecond lasts, printed; a datagram that ends one; the bound of a drain and the wait behind it; what a failed send is. |
+| `src/thread/tests.rs` | The loop, over a half of the tests' own with a mailbox and a transport as the real ones have: a pump held open while a leave and a `stop` run, with the reason heard at the peer, over the loopback and over UDP; a flooded socket; the handle dropped against a running pump; a half that closes by itself; a panic; what the flag alone publishes, by `stop` and by drop; the thread's class; how long it waits. |
 
 `net-pack` repeats the first four of the thread's over `ServerNetwork`, with `shutdown` and
-`stop` for the leave, and `net-client` the first over `ClientNetwork`: what those halves do
-with their mailboxes is theirs, and the loop's part is proved here. The panic and the wait
-need no repeat.
+`stop` for the leave. `net-client` repeats two over `ClientNetwork`: the first, and the half
+that closes by itself, which is a client's usual end (refused, or the server left), with the
+reason read by the session from a half that sits in the slot; and it adds the handle dropped
+after a `leave`, with the reason heard at the server. Both add an idle half over the thread
+for a second, with its pumps counted and bounded: whether the thread sleeps at all is the
+instant the real `pump` returns, and one that is always due would burn a core with every
+other proof green. What those halves do with their mailboxes is theirs, and the loop's part
+is proved here. The panic and the wait need no repeat.
 
 The nightly Miri job runs the crate under four seeds. It leaves out each test that opens a
 socket, `tests/hostile.rs`, whose allocator Miri runs only with Tree Borrows, and the bound on
-the ended connections remembered, which takes a thousand dials; five more are shorter there.
+the ended connections remembered, which takes a thousand dials; more are shorter there. Miri
+is what sees the ordering of the thread's flag: natively no test does.
 
 Of the rest the facade owes only what compiles: the static assertions at the foot of
 `src/lib.rs` (every type that changes threads is `Send`, the dialer and the schema are
@@ -829,11 +894,13 @@ table names for it, over what it builds, and these beside them:
 - `net-wire`: the channel's sender over a link slower than its first delay, over one that
   slows down and over one that recovers, each sent at most a tenth more than once, as
   `crates/net-host/tests/channel.rs` models; a receipt's instant before the `now` that
-  follows it.
+  follows it. Its tests over a socket drain at most 32 full datagrams for one peer before that
+  peer polls ("What waits in a socket").
 - `net-client`: frames dropped unread asking once the session reads again and not
   before, with a gather's frame in between; no frame for a window held ten minutes and
   one when it is let go.
-- `net-pack`: a `Ready` appended behind a `Disconnected`, and a seat traded while the new
+- `net-pack`: at most 32 full datagrams for one peer in one pump ("What waits in a socket");
+  a `Ready` appended behind a `Disconnected`, and a seat traded while the new
   connection drops, as interleavings of the three parts; the three parts on three threads over
   the loopback; the first request after a join cut at once and a second inside the spacing
   deferred; a connection sent its state datagrams while its request waits; a place given back

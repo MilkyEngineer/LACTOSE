@@ -12,7 +12,10 @@ use lactose_net_host::transport::{
     CONNECTION_TIMEOUT, ConnectionId, Datagram, DisconnectReason, LinkStats, PlayerKey, Refusal,
     Transport, TransportEvent,
 };
-use lactose_net_host::wire::{CLOSE_REPEATS, COOKIE_BYTES, COOKIE_SECONDS, MAX_CLOSED_REMEMBERED};
+use lactose_net_host::wire::{
+    CLOSE_REPEATS, CLOSED_PER_ADDRESS_CAP, COOKIE_BYTES, COOKIE_SECONDS, MAX_CLOSED_REMEMBERED,
+    MAX_HELLOS_PER_POLL,
+};
 use sha2::Sha256;
 
 use super::packet::{UdpPacket, UdpRefusal};
@@ -57,6 +60,14 @@ pub struct UdpServerConfig {
     /// that serves both families reports its IPv4 peers, is that IPv4 address: by its
     /// first 64 bits every IPv4 peer would be one address. No other IPv6 address that
     /// holds an IPv4 one is told apart from its neighbours.
+    ///
+    /// It bounds what an address ends too: a connect is refused with
+    /// `Refusal::AddressFull` while the server remembers
+    /// `lactose_net_host::wire::CLOSED_PER_ADDRESS_CAP` times this many ended connections
+    /// of its address, which is for two `COOKIE_SECONDS`: sixteen at the default. A host
+    /// whose clients share one address gives this as many as those clients, `connections`
+    /// for a swarm's on 127.0.0.1, and each of them may then drop and come back four times
+    /// in that time.
     pub per_address: usize,
 }
 
@@ -77,6 +88,9 @@ pub struct UdpCounters {
     /// Connects that repeated one already answered: answered again with the same accept
     /// for a live connection, dropped for one that ended.
     pub repeated: u64,
+    /// Hellos a server dropped unanswered, since it had answered
+    /// `lactose_net_host::wire::MAX_HELLOS_PER_POLL` in the same `poll`.
+    pub hellos_over: u64,
     /// Connects a server would have accepted and dropped unanswered, since its source of
     /// randomness gave no token, or one a connection of the same peer has.
     pub without_entropy: u64,
@@ -90,17 +104,21 @@ pub struct UdpCounters {
 /// `lactose_net_host::wire` ("The engine's own transport") and its caps.
 ///
 /// It keeps nothing for an address before a connect returns its cookie, and until then
-/// sends that address nothing larger than the datagram it answers. Its memory is bounded
-/// by `connections` and `MAX_CLOSED_REMEMBERED`. No datagram makes it panic or read past
-/// the datagram, and what one makes it allocate is the copy of its payload an event
-/// carries, or the entry of a connection the caps allow.
+/// sends that address nothing larger than the datagram it answers, and to no more than
+/// `MAX_HELLOS_PER_POLL` hellos a `poll`. Its memory is bounded by `connections` and
+/// `MAX_CLOSED_REMEMBERED`. No datagram makes it panic or read past the datagram, and what
+/// one makes it allocate is the copy of its payload an event carries, or the entry of a
+/// connection the caps allow or of one that ended.
 ///
 /// One `poll` yields first the `Disconnected` of the connections its owner closed since
 /// the last, in the order closed. Then it reads at most `MAX_DATAGRAMS_PER_POLL`
 /// datagrams from the socket, whatever they hold, and yields their events in the order
 /// the socket gave them; the rest stay in the socket for the next, and [`Wait::wait`]
 /// returns at once while they do. Last come the connections that timed out, by ascending
-/// ID. A connection's ID is one more than the last this server gave.
+/// ID: those of whose datagrams it has read none for `CONNECTION_TIMEOUT`, one that waits
+/// in the socket behind that bound not counted. A connection's ID is one more than the last
+/// this server gave, and a server that has given every one refuses each connect with
+/// `Refusal::Full`.
 ///
 /// Dropping it tells its peers nothing: each times out.
 pub struct UdpServer {
@@ -147,6 +165,8 @@ struct ServerEnd {
     /// What its owner closed and no poll has yielded.
     ended: Vec<ConnectionId>,
     last: u32,
+    /// How many hellos this `poll` has answered.
+    hellos: usize,
     counters: UdpCounters,
     /// The datagram being sent, kept for its room.
     outgoing: Vec<u8>,
@@ -156,6 +176,13 @@ impl UdpServer {
     /// Binds `address` and draws the cookie key from `entropy`. `poll` and `send` never
     /// block on the socket; [`Wait::wait`] is the one call that may. Fails with `Network`
     /// if the socket cannot be bound and as `Entropy::fill` fails.
+    ///
+    /// What the socket does with an unspecified address is the system's: one bound to `[::]`
+    /// serves IPv6 alone on Windows, and IPv4 beside it on macOS and, as Linux is set by
+    /// default, there; and on a host of several addresses the system chooses which of them
+    /// an answer leaves from, so that a client which dialled another drops it as a stray.
+    /// A host that serves both families, or has several addresses, names the address its
+    /// clients dial, and binds a server to each if there are more than one.
     pub fn bind(
         address: SocketAddr,
         config: UdpServerConfig,
@@ -191,16 +218,17 @@ impl Transport for UdpServer {
     }
 
     fn poll(&mut self, now: Instant, events: &mut Vec<TransportEvent>) {
-        self.end.begin(now, events);
-        self.socket.drain(|socket, received| {
-            if let Some((to, answer)) = self.end.receive(received, now, events) {
-                // An answer the system does not send is one the link lost: the client asks
-                // again.
-                let _ = socket.send(to, answer);
-            }
-            true
+        let Self { socket, end, .. } = self;
+        end.pass(now, events, |end, events| {
+            socket.drain(|socket, received| {
+                if let Some((to, answer)) = end.receive(received, now, events) {
+                    // An answer the system does not send is one the link lost: the client
+                    // asks again.
+                    let _ = socket.send(to, answer);
+                }
+                true
+            });
         });
-        self.end.time_out(now, events);
     }
 
     fn player_key(&self, connection: ConnectionId) -> Option<PlayerKey> {
@@ -240,14 +268,28 @@ impl ServerEnd {
             closed: VecDeque::new(),
             ended: Vec::new(),
             last: 0,
+            hellos: 0,
             counters: UdpCounters::default(),
             outgoing: Vec::new(),
         })
     }
 
+    /// One `poll`, of which `read` hands over what the socket holds: its order is here.
+    fn pass(
+        &mut self,
+        now: Instant,
+        events: &mut Vec<TransportEvent>,
+        read: impl FnOnce(&mut Self, &mut Vec<TransportEvent>),
+    ) {
+        self.begin(now, events);
+        read(self, events);
+        self.time_out(now, events);
+    }
+
     fn begin(&mut self, now: Instant, events: &mut Vec<TransportEvent>) {
         self.started.get_or_insert(now);
         self.now = Some(now);
+        self.hellos = 0;
         let remembered =
             |closed: &Closed| now.saturating_duration_since(closed.at) < CLOSED_REMEMBERED;
         while self.closed.front().is_some_and(|closed| !remembered(closed)) {
@@ -273,7 +315,12 @@ impl ServerEnd {
         let peer = Peer::of(from);
         let made;
         let answer = match UdpPacket::parse(bytes) {
+            Ok(UdpPacket::Hello { .. }) if self.hellos == MAX_HELLOS_PER_POLL => {
+                self.counters.hellos_over += 1;
+                None
+            }
             Ok(UdpPacket::Hello { nonce }) => {
+                self.hellos += 1;
                 made = self.cookies.make(peer, self.cookie_count(now));
                 Some(UdpPacket::Cookie { nonce, cookie: &made })
             }
@@ -291,10 +338,15 @@ impl ServerEnd {
             }
             Ok(UdpPacket::Data { token, payload }) => {
                 let (connection, live) = self.established(peer, token)?;
+                // The parser's bound is the datagram's: one that differs from it loses the
+                // peer's datagram and not the server.
+                let Ok(datagram) = Datagram::new(connection, payload.to_vec()) else {
+                    self.counters.malformed += 1;
+                    return None;
+                };
                 live.heard = now;
                 count_received(&mut live.stats, payload);
-                let datagram = Datagram::new(connection, payload.to_vec());
-                events.push(TransportEvent::Received(datagram.expect("the parser's bound")));
+                events.push(TransportEvent::Received(datagram));
                 None
             }
             Ok(UdpPacket::Close { token }) => {
@@ -343,6 +395,11 @@ impl ServerEnd {
             Some(Refusal::AddressFull) => return refuse(UdpRefusal::AddressFull),
             Some(_) => return refuse(UdpRefusal::Full),
             None => {}
+        }
+        let here = |closed: &&Closed| closed.peer.place() == peer.place();
+        let ended_here = self.closed.iter().filter(here).count();
+        if ended_here >= per_address.saturating_mul(CLOSED_PER_ADDRESS_CAP) {
+            return refuse(UdpRefusal::AddressFull);
         }
         // An ID is never given twice, so a server that has given them all is full.
         let Some(last) = self.last.checked_add(1) else { return refuse(UdpRefusal::Full) };
@@ -459,6 +516,23 @@ fn encoded<'a>(packet: &UdpPacket<'_>, bytes: &'a mut Vec<u8>) -> Result<&'a [u8
     Ok(bytes)
 }
 
+/// Where a dial to `server` sends to, and the address its socket is bound to.
+fn route(server: SocketAddr) -> (SocketAddr, SocketAddr) {
+    // An IPv4 address mapped into an IPv6 one is dialled as what it is, since a socket of
+    // the other family may not reach it.
+    let server = match server.ip().to_canonical() {
+        IpAddr::V4(address) => SocketAddr::new(address.into(), server.port()),
+        IpAddr::V6(_) => server,
+    };
+    let own: IpAddr = match (server.ip(), server.ip().is_loopback()) {
+        (IpAddr::V4(_), true) => Ipv4Addr::LOCALHOST.into(),
+        (IpAddr::V4(_), false) => Ipv4Addr::UNSPECIFIED.into(),
+        (IpAddr::V6(_), true) => Ipv6Addr::LOCALHOST.into(),
+        (IpAddr::V6(_), false) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    (server, SocketAddr::new(own, 0))
+}
+
 /// Tells a peer, as well as datagrams can, that its connection is closed.
 fn close(socket: &Socket, to: SocketAddr, token: u64, bytes: &mut Vec<u8>) {
     let bytes = encoded(&UdpPacket::Close { token }, bytes).expect("a token has no bound");
@@ -537,20 +611,9 @@ impl UdpClient {
         credential: &[u8],
         entropy: Box<dyn Entropy>,
     ) -> Result<Self> {
-        // An IPv4 address mapped into an IPv6 one is dialled as what it is, since a socket
-        // of the other family may not reach it.
-        let server = match server.ip().to_canonical() {
-            IpAddr::V4(address) => SocketAddr::new(address.into(), server.port()),
-            IpAddr::V6(_) => server,
-        };
-        let own: IpAddr = match (server.ip(), server.ip().is_loopback()) {
-            (IpAddr::V4(_), true) => Ipv4Addr::LOCALHOST.into(),
-            (IpAddr::V4(_), false) => Ipv4Addr::UNSPECIFIED.into(),
-            (IpAddr::V6(_), true) => Ipv6Addr::LOCALHOST.into(),
-            (IpAddr::V6(_), false) => Ipv6Addr::UNSPECIFIED.into(),
-        };
+        let (server, own) = route(server);
         let end = ClientEnd::new(Peer::of(server), handshake, credential, entropy)?;
-        Ok(Self { socket: Socket::bind(SocketAddr::new(own, 0))?, server, end })
+        Ok(Self { socket: Socket::bind(own)?, server, end })
     }
 
     /// What it has dropped so far.
@@ -578,21 +641,18 @@ impl Transport for UdpClient {
     }
 
     fn poll(&mut self, now: Instant, events: &mut Vec<TransportEvent>) {
-        if !self.end.begin(now, events) {
-            return;
-        }
-        let mut ended = None;
-        self.socket.drain(|_, received| {
-            ended = self.end.receive(received, now, events);
-            ended.is_none()
+        let Self { socket, server, end } = self;
+        let step = end.pass(now, events, |end, events| {
+            let mut ended = None;
+            socket.drain(|_, received| {
+                ended = end.receive(received, now, events);
+                ended.is_none()
+            });
+            ended
         });
-        match ended {
-            Some(reason) => self.end.over(reason, events),
-            None => self.end.time_out(now, events),
-        }
-        if let Some(step) = self.end.step(now) {
+        if let Some(step) = step {
             // A step the system does not send is one the link lost.
-            let _ = self.socket.send(self.server, step);
+            let _ = socket.send(*server, step);
         }
     }
 
@@ -644,6 +704,24 @@ impl ClientEnd {
             counters: UdpCounters::default(),
             outgoing: Vec::new(),
         })
+    }
+
+    /// One `poll`, of which `read` hands over what the socket holds and answers why that
+    /// ended the connection or the dial, and what it sends.
+    fn pass(
+        &mut self,
+        now: Instant,
+        events: &mut Vec<TransportEvent>,
+        read: impl FnOnce(&mut Self, &mut Vec<TransportEvent>) -> Option<DisconnectReason>,
+    ) -> Option<&[u8]> {
+        if !self.begin(now, events) {
+            return None;
+        }
+        match read(self, events) {
+            Some(reason) => self.over(reason, events),
+            None => self.time_out(now, events),
+        }
+        self.step(now)
     }
 
     /// Begins a pass, and answers whether there is anything to read for.
@@ -754,10 +832,13 @@ impl ClientEnd {
             }
             UdpPacket::Data { token: given, payload } => match stage {
                 Stage::Connected { token, heard, stats } if *token == given => {
+                    let Ok(datagram) = Datagram::new(THE_SERVER, payload.to_vec()) else {
+                        counters.malformed += 1;
+                        return None;
+                    };
                     *heard = now;
                     count_received(stats, payload);
-                    let datagram = Datagram::new(THE_SERVER, payload.to_vec());
-                    events.push(TransportEvent::Received(datagram.expect("the parser's bound")));
+                    events.push(TransportEvent::Received(datagram));
                 }
                 _ => counters.without_token += 1,
             },
