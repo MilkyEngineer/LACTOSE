@@ -35,6 +35,10 @@ lactose-net-api.workspace = true
 # `JoinAccepted` and `ClockEstimate`: what the client's app builds its worlds from and
 # paces by.
 lactose-net-host.workspace = true
+# The server's network end, its session and the packer's task, which a server with clients
+# is built over and drives, and the configuration they take (D201). A `[backend]` crate off
+# `[server_denylist]`.
+lactose-net.workspace = true
 # The save container, the schema table, the records of a region and the loader.
 lactose-persist.workspace = true
 # The backend's setup function and `PhysicsConfig`; the sets `app` orders against.
