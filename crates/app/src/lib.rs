@@ -45,8 +45,8 @@ pub use game::{CrateRegistration, Game};
 pub use headless::{Headless, HeadlessConfig, RunReport};
 pub use hold::{HOLD_LIMIT, RegionFault, RegionOut};
 pub use journal::{
-    JournalConfig, JournalRead, JournalStart, JournalState, JournalStop, Replay, ReplayMismatch,
-    ReplayReport, boundary_build_id, handshake, read_journal, replay,
+    JournalConfig, JournalRead, JournalStart, JournalState, JournalStop, MAX_WAITING_SEGMENTS,
+    Replay, ReplayMismatch, ReplayReport, boundary_build_id, handshake, read_journal, replay,
 };
 pub use net_server::{
     DOCUMENT_DELAY_TICKS, NetFrame, NetOutput, NetPace, NetServer, NetServerConfig, NetServerError,
@@ -215,4 +215,11 @@ const _: () = {
     assert!(HOLD_LIMIT.as_secs() == 5 && HOLD_LIMIT.as_nanos() > TICK_PERIOD.as_nanos());
     assert!(HOLD_LIMIT.as_nanos() < lactose_net_host::transport::CONNECTION_TIMEOUT.as_nanos());
     assert!(DOCUMENT_DELAY_TICKS >= 1);
+    // A journal's writer gives a disk up when the full segments that wait hold the ticks
+    // of as long as the transport lets a silent client stay: the most segments whose ticks
+    // fit in that time.
+    let segment = lactose_sim::journal::SEGMENT_TICKS as u128 * TICK_PERIOD.as_nanos();
+    let timeout = lactose_net_host::transport::CONNECTION_TIMEOUT.as_nanos();
+    assert!(MAX_WAITING_SEGMENTS as u128 * segment <= timeout);
+    assert!((MAX_WAITING_SEGMENTS as u128 + 1) * segment > timeout);
 };

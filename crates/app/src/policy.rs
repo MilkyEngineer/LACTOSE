@@ -43,7 +43,10 @@ pub enum Source {
     /// as an error of kind `DeviceLost` (architecture section 19).
     Render,
     /// The replicated world of a client: its `step`, its passes or its hash (`README.md`,
-    /// "The session"). Like `Prediction`, a kept world resyncs and a torn one stops.
+    /// "The session"). Like `Prediction`, a kept world resyncs and a torn one stops: the
+    /// resync is the prediction world's, at the next frame and to the clock target, and
+    /// the full frame it asks for is what brings the replicated world back. A bundle its
+    /// sync point refused is no failed run: that is a region's failure.
     Replicated {
         /// Whether the simulation came back with the error.
         kept: bool,
@@ -133,7 +136,7 @@ impl ErrorPolicy {
     ///
     /// | Source | Response |
     /// |---|---|
-    /// | `Replicated { kept: true }` | `Resync`: the client's worlds are resynced and a full frame is asked for |
+    /// | `Replicated { kept: true }` | `Resync`, as a kept failure of the prediction run is: the next frame resyncs the pacer and the prediction world to the clock target and asks for a full frame; the replicated world is left as it stands until that frame replaces what it holds |
     /// | `Replicated { kept: false }` | `Stop` |
     /// | `Cooked` | `Resync`, as before: a region's first failure, which asks for the one resync the region is given |
     /// | `Region { own: false }` | `Log`: the region's second failure; the client plays without it and asks for nothing more |

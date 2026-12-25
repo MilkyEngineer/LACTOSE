@@ -6,8 +6,8 @@
 //! states each rule.
 //!
 //! Facade: every signature is final and every body is `todo!()` until lane `server-net`
-//! builds it, which moves [`Server::forget`], [`Server::request_state`] and
-//! [`Streamer::state`] beside the other calls of their types.
+//! builds it, which moves [`Server::request_state`] and [`Streamer::state`] beside the
+//! other calls of their types.
 
 #![allow(
     dead_code,
@@ -37,9 +37,17 @@ use crate::server::{LifecycleFailures, Server, ServerError};
 use crate::stream::{StreamRefusal, Streamer};
 
 /// The ticks between a cut and the frame that hands its documents to the packer, in a
-/// recorded run ([`NetPace::Recorded`]): a document cut at tick `t` is handed over after
-/// the step of tick `t + DOCUMENT_DELAY_TICKS`, at that frame's fixed point, and the frame
-/// waits there for a diff that has not ended.
+/// recorded run ([`NetPace::Recorded`]).
+///
+/// The delay is counted in ticks run, and a frame that runs none counts as one. Each
+/// frame after the one that answered the cut adds to the document's count the ticks it
+/// ran, or one where it ran none; the document is handed over at the fixed point (step 7)
+/// of the first frame that brings the count to `DOCUMENT_DELAY_TICKS`, and that frame
+/// waits there for a diff that has not ended. So where every frame runs a tick, a document
+/// cut at tick `t` is handed over in the frame that runs tick `t + DOCUMENT_DELAY_TICKS`,
+/// after that frame's last step; and a paused server, which runs no tick, hands it over
+/// in the fourth frame after its cut, so that a resync asked of a paused server is
+/// answered. The count is a function of the frames and their `now`, as the ticks are.
 ///
 /// Four ticks are 66.7 ms, which is longer than the one region's diff on record (59.1 ms
 /// for 100,000 entities in the dev profile, `docs/verification.md`, the binds row), so a
@@ -50,15 +58,29 @@ pub const DOCUMENT_DELAY_TICKS: u32 = 4;
 /// When a server with clients runs what it does off the tick.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum NetPace {
-    /// A server's ordinary run. The packer's task runs as a background job, started by a
-    /// frame whenever the task is back and due, with the instant its own thread reads
-    /// immediately before the call; a document is handed to the session by the first
-    /// frame that finds its diff ended.
+    /// A server's ordinary run. The packer's task runs as a background job
+    /// (`Executor::spawn(WorkerClass::Background, ..)`): every frame that finds the task
+    /// back from its last job starts one, whatever instant that job returned, and the job
+    /// reads its own instant immediately before `PackerTask::run`, on its thread. A
+    /// document is handed to the session by the first frame that finds its diff ended.
     Free,
     /// A recorded run: what each client is sent is a function of the frames, their `now`
     /// and the seeds, on any number of workers. The packer's task runs once a frame, at
-    /// the frame's fixed point and with the frame's own `now`, and the frame waits for
-    /// it; a document is handed over exactly [`DOCUMENT_DELAY_TICKS`] after its cut.
+    /// the frame's fixed point and with the frame's own `now`, as a job spawned the same
+    /// way that the frame waits for; a document is handed over [`DOCUMENT_DELAY_TICKS`]
+    /// after its cut, as that constant counts them.
+    ///
+    /// The promise holds under three conditions, of which [`serve`] checks the first and
+    /// refuses a server that breaks it. The server streams under `StreamPace::Lockstep`:
+    /// under `StreamPace::Free` the tick a region loads at follows the machine, and with
+    /// it a held join's admission, a cut's `unavailable` and a request's end. The caller
+    /// pumps the network half itself, at fixed points between frames and with instants
+    /// of its own, never through a `NetworkThread`: a threaded run is not a function of
+    /// its seeds (`crates/net/README.md`). And every client of the run that is a whole
+    /// [`Client`](crate::Client) has a store that published all its content before the
+    /// client's first frame (`README.md`, "The session", *A recorded client*), since the
+    /// frame a client acknowledges a region in follows its store's answers and reaches
+    /// `TickInput::readiness`.
     Recorded,
 }
 
@@ -125,11 +147,22 @@ pub struct NetServer {
 /// in all and for one address, are its own configuration: the server makes a seat for
 /// every connection the transport reports whose key holds none.
 ///
+/// Before it returns, the session is told the scale the server runs at
+/// (`ServerSession::time_scale`, from the server's next tick): a gathered frame carries
+/// none, so a server put over its transport while paused or scaled would otherwise leave
+/// its clients at the default. And the server's plain boundary build ID, the canonical
+/// bits of its gravity and its collision budget are logged once, at `info`: a transport
+/// yields a server no event for a dial it refused, so this line is the server's half of
+/// what a person compares when a client is refused for its build value
+/// ([`handshake`](crate::handshake)).
+///
 /// Fails with the server shut down as [`Server::shutdown`] does and the transport
 /// dropped, as [`show_again`](crate::show_again) fails: `InvalidData` for a world that is
 /// not a `Server` world under `Anchored` control, since the packer measures relevance on
-/// the atlas; as `lactose_net::server::server` refuses the budgets; as the game's
-/// registry fails to give the wire schema.
+/// the atlas; `InvalidData` for [`NetPace::Recorded`] over a server that does not stream
+/// under `StreamPace::Lockstep`, as `build_server` refuses a `Lockstep` world with a
+/// probe; as `lactose_net::server::server` refuses the budgets; as the game's registry
+/// fails to give the wire schema.
 pub fn serve<T: Transport>(
     game: &Game,
     server: Server,
@@ -191,8 +224,10 @@ pub struct NetOutput {
     pub ticks: u32,
     /// The cap was hit with ticks still owed, as `FrameOutput::behind`.
     pub behind: bool,
-    /// When the caller next calls [`NetServer::frame`]: the pacer's deadline, or the
-    /// instant the packer is next due if that is earlier and the pace is `Free`.
+    /// When the caller next calls [`NetServer::frame`]: the pacer's deadline, as
+    /// `FrameOutput::next_deadline`, under either pace. The packer's own instant is no
+    /// part of it: under `Free` the task is out when the frame ends, and the next frame
+    /// starts it again whatever it answered.
     pub next_deadline: Instant,
     /// The lifecycle's requests the server's driver did not answer, as
     /// `FrameOutput::requests`.
@@ -212,6 +247,16 @@ pub struct NetOutput {
 /// How a run of a server with clients fails: the error, and the server when its world
 /// survived. Decided as [`ServerError`] is, and `None` in the same cases. Converts into
 /// [`Error`].
+///
+/// Two cases are its own. `None`, with an error of kind `Cancelled`, where the packer's
+/// job or a task the frame waited for came back `Cancelled`: the executor shut down, the
+/// packer's task was dropped with its job, and a server with clients has no other; the
+/// server underneath is dropped with what is left, as after a cancelled run. `Some`, with
+/// an error of kind `Cancelled` from `Source::Net` (`Stop`), where the frame found the
+/// session closed (`ServerSession::closed`) after its first step's poll: the network half
+/// was dropped or closed, which only the caller does while the server runs. That frame
+/// ran no tick and the events its poll read entered none; the caller ends as after any
+/// `Stop`, with [`NetServer::stop`].
 pub struct NetServerError {
     /// What failed.
     pub error: Error,
@@ -306,23 +351,6 @@ impl Server {
     /// that has none (a `Directed` world).
     #[must_use]
     pub fn request_state(&self, region: RegionId) -> RequestState {
-        todo!()
-    }
-
-    /// Resets an unloaded region the server keeps to its cooked state, between runs. The
-    /// region's kept record (its last unload's export, or its section of the save the
-    /// server started from) is dropped, so its next load is its baseline alone. Every
-    /// entity of that record with a predicted origin is from then on live nowhere and
-    /// kept nowhere, and the world is left as a process started from the server's next
-    /// save would hold it: the bind of each is removed, and every reference stored under
-    /// its predicted key is stored under its `NetId` instead (D142). `Ok(true)` if a
-    /// record was dropped, `Ok(false)` if the server kept none for the region.
-    ///
-    /// Fails, changing nothing: `InvalidData` for a region that is loaded, whose load is
-    /// in flight or whose unload's diff has not ended; `Unsupported` while a journal is
-    /// writing, since the binds are the world's and a journal holds no edit made between
-    /// two frames; and with the decoding's own error for a record that cannot be read.
-    pub fn forget(&mut self, region: RegionId) -> Result<bool> {
         todo!()
     }
 }

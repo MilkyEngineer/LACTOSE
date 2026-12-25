@@ -48,9 +48,11 @@ pub enum RegionFault {
     Limit,
     /// Its bundle could not be built from the message (`RegionRelevance::to_bundle`).
     Bundle,
-    /// The sync point of one of the two worlds refused its bundle. A refusal for an
-    /// entity the world holds in another region is this fault only where it is counted
-    /// (`README.md`, "The session", *A refusal that is not counted*).
+    /// The sync point of one of the two worlds refused its bundle, for whatever cause:
+    /// every refusal is counted. One made because the world held an entity of the bundle
+    /// in another region is a region's first failure and never its second, and the full
+    /// frame it asks for cannot meet that cause (`README.md`, "The session", *Every
+    /// refusal counts*).
     Refused,
 }
 
@@ -74,28 +76,39 @@ impl Client {
 
     /// The regions this client plays without, each with its second failure: no
     /// `ClientReady` is sent for one, and the server holds the player at its border. An
-    /// entry leaves when its region leaves the client's relevance, or loads in both
-    /// worlds after the one more resync a region left out by the limit asks for.
+    /// entry leaves when its region leaves the client's relevance, and when a region out
+    /// by the limit has its count set back to one, which is when its content answers
+    /// `Ready` and the client asks for the one more full frame that tries it: from then
+    /// it is a region with one failure, in or out by what that frame does.
     #[must_use]
     pub fn out(&self) -> &BTreeMap<RegionId, RegionFault> {
         todo!()
     }
 
-    /// The region the player's own character stands in, as the frames say: the region of
-    /// the spawn that names `JoinAccepted::entity` in the newest full frame this client
-    /// was pushed, moved by each later frame's `moves` entry for that entity. Read from
-    /// the frames as they are pushed, held or not, and never from a world, since a region
-    /// that failed holds no character there. `None` before the first full frame.
+    /// The region the player's own character stands in, as the frames say. Each frame
+    /// is read where it is pushed, held or not, in order. A spawn whose key is
+    /// `JoinAccepted::entity`, in a full frame or in any other, sets the value to the
+    /// spawn's region, so a character that is despawned and spawned again elsewhere is
+    /// followed. A `moves` entry for the entity sets it to the entry's region, after the
+    /// frame's own spawn where one frame holds both. A tombstone of the entity, and a
+    /// full frame that holds no spawn of it, leave the value where it was: the frames
+    /// have said nothing newer of where the player is. Never read from a world, since a
+    /// region that failed holds no character there. `None` until a session's first such
+    /// spawn: at the start, and again from [`rejoin`](Self::rejoin) until the join's full
+    /// frame is pushed.
     #[must_use]
     pub fn own_region(&self) -> Option<RegionId> {
         todo!()
     }
 
-    /// `Some` once the region of [`own_region`](Self::own_region) is out: the frame that
-    /// found it failed with the policy's `Stop` (`Source::Region { own: true }`) and the
-    /// client kept, and this says which region and whether a failure or the limit ended
-    /// it. A stopped client is its caller's to end: [`Client::frame`] on it runs nothing
-    /// and fails again with an error of the same kind.
+    /// `Some` once the region of [`own_region`](Self::own_region) is in
+    /// [`out`](Self::out): the frame that found it failed with the policy's `Stop`
+    /// (`Source::Region { own: true }`) and the client kept, and this says which region
+    /// and which fault put it out. The test is made in every frame, last in the frame,
+    /// and not only where a region goes out: it also finds a character the frames moved
+    /// or spawned into a region already out, and a join into one. A stopped client is
+    /// its caller's to end or to [`rejoin`](Self::rejoin): [`Client::frame`] on it runs
+    /// nothing and fails again with an error of the same kind.
     #[must_use]
     pub fn stopped(&self) -> Option<RegionOut> {
         todo!()
@@ -105,13 +118,21 @@ impl Client {
     /// `JoinAccepted` that arrives after the first, when the binary dialled again.
     ///
     /// Both inboxes are reset and the hold is emptied, whatever it kept. The replicated
-    /// world's tick is set to `accepted.tick` and the prediction world is resynced to
-    /// `accepted.tick + lead`, its local player `accepted.player` and `accepted.entity`.
-    /// The pacer is resynced at the next frame, the clock estimate is dropped and the
-    /// record of what was reported is cleared. The regions the worlds hold stay loaded
-    /// until the join's full frame replaces them, as at a resync. The count of a
-    /// region's failures and [`out`](Self::out) are kept: a count is cleared by a load in
-    /// both worlds or by the region's leaving relevance, and by nothing else.
+    /// world's tick is set to `accepted.tick`, as `build_client` builds it, and the
+    /// join's full frame, which has that tick, sets it one back, so that the step for
+    /// `accepted.tick` applies the frame (`README.md`, "The session", *It skips no tick
+    /// but to a full frame*). The prediction world is resynced to `accepted.tick + lead`,
+    /// its local player `accepted.player` and `accepted.entity`. The pacer is resynced
+    /// at the next frame, the clock estimate is dropped and the record of what was
+    /// reported is cleared. The regions the worlds hold stay loaded until the join's
+    /// full frame replaces them, as at a resync. The count of a region's failures and
+    /// [`out`](Self::out) are kept: a count is cleared by a load in both worlds or by
+    /// the region's leaving relevance, and by nothing else.
+    ///
+    /// [`stopped`](Self::stopped) is cleared and [`own_region`](Self::own_region) is
+    /// `None` again until the join's full frame is pushed. If that frame spawns the
+    /// character into a region that is still out, the next frame stops the client again:
+    /// a re-join does not undo a region's second failure.
     ///
     /// Fails, changing nothing, as `Predictor::set_local` or a world's `set_tick` fails.
     pub fn rejoin(&mut self, accepted: JoinAccepted, lead: u32) -> Result<()> {

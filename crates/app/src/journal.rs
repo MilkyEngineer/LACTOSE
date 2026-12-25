@@ -31,13 +31,30 @@ use crate::server::{Server, ServerError};
 use crate::stream::CookedWorld;
 use crate::world::WorldConfig;
 
+/// The most full segments a journal's writer holds behind the one being written: ten, the
+/// frames of ten seconds of ticks.
+///
+/// A segment is encoded and written only when the one before it has ended well, so a disk
+/// slower than the tick leaves full segments waiting, each frame of which keeps its
+/// overlays alive. The step that would make one more than this wait fails the journal
+/// instead ([`JournalState::Failed`] with `ResourceExhausted`, through `Source::Journal`):
+/// what the writer holds is never more than the segment in flight, this many waiting and
+/// the frames in hand, which are fewer than sixty. A disk that takes ten seconds over one
+/// replace has failed for this purpose: that is as long as the transport lets a client
+/// that fell silent stay (`lactose_net_host::transport::CONNECTION_TIMEOUT`).
+/// [`Server::stop_journal`] is under no such bound: it adds nothing and writes what waits.
+pub const MAX_WAITING_SEGMENTS: usize = 10;
+
 /// Where a server's journal goes and whose it is.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct JournalConfig {
     /// The directory the segments are written into, one file each under
     /// `lactose_sim::journal::segment_name`. It must exist. Files already in it are not
-    /// read, removed or refused: a reader ends this session's journal before the first of
-    /// them that carries another identity.
+    /// read, removed or refused. A reader ends this run's journal before the first whole
+    /// one of them that is not its own, and is refused by one that is damaged, over-long
+    /// or of this identity in another format version where it stands at the number this
+    /// journal ends at (`lactose_sim::journal::JournalReader`). So a journal that must be
+    /// read back is written into a directory that holds no file of an earlier run.
     pub directory: PathBuf,
     /// The session's identity, in every segment. The server binary draws it from the
     /// entropy source it gives its network end; a recorded run gives a constant.
@@ -55,13 +72,17 @@ pub enum JournalState {
         /// The next segment's number.
         next: u32,
     },
-    /// A segment's write failed: the error went to the policy (`Source::Journal`, `Log`),
-    /// no later segment is handed over and no frame is recorded. The journal on disk ends
-    /// before `segment`.
+    /// The journal failed: the error went to the policy (`Source::Journal`, `Log`), no
+    /// later segment is handed over, what waited is dropped and no frame is recorded.
+    /// Every segment before `segment` is on disk whole. Whether `segment` itself is there
+    /// is not known: a replace can fail after its rename, and a write that was in flight
+    /// when the cap was passed may yet end. A reader says where the journal ends.
     Failed {
-        /// The segment whose encoding or replace failed.
+        /// The segment whose encoding or replace failed; or, where more than
+        /// [`MAX_WAITING_SEGMENTS`] full segments came to wait, the one in flight then.
         segment: u32,
-        /// The failure's kind.
+        /// The failure's kind: the encoder's or the replace's, or `ResourceExhausted` for
+        /// the cap.
         kind: ErrorKind,
     },
     /// [`Server::stop_journal`] wrote the last segment: `segments` files in all, segment
@@ -75,25 +96,38 @@ pub enum JournalState {
 impl Server {
     /// Starts a journal at the server's tick, between two steps.
     ///
-    /// It takes the checkpoint, builds the header from what the server was built with and
-    /// [`boundary_build_id`], encodes segment zero and waits for its `Io::replace`. A
-    /// server built with `Start::Fresh` that has run no step records `Checkpoint::start`.
-    /// Any other records a save point of every loaded region, each made a `JournalLoad`
-    /// as a save makes its record; the binds of the loaded and the kept regions;
-    /// `Simulation::session_state`; and the physics snapshot's bytes under
+    /// It takes the checkpoint, builds the header, encodes segment zero and waits for its
+    /// `Io::replace`. The header is read from the world as it stands, not from the
+    /// `WorldConfig` it was built with: the pinned set from the lifecycle's
+    /// `RegionControl::Anchored`, the policy from the world's `RegionPolicy` resource,
+    /// gravity and the collision budget from the physics service's configuration; the
+    /// layout hash is the content hash of the cooked layout, the game is the hash of
+    /// [`Game::name`] of the game the server was built from, which `build_server` keeps,
+    /// and the build is [`boundary_build_id`].
+    ///
+    /// A server built with `Start::Fresh` that has run no step records
+    /// `Checkpoint::start`. Any other records a save point of every loaded region, each
+    /// made a `JournalLoad` as a save makes its record; the binds of the loaded and the
+    /// kept regions; `Simulation::session_state`; and the physics snapshot's bytes under
     /// `service_key("physics::snapshot")`, whether or not a region is loaded.
     ///
-    /// From the next step on, each step records the frame it applied, with what the
-    /// streaming driver put into it, and the world hash after it; every sixty frames are
-    /// moved to a background task that encodes them and hands them to `Io::replace`,
-    /// which the step does not wait for.
+    /// From the next step on, each step that ran its tick records the frame it applied,
+    /// with what the streaming driver put into it, and the world hash after it; a step
+    /// that failed before its tick ran records nothing. Every sixty frames are a full
+    /// segment, which a background task encodes and hands to `Io::replace` once the
+    /// segment before it has ended well; the step waits for neither, and at most
+    /// [`MAX_WAITING_SEGMENTS`] full segments wait. While a journal is being written
+    /// nothing changes the world's `RegionPolicy`, which no frame carries.
     ///
-    /// Resolves to the server, journaling. Fails with the server handed back and no
-    /// journal started: `InvalidData` if a journal was started before, whatever became of
-    /// it; `Unsupported` for a `Directed` world, which a header cannot describe, and for a
-    /// checkpoint that is not `Checkpoint::start` of a world that holds a `physics::joint`
-    /// row (`lactose-sim`'s README, "Journal replay"); as the save point, the encoding or
-    /// the replace fails.
+    /// Resolves to the server, journaling. Fails with the server handed back, no journal
+    /// started and [`Server::journal`] still `Off`, so that a start that failed may be
+    /// tried again: `InvalidData` if a journal was started before, which is to say the
+    /// state is not `Off`, whatever became of that journal; `InvalidData` if the world's
+    /// atlas is not the one the cooked layout makes, since the header would then name a
+    /// layout the world was not built from; `Unsupported` for a `Directed` world, which a
+    /// header cannot describe, and for a checkpoint that is not `Checkpoint::start` of a
+    /// world that holds a `physics::joint` row (`lactose-sim`'s README, "Journal replay");
+    /// as the save point, the encoding or the replace fails.
     pub fn start_journal(
         self,
         executor: &Executor,
@@ -103,14 +137,21 @@ impl Server {
         todo!()
     }
 
-    /// Stops the journal cleanly: waits for every segment handed over, then writes the
-    /// frames in hand as the last segment, marked last and short, with none if the last
-    /// full one took them all, and waits for it. Resolves to the server and
+    /// Stops the journal cleanly: waits for the segment in flight, writes every full
+    /// segment that waited, in number order and each when the one before has ended well,
+    /// then writes the frames in hand as the last segment, marked last and short, with
+    /// none if the last full one took them all, and waits for it. No segment it writes
+    /// holds more than sixty frames. Resolves to the server and
     /// [`JournalState::Stopped`], or to the state the journal was in if it was not
     /// writing. A failed write is the policy's, as in a step, and the state is `Failed`.
+    /// It has no bound in time: over a disk that never answers it never resolves, and a
+    /// binary that must exit bounds it itself.
     ///
-    /// [`Server::shutdown`] does not call it: a server shut down with a journal running
-    /// leaves one that ends at its last whole segment (`JournalEnd::Missing`).
+    /// [`Server::shutdown`] does not call it. It drops the writer's task with what waited:
+    /// an encoding that had not begun never runs and one under way may not reach its
+    /// replace, so a segment that was handed over can be lost. The journal still ends at a
+    /// whole segment, the last whose replace ended (`JournalEnd::Missing`), since a
+    /// replace leaves a whole file or none.
     pub fn stop_journal(self, executor: &Executor) -> JournalStop<'_> {
         todo!()
     }
@@ -158,7 +199,8 @@ impl Future for JournalStop<'_> {
 /// `Io::read_file`, given to a `lactose_sim::journal::JournalReader`, until the reader
 /// wants no more. A file that does not exist is the reader's `None`; any other failure of
 /// a read is the read's error. Resolves to the journal and where it ended, or to the
-/// reader's refusal. The future owns its handle to the pool and borrows nothing.
+/// reader's refusal, by the one order of checks the reader states. The future owns its
+/// handle to the pool and borrows nothing.
 pub fn read_journal(io: &Io, directory: impl Into<PathBuf>) -> JournalRead {
     todo!()
 }
@@ -214,20 +256,26 @@ pub struct ReplayReport {
 /// pinned set, the header's policy, gravity and region collision budget, the checkpoint's
 /// tick, counter and binds. It builds no streaming driver: the frames carry what loaded,
 /// and the requests the lifecycle issues are taken and dropped. It restores the
-/// checkpoint (each region from its `JournalLoad`, then the session state, then each
-/// service's bytes), and then, frame by frame: the store step, which asks `cooked`'s
-/// store for every baseline and table the frame names and waits until each is resident;
-/// the frame rebuilt with them; one step; the hash compared. It stops at the first hash
-/// that differs.
+/// checkpoint before its first step: each region through `Simulation::world_mut`, created
+/// with the seed and the mode its `JournalLoad` recorded, loaded from its baseline with
+/// the overlay, its resources and its table put in, since the lifecycle's own load would
+/// make it `Frozen`; then the session state (`Simulation::restore_session`); then each
+/// service's bytes. And then, frame by frame: the store step, which requests from
+/// `cooked`'s store, by exact version, every baseline and table entry the frame names
+/// and waits until each is resident; the frame rebuilt with them; one step; the hash
+/// compared. It stops at the first hash that differs. It unloads nothing: its requests
+/// are standing claims for the store's life.
 ///
-/// **Refused**, before any step, as the future's error: a header whose build ID is not
-/// [`boundary_build_id`] (`VersionMismatch`); a layout whose content hash is not the
-/// header's, or that lacks a pinned region (`InvalidData`); a service key no service of
-/// this build answers to (`Unsupported`). And at the step that needs it: a baseline or a
-/// table version the store does not hold, or a baseline whose content hash is not the one
-/// the journal names (`NotFound`). A store that lacks what a journal names is a refusal
-/// and never a hash that differs. A hash that differs is no error: it is the report's
-/// `mismatch`.
+/// **Refused**, before any step, as the future's error, by the first of these that
+/// applies: a header whose build ID is not [`boundary_build_id`] (`VersionMismatch`); a
+/// header whose `game` is not the hash of `game`'s [`Game::name`] (`InvalidData`), since
+/// one build can hold two games whose registries are equal and whose rules are not; a
+/// layout whose content hash is not the header's, or that lacks a pinned region
+/// (`InvalidData`); a service key no service of this build answers to (`Unsupported`).
+/// And at the step that needs it: a baseline or a table version the store does not hold,
+/// or a baseline whose content hash is not the one the journal names (`NotFound`). A
+/// store that lacks what a journal names is a refusal and never a hash that differs. A
+/// hash that differs is no error: it is the report's `mismatch`.
 pub fn replay<'a>(
     executor: &'a Executor,
     game: &Game,
@@ -252,25 +300,35 @@ impl Future for Replay<'_> {
 }
 
 /// The boundary build ID of this binary (architecture section 9.1), embedded when
-/// `lactose-app` was built: equal in every binary built from one tree, on every platform,
-/// and different when anything that decides simulation results differs.
+/// `lactose-app` was built: equal in every binary built from one tree, on every platform.
+///
+/// **What it claims, exactly.** Equal inputs give an equal ID, and an equal ID says the
+/// inputs below were equal byte for byte. It says nothing of what is not an input: the
+/// binary's own crate, where its `Game` values and its `main` are written; a crate the
+/// binary links that is no member below; the features a binary chose, which the
+/// features gate holds over `[feature_roots]`; and the environment of the build. A
+/// journal's header names its game beside the ID for the first of those
+/// (`JournalHeader::game`), by name: a binary that changes what one of its games does
+/// with no input changed replays an older journal to a mismatch and not to a refusal.
 ///
 /// It is the xxh64, seed zero, of a stream made of every input file in ascending byte
 /// order of its path, the path relative to the workspace root with `/` between its parts.
 /// Each file adds its path's length as a little-endian `u32`, the path's bytes, the file's
 /// length as a little-endian `u64` and the file's bytes, exactly as they are on disk. The
 /// inputs are: `Cargo.lock`, the root `Cargo.toml`, `crate-tiers.toml`,
-/// `rust-toolchain.toml` and `.cargo/config.toml`; of every boundary member, its
-/// `Cargo.toml`, its `build.rs` if it has one and every file under its `src/`; and every
-/// file under `vendor/`. A file or directory whose name begins with a dot is skipped
-/// below those roots.
+/// `rust-toolchain.toml` and `.cargo/config.toml`; of every member, its `Cargo.toml`, its
+/// `build.rs` if it has one and every file under its `src/`; and every file under
+/// `vendor/`. A file or directory whose name begins with a dot is skipped below those
+/// roots.
 ///
-/// A boundary member is a member of the workspace that `crate-tiers.toml`'s `[boundary]`
-/// list names, or that a boundary member's manifest names in a `[dependencies]` or
+/// A member is a crate of the workspace that `crate-tiers.toml`'s `[boundary]` list
+/// names; `lactose-app` itself, whose source orders a world's setup, registrations and
+/// appliers; or a crate that a member's manifest names in a `[dependencies]` or
 /// `[build-dependencies]` table, a target's tables and optional entries included and
-/// dev-dependencies not: the crates the boundary is built from, read from the manifests
-/// alone, so the set is one on every host. A registry crate is covered by its checksum in
-/// `Cargo.lock`; a workspace member has none there, as a vendored crate has none.
+/// dev-dependencies not. So the members are the boundary, this crate, and every crate of
+/// the workspace either is built from, read from the manifests alone, so the set is one
+/// on every host. A registry crate is covered by its checksum in `Cargo.lock`; a
+/// workspace member has none there, as a vendored crate has none.
 ///
 /// It asks nothing of git and knows no "dirty" state: an uncommitted edit of an input
 /// changes the ID as a commit of it would, and an edit of anything else changes nothing.
@@ -292,7 +350,16 @@ pub fn boundary_build_id() -> BoundaryBuildId {
 /// collision budget, and a client's worlds take both from the binary's own `config`, as a
 /// server's do. A journal's header holds the plain build ID and the two values apart.
 ///
-/// Fails as the game's registry fails to build. Lane `server-net` builds it.
+/// A refusal names the build value alone, which says "another build" of a client that
+/// differs in gravity only. So both ends log their own plain build ID, gravity and
+/// collision budget, and a person reads from the two lines which of the three differed:
+/// the client where its session ends refused for the build value
+/// (`Refusal::Mismatch(HandshakeMismatch::Build { .. })`), and the server once, when it
+/// is put over its transport ([`serve`](crate::serve)), since a transport yields a server
+/// no event for a dial it refused.
+///
+/// Fails as the game's registry fails to build. Lane `server-net` builds it and the
+/// server's log line; lane `client-worlds` the client's.
 pub fn handshake(game: &Game, config: &WorldConfig, cooked: CookedDataHash) -> Result<Handshake> {
     todo!()
 }

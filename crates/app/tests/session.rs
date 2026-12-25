@@ -18,11 +18,12 @@ use std::time::Instant;
 
 use lactose_app::{
     Client, ClientError, CookedWorld, DOCUMENT_DELAY_TICKS, ErrorPolicy, Game, JournalConfig,
-    JournalState, NetPace, NetServerConfig, NetStats, RegionFault, RegionOut, ReplayReport,
-    RequestState, Response, Seat, Server, Source, Start, WorldConfig, boundary_build_id,
-    build_server, handshake, read_journal, replay, serve,
+    JournalState, MAX_WAITING_SEGMENTS, NetPace, NetServerConfig, NetStats, RegionFault, RegionOut,
+    ReplayReport, RequestState, Response, Seat, Server, Source, Start, WorldConfig,
+    boundary_build_id, build_server, handshake, read_journal, replay, serve,
 };
-use lactose_core::{Error, ErrorKind, PlayerId, Result, Tick};
+use lactose_asset_api::{AssetResidency, AssetSet, HoldId, LoadPriority, Readiness, VersionTable};
+use lactose_core::{Error, ErrorKind, PlayerId, Result, Tick, xxh64};
 use lactose_ecs::RegionId;
 use lactose_input::PlayerInput;
 use lactose_io::Io;
@@ -57,8 +58,11 @@ async fn journal_lane(
         let (next, _output) = server.step(executor, frame).await?;
         server = next;
         // A segment whose write failed went to the policy, which logs it; the server
-        // runs on, and the state says where the journal on disk ends.
+        // runs on, and the state names the first segment that may not be on disk. A disk
+        // that left more than the cap of full segments waiting failed the journal too.
         if let JournalState::Failed { segment, kind } = server.journal() {
+            let slow = kind == ErrorKind::ResourceExhausted;
+            let waiting: usize = MAX_WAITING_SEGMENTS;
             break;
         }
     }
@@ -69,14 +73,17 @@ async fn journal_lane(
     let (journal, end) = read_journal(&io, directory).await?;
     assert_eq!(end, JournalEnd::Stopped);
     assert_eq!(journal.header.build, boundary_build_id().0);
+    // The header names the game that recorded: a replay handed another refuses.
+    assert_eq!(journal.header.game, xxh64(game.name.as_bytes(), 0));
     let report = replay(executor, game, cooked, journal).await?;
     assert!(report.mismatch.is_none());
     Ok(report)
 }
 
 // 2. Lane `server-net`: a server put over a server end, a recorded run's frames with the
-// network half pumped by hand, the seat a key names, the tables' sizes, the query of a
-// request's state, and the reset of a kept region once the session is over.
+// network half pumped by hand, the seat a key names, the tables' sizes, and the query of
+// a request's state. `serve` refuses `NetPace::Recorded` over a server that does not
+// stream under `StreamPace::Lockstep`.
 
 fn join_region(player: PlayerId) -> RegionId {
     RegionId(u64::from(player.0) % 4)
@@ -119,17 +126,40 @@ async fn server_net_lane<T: Transport>(
     let ended = matches!(net.server().request_state(RegionId(3)), RequestState::Ended { .. });
     net.set_time_scale(scale);
 
-    let mut server = net.stop(executor).await?;
+    let server = net.stop(executor).await?;
     while !network.closed() {
         now = network.pump(now);
     }
-    let dropped: bool = server.forget(RegionId(3))?;
     Ok(server)
 }
 
 // 3. Lanes `client-worlds` and `client-bin`: the relay between the client end and the
 // client's two worlds. The binary owns the session half; `Client` is told what arrived
 // and says what to send.
+
+const TRY_PRIORITY: LoadPriority = LoadPriority(u8::MAX);
+
+/// A region's try, as `Client` takes one for each `Relevant` it is pushed: a hold on the
+/// set of the one baseline asset and a hold on the table the document names, from one
+/// background task. A new try takes its holds before the old one's are released, and its
+/// lookup is `Pending` through a retry, never the failure before the try.
+fn try_lane(
+    store: &dyn AssetResidency,
+    baseline: &AssetSet,
+    table: &VersionTable,
+    before: Option<(HoldId, HoldId)>,
+) -> Result<(HoldId, HoldId)> {
+    let held = (store.hold(baseline, TRY_PRIORITY), store.hold_table(table, TRY_PRIORITY));
+    if let Some((old_baseline, old_table)) = before {
+        store.release(old_baseline)?;
+        store.release(old_table)?;
+    }
+    let ready = matches!(
+        (store.pinned(held.0), store.pinned(held.1)),
+        (Some(Readiness::Ready(_)), Some(Readiness::Ready(_)))
+    );
+    Ok(held)
+}
 
 async fn client_lane(
     executor: &Executor,
@@ -140,7 +170,10 @@ async fn client_lane(
 ) -> Result<Client> {
     let mut events = Vec::new();
     let mut joined = false;
-    while !session.closed() {
+    loop {
+        // Read before the poll: the one poll after the end is closed returns its last
+        // events, an `Ended` with `SeatTaken` among them, and nothing comes after it.
+        let over = session.closed();
         session.poll(&mut events);
         for event in events.drain(..) {
             match event {
@@ -164,6 +197,9 @@ async fn client_lane(
                 ClientEvent::Ended(Ended::Peer(_) | Ended::Local(_)) => {}
             }
         }
+        if over {
+            break;
+        }
 
         let now = Instant::now();
         if let Some(estimate) = session.clock(now) {
@@ -181,8 +217,9 @@ async fn client_lane(
                 let loading: Option<Tick> = output.held;
             }
             Err(ClientError { error, client: Some(kept) }) => {
-                // `Stop` at the second failure of the player's own region: the client
-                // says which region, and whether a failure or the limit ended it.
+                // `Stop` where the player's own region is out, which every frame tests:
+                // the client says which region and which fault. The caller ends, as here,
+                // or dials again and calls `rejoin`, which clears it.
                 if let Some(RegionOut { region, fault }) = kept.stopped() {
                     let limit = fault == RegionFault::Limit;
                     session.leave();
