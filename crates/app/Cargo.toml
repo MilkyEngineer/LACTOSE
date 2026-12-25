@@ -65,6 +65,13 @@ rayon.workspace = true
 # and 19).
 tracing.workspace = true
 
+[build-dependencies]
+# The boundary build ID (architecture section 9.1, D201): the build script finds its inputs
+# from the manifests and hashes them. A build script names no boundary crate, so it cannot
+# use `lactose_core::xxh64`.
+toml.workspace = true
+xxhash-rust = { workspace = true, features = ["xxh64"] }
+
 [dev-dependencies]
 # The sketch game the headless binary runs, which `tests/headless.rs` links so that its
 # recorded run steps the system that ships (D152).
@@ -89,6 +96,10 @@ lactose-scene-gen.workspace = true
 # `tests/characters.rs`: `HeightTile`, the cooked heights each walker's root is held against
 # (criterion 5(a)). On `[server_denylist]`, which binds normal and build edges.
 lactose-terrain.workspace = true
+# `tests/build_id.rs` compiles the build script as a module and runs it over trees of its
+# own, so what the script names is named here too.
+toml.workspace = true
+xxhash-rust = { workspace = true, features = ["xxh64"] }
 
 # The integration tests as one test binary, whose root declares the files of tests/ as
 # modules (D150).
