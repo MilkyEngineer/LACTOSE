@@ -32,8 +32,9 @@ that ran before D175 behaves differently.
 `Simulation::session_state` and `Simulation::restore_session` are final as signatures and
 as rules ("Readiness" and "Journal replay" below). What runs today: the types, the
 builder's empty `PlayerReadiness` in every world, `PlayerReadiness::{admits, of, records}`,
-`JournalFrame::record`, `JournalLoad::record`, `Checkpoint::start`, `journal::segment_name`
-and `journal::service_key`. What is `todo!()` or not applied, and whose it is: the sync
+`JournalFrame::record`, `JournalLoad::record`, `Checkpoint::start`, `journal::segment_name`,
+`journal::segment_checksum` and `journal::service_key`. What is `todo!()` or not applied,
+and whose it is: the sync
 point's application of `TickInput::readiness` (lane `hold`); `journal::encode_start`,
 `journal::encode_frames`, `JournalReader`, `Simulation::session_state`,
 `Simulation::restore_session` and the rule that a `Leave` which cancels a held join reaches
@@ -76,7 +77,7 @@ breaks one is a signature change to list.
 | `TickDelta`, `CurrentTick`, `TimeScale`, `TICK_RATE_HZ` | Time as the simulation sees it |
 | `harness::{ChunkCapacity, layout_mode, layout_mode_of, run_recorded}` | What a simulation test under SOUR uses |
 | `journal::{Journal, JournalHeader, Checkpoint, SessionState, JournalFrame, JournalLoad, SessionId}` | A journal in memory: what its world was built with, the state it starts from, and a frame a tick with its hash (D201) |
-| `journal::{encode_start, encode_frames, segment_name, JournalReader, JournalEnd, SEGMENT_TICKS, MAX_SEGMENT_BYTES, PRELUDE_BYTES, FORMAT_VERSION}` | A journal on disk: numbered segment files, their bytes and bounds, and the reader that says where a journal ends (D201, facade) |
+| `journal::{encode_start, encode_frames, segment_name, segment_checksum, JournalReader, JournalEnd, SEGMENT_TICKS, MAX_SEGMENT_BYTES, PRELUDE_BYTES, FORMAT_VERSION}` | A journal on disk: numbered segment files, their bytes and bounds, the checksum that chains each to the one before, and the reader that says where a journal ends (D201, facade) |
 | `journal::service_key`, `Checkpoint::services` | The bytes of the services that hold state beside the rows, by the hash of a declared name (D124, D201) |
 | `Simulation::session_state`, `Simulation::restore_session` | Every row a session wrote, the readiness record and the lifecycle's held joins and requests, taken for a checkpoint and restored by a replay (D201, facade) |
 
@@ -109,7 +110,7 @@ slot, the lifecycle slot, the save slot). No consumer can name a system or the l
 | `game-sim` (teleport and respawn, row 84) | A region loaded before the entity moves there, with no anchor near it; a way to tell when it is | A `StreamingTarget` on any row of a loaded region; `World::region_mode(region)` is `Some` once it loaded; the move and the removal of the target are the game's second phase ([sketch](#streaming)) |
 | The world hash | `world_hash(region) -> u64`, per-type hashers from the erased registry, a diff on mismatch | `Simulation::world_hash`, `Hashers` filled by `TypeTable::register`, `RegionDigest::diff` |
 | SOUR | Build from the session, run ticks, record a hash per tick, write the chaos log | `harness::layout_mode`, `harness::layout_mode_of`, `harness::run_recorded`, `Simulation::hash`; the glue is `tests/sour_glue.rs` |
-| Journal replay (`app`, lane `journal`) | One shape in memory and in bytes; a segment's bytes from the frames of sixty ticks, with no file access here; a reader it can drive from a task that awaits each file; the session state in one call each way; a key for a service's bytes | `journal::{Journal, encode_start, encode_frames, segment_name}`; `JournalReader::{wants, give, finish}`; `Simulation::{session_state, restore_session}`; `journal::service_key` |
+| Journal replay (`app`, lane `journal`) | One shape in memory and in bytes; a segment's bytes from the frames of sixty ticks, with no file access here; a reader it can drive from a task that awaits each file; the session state in one call each way; a key for a service's bytes; the checksum of the segment it just encoded, for the next one's `previous` | `journal::{Journal, encode_start, encode_frames, segment_name, segment_checksum}`; `JournalReader::{wants, give, finish}`; `Simulation::{session_state, restore_session}`; `journal::service_key` |
 | The server with clients (`app`, lanes `server-net` and `hold`) | A journaled input for what a client acknowledged, several regions a tick for one player, that cannot displace a `Leave` | `TickInput::readiness`, keyed by player and region, applied after the sessions |
 | `game-sim`'s mover (lane `net-scene`) | Whether a player's character may enter a region, read in a system, with one answer in a world with no client | `Res<PlayerReadiness>`, `PlayerReadiness::admits`; the builder inserts an empty record in every world |
 
@@ -286,9 +287,12 @@ extract never runs against a discarded tick.
   5.3): its step is the sync point, the empty stages and nothing else. A `Prediction` world
   runs the systems that name `prediction`.
 - A world has no region until a bundle loads. A region created directly through
-  `world_mut()` is an unjournaled edit: tests only, never in `app`. Everything written
-  through `world_mut()` is unjournaled; `app` changes the `RegionPolicy` there and nothing
-  else of the world's state, and moves `net`'s frames through `lactose_net_api`'s
+  `world_mut()` is an unjournaled edit: tests, and in `app` its replay driver alone, which
+  rebuilds there the regions of a journal's checkpoint before its first step ("Journal
+  replay"), an edit the journal itself holds. Everything written through `world_mut()` is
+  unjournaled; beside that restore `app` changes the `RegionPolicy` there, never while a
+  journal is being written, and nothing else of the world's state, and moves `net`'s
+  frames through `lactose_net_api`'s
   `StagedInbox` and `gather_state`, which reach service resources and not world state.
 
 **The input sync point** (architecture sections 6, 9.1, 9.2 and 14)
@@ -820,9 +824,12 @@ for bit:
 - A `Leave` removes the player's record, whether or not it found a row. The sessions are
   applied first, so a frame's entries for a player whose `Leave` is in the same frame find
   no join and are dropped.
-- An entry for a player with no applied join and no held join is dropped and logged, and
-  makes no record. A player has an applied join while a row carries `ClaimedBy` for it
-  and `StreamingAnchor`. A record outlives a `Join` that replaces a held one.
+- An entry for a player with no applied join, no held join and no record is dropped and
+  logged, and makes no record. A player has an applied join while a row carries
+  `ClaimedBy` for it and `StreamingAnchor`. A record outlives a `Join` that replaces a held
+  one, and it outlives the player's row: a game that despawns a character and spawns it
+  again leaves the record, and an entry that arrives in between is applied to it, so a
+  `Ready` sent once in that gap is not lost. Only a `Leave` removes a record.
 - An entry may name any region, loaded or not, in the atlas or not: the record is a set
   of identifiers and is checked against nothing.
 - `PlayerReadiness::admits(player, region)` is `true` for a player with no record and for a
@@ -851,16 +858,34 @@ rules, with no file access; `lactose-app` holds the writer, the reader's files a
 replay driver (`crates/app/README.md`, "The session").
 
 *The header.* What the world was built with decides hashed state and is in no frame, so
-the header records it: the session's identity, the boundary build ID, the content hash of
-the cooked region layout, the region policy, the pinned set, gravity as canonical bits and
-the region collision budget. A replay driver builds from the header alone and refuses a
-journal it cannot honour. A journal is of an `Anchored` `Server` world. The header records
-no tick rate, which is a constant of the build, and no solver period, since no solver
-rebuilds at one.
+the header records it: the session's identity, the boundary build ID, which game of that
+build recorded, the content hash of the cooked region layout, the region policy, the pinned
+set, gravity as canonical bits and the region collision budget. A replay driver builds from
+the header alone and refuses a journal it cannot honour. A journal is of an `Anchored`
+`Server` world. The header records no tick rate, which is a constant of the build, and no
+solver period, since no solver rebuilds at one.
+
+*The game* is `JournalHeader::game`, the xxh64, seed zero, of the UTF-8 bytes of
+`lactose_app::Game::name`. The build ID does not cover a binary's own crate, where its
+`Game` values are written, and one binary may hold two games whose registries are equal and
+whose session appliers are not. A replay is handed a `Game` and refuses a journal whose
+`game` is not that game's, before any step, so that such a replay is a refusal and not a
+hash that differs at the first join.
 
 *The session's identity* is `SessionId`, 128 bits the recorder's caller gives. Every
-segment carries it. It tells this session's segments from those another run left in the
-directory and means nothing else.
+segment carries it, at a place that is the same in every format version. It tells this
+session's segments from those another session left in the directory and means nothing
+else. It need not differ between two runs into one directory: a recorded run gives a
+constant.
+
+*The chain.* Every segment from one on carries `previous`, the checksum of the segment
+before it as that segment was written. A reader follows the chain, so the segments it
+takes are one run's: a segment that another run left under the same identity does not
+name the segment before it, and the journal ends there. Segment zero's own checksum would
+not do in its place: two runs from one start with one identity write segment zero to the
+same bytes, and their later segments would join wherever the first ticks fit, which they
+always do, a segment's ticks being a function of its number. Two runs whose segments are
+equal byte for byte up to some number are one journal up to it, which is what they are.
 
 *The checkpoint* is the state the frames start from, in a form that travels:
 
@@ -873,7 +898,11 @@ directory and means nothing else.
 - `regions`, every loaded region as the `JournalLoad` that rebuilds it: the seed, the mode
   in force, the baseline's content hash, the overlay of its rows against that baseline,
   its region resources and the asset table in force. The recorder makes each as a save
-  makes a region's record, so a checkpoint is read back through the path a load takes.
+  makes a region's record. The driver does not hand them to the lifecycle, whose load
+  under `Anchored` forces `Frozen`: before its first step it creates each region through
+  `Simulation::world_mut` with the seed and the mode recorded, loads the baseline with the
+  overlay, and inserts the resources and the table, as `restored` of `tests/persist.rs`
+  does. That is the one edit through `world_mut` a replay makes, and it is in the journal.
 - `session`, the `SessionState`: every `ClaimedBy`, `StreamingAnchor` and
   `StreamingTarget` row by its key, the readiness record, the held joins and the
   requested regions. `Simulation::session_state` takes it between runs and changes
@@ -897,14 +926,27 @@ journal the server binary writes.
 
 *What a checkpoint promises.* A replay from a checkpoint that is not a session's start
 hashes equal at every tick when every service that holds state beside the rows is in
-`services` and restores to step as the recorded world did. The physics solver does not
-while a joint exists: a world restored on the tick after a jointed body is frozen steps
-apart from the live one in the last bits (`docs/verification.md`, "A world restored on the
-tick after a jointed body is frozen"). So a recorder refuses, with `Unsupported`, a
-checkpoint that is not a session's start of a world that holds a `physics::joint` row, and
-a journal of such a world starts at the session's start, which restores nothing. Nothing
-that ships makes a joint row. The lane that brings the first joint to a world that is
-restored settles that row and lifts the refusal.
+`services` and restores to step as the recorded world did, with three exceptions. A journal
+of a session's start has none of them, since it restores nothing.
+
+- *A joint.* The physics solver does not restore to step alike while a joint exists: a
+  world restored on the tick after a jointed body is frozen steps apart from the live one
+  in the last bits (`docs/verification.md`, "A world restored on the tick after a jointed
+  body is frozen"). So a recorder refuses, with `Unsupported`, a checkpoint that is not a
+  session's start of a world that holds a `physics::joint` row, and a journal of such a
+  world starts at the session's start. Nothing that ships makes a joint row. The lane that
+  brings the first joint to a world that is restored settles that row and lifts the
+  refusal.
+- *Change stamps.* They are not in a checkpoint. A load stamps every row it places at the
+  current tick, so on the first replayed tick a system that reads `Changed<T>` or
+  `Added<T>` sees every row of every restored region, where the recorded world saw the rows
+  that tick changed. A server system that reads either and writes hashed state replays
+  apart from such a checkpoint. No system that ships does; the lane that writes the first
+  says so here and records the stamps or refuses the checkpoint.
+- *`derived` state outside `SessionState`.* It is not restored. The engine's is rebuilt by
+  the systems that own it before anything reads it. A game's `derived` component or
+  resource that is not rebuilt from persistent state within the first replayed tick
+  replays apart.
 
 *A frame* is `JournalFrame::record(tick, &input)`: `TickInput` field for field in its
 application order, with tables as `VersionTable`s and bundles as `JournalLoad`s
@@ -920,6 +962,8 @@ A replay compares every hash a journal holds.
   are a function of its number.
 - Only the segment that ends a journal cleanly holds fewer than sixty frames, none
   included, and it is marked last.
+- Every segment from one on names the checksum of the segment before it (*The chain*), so
+  a journal's segments are encoded one after another, in number order.
 - A segment is at most `MAX_SEGMENT_BYTES`, 256 MiB. Sixty ticks whose region loads carry
   more are a write that failed.
 
@@ -936,21 +980,33 @@ in ascending key order, and a reader refuses one that is not strictly ascending.
 | 28..32 | flags, `u32`: bit 0 is "last" | other bits zero; never set in segment zero |
 | 32..36 | first tick, `u32`: the checkpoint's tick in segment zero, the first frame's tick after | the tick the number calls for |
 | 36..40 | frame count, `u32` | zero in segment zero; at most 60; under 60 only when last |
-| 40..48 | body length, `u64` | the bytes that follow, at most `MAX_SEGMENT_BYTES - 56` |
-| 48..56 | xxh64, seed zero, of bytes 0..48 and then the body | exact |
+| 40..48 | `previous`, `u64`: the checksum of the segment before | zero in segment zero; bytes 56..64 of segment *n* - 1 in segment *n* |
+| 48..56 | body length, `u64` | the bytes that follow, at most `MAX_SEGMENT_BYTES - 64` |
+| 56..64 | checksum: xxh64, seed zero, of bytes 0..56 and then the body | exact |
 
-The magic and the session identity keep their place in every format version, so a reader
-tells another session's segment whatever version wrote it.
+The prelude is `PRELUDE_BYTES`, 64. The magic, the format version and the session identity
+keep their place in every format version, so a reader tells another session's segment
+whatever version wrote it. `journal::segment_checksum` reads bytes 56..64 of a segment an
+encoder returned, for the next segment's `previous`.
+
+Three rules hold of every body, so that one value has one byte form. An option is one
+byte, 0 for none and 1 for some, and the value follows only a 1. A flag is one byte, 0 or
+1. A reader refuses any other byte in either place, the hash's, the time scale's, a
+table's and `substituted`'s among them. And a table's entries ascend by asset ID with none
+of them `AssetId::NONE`: a `VersionTable` drops that entry when it is set, so no encoder
+is handed one, and a reader that took it would read two byte strings as one table, so it
+refuses the entry.
 
 The body of segment zero, in order:
 
 | Field | Form |
 |---|---|
 | build ID | `u64` |
+| game | `u64` |
 | layout hash | `u64` |
 | policy | three `u32`: activation, streaming and release radius |
 | pinned | count, then each `RegionId` as `u64` |
-| gravity | three `u64`, the canonical bits of `x`, `y`, `z` |
+| gravity | three `u64`, the canonical bits of `x`, `y`, `z`; an encoder and a reader refuse bits that are not canonical, those `Scalar::from_canonical_bits` then `to_canonical_bits` does not give back |
 | region collision budget | `u64` |
 | checkpoint tick | `u32`, equal to the prelude's first tick |
 | `next_net_id` | `u64`, not zero |
@@ -972,38 +1028,60 @@ A load is: seed `u64`; mode, one byte, 0 for `Simulated`, 1 for `Frozen`, 2 for
 `Replicated`; baseline hash `u64`; overlay length `u64`, zero for none, then
 `Overlay::encode`'s bytes; resources, a count, then each as key `u64`, length `u32` of at
 most `lactose_bundle::MAX_COMPONENT_BYTES`, and the bytes; transient resources, a count,
-then each key `u64` in the order the bundle held them; the table, one byte 0 or 1, then a
-count and each asset as ID `u64` and version `u64`.
+then each key `u64` in the order the bundle held them; the table, an option of a count
+and each asset as ID `u64` and version `u64`.
 
-The body of a later segment is its frames, each in order: tick `u32`; hash, one byte 0 or
-1 then `u64`; time scale, one byte 0 or 1 then `u32`; failures, a count, then each as
+The body of a later segment is its frames, each in order: tick `u32`; hash, an option of a
+`u64`; time scale, an option of a `u32`; failures, a count, then each as
 `AssetFailure::to_bytes`, in frame order; unloaded, a count and each `RegionId`; loaded, a
 count, then each `RegionId` and a load; assets, a count, then each `RegionId` and a table;
 modes, a count, then each `RegionId` and one byte; sessions, a count, then each player
 `u32` and one byte, 0 for `Join` then its `RegionId`, 1 for `Leave`; readiness, a count,
 then each player `u32`, `RegionId` `u64` and one byte, 0 for `Withdrawn`, 1 for `Ready`;
-inputs, a count, then each player `u32`, input tick `u32`, one byte for `substituted`,
+inputs, a count, then each player `u32`, input tick `u32`, a flag for `substituted`,
 length `u32` of at most `MAX_COMPONENT_BYTES`, and the sample's bytes.
 
 *Reading.* `JournalReader` takes segments in number order from zero and has no file
 access: `wants` names a number, `give` takes that file's bytes or `None` for no file,
 `finish` returns the journal and its `JournalEnd`.
 
-- A journal **ends** before the first number with no file (`Missing`), before the first
-  segment whose session identity is not segment zero's (`Foreign`), and at the segment
-  marked last (`Stopped`). Each is a journal a replay runs, to its last frame. What lies
-  past a gap or a foreign segment is not read.
-- A journal is **refused**, as an error and with no journal, for: no segment zero
-  (`NotFound`); bytes that do not begin with the magic, a length or checksum that does
-  not hold, a field outside its bound, bytes left over, a number that is not its name's,
-  a first tick that is not the one its number calls for, frames that do not ascend by
-  one, more than sixty frames, fewer in a segment not marked last (`InvalidData`); a
-  segment of this session in another format version (`VersionMismatch`); a segment
-  longer than `MAX_SEGMENT_BYTES` (`ResourceExhausted`).
-- A damaged segment refuses the journal and is never taken as its end, so a replay cannot
-  pass on a recording that damage cut short. A segment of another session ends it
-  instead, since a second run into one directory leaves the first run's higher numbers
-  there.
+- A journal **ends** before the first number from one on with no file (`Missing`), before
+  the first segment that is not its own (`Foreign`), and at the segment marked last
+  (`Stopped`). Each is a journal a replay runs, to its last frame. What lies past a gap or
+  a foreign segment is not read. A journal is **refused**, as an error and with no
+  journal, where there is no segment zero (`NotFound`) and where a segment's bytes are
+  refused.
+- **One order of checks.** The bytes of a segment are judged by the checks below, in this
+  order, and the first that applies is the answer.
+  1. Longer than `MAX_SEGMENT_BYTES`: refused, `ResourceExhausted`, whoever wrote it.
+  2. Shorter than the prelude, or not begun with the magic: refused, `InvalidData`.
+  3. A format version that is not `FORMAT_VERSION`. Its checksum cannot be checked, so the
+     identity alone decides: segment zero, or a later segment with segment zero's
+     identity, is refused (`VersionMismatch`); a later segment with another identity ends
+     the journal (`Foreign`).
+  4. A body length that is not the bytes after the prelude, or a checksum that does not
+     hold: refused, `InvalidData`. This is a damaged segment. It refuses whichever run
+     wrote it, since no field of it can be believed, its identity included.
+  5. From segment one on, an identity that is not segment zero's: ends the journal
+     (`Foreign`).
+  6. From segment one on, a `previous` that is not the checksum of the segment read before
+     it: ends the journal (`Foreign`). The segment is whole, and another run wrote it.
+  7. Anything else that does not hold: a number that is not its name's, a `previous` in
+     segment zero that is not zero, a first tick that is not the one its number calls
+     for, a flag with no meaning, an option's or a flag's byte that is neither 0 nor 1,
+     gravity bits that are not canonical, a table entry for `AssetId::NONE`, a field
+     outside its bound, a map or set out of order, bytes left over, frames that do not
+     ascend by one, more than sixty frames, fewer in a segment not marked last: refused,
+     `InvalidData`.
+  8. Marked last: ends the journal (`Stopped`).
+- **What the order costs.** A damaged segment refuses the journal and is never taken as
+  its end, so a replay cannot pass on a recording that damage cut short. A whole segment
+  of another session, or of another run of this one, ends it instead, since a second run
+  into one directory leaves the first run's higher numbers there. The price: a damaged or
+  over-long file that an earlier run left at the number where this journal ends refuses a
+  journal that is good, and so does a leftover of the same identity in another format
+  version. The remedy is a directory with no file of an earlier run
+  (`crates/app/README.md`, "The session", *The files it finds*).
 
 A journal replays on the build that wrote it: the checkpoint records no schema, the
 header's build ID is the guard, and the byte form reserves nothing for a later version.

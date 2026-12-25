@@ -10,7 +10,7 @@ use crate::common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use common::*;
-use lactose_core::{ComponentKey, PlayerId, Result, StableKey, Tick};
+use lactose_core::{ComponentKey, ErrorKind, PlayerId, Result, StableKey, Tick};
 use lactose_ecs::{ClaimedBy, Commands, InRegion, RegionId, Res, StableKeyOf, WorldKind, system};
 use lactose_sim::journal::{
     self, Checkpoint, Journal, JournalEnd, JournalFrame, JournalHeader, JournalReader, SessionId,
@@ -107,6 +107,22 @@ fn a_service_key_is_the_hash_of_its_name() {
     assert_ne!(journal::service_key(name), journal::service_key("physics::other"));
 }
 
+#[test]
+fn a_segment_s_checksum_is_the_last_field_of_its_prelude() {
+    let mut segment = vec![0u8; journal::PRELUDE_BYTES + 3];
+    segment[journal::PRELUDE_BYTES - 8..journal::PRELUDE_BYTES]
+        .copy_from_slice(&0x0123_4567_89ab_cdef_u64.to_le_bytes());
+    assert_eq!(journal::segment_checksum(&segment).unwrap(), 0x0123_4567_89ab_cdef);
+    // A prelude alone is enough, and it reads no byte of the body.
+    assert_eq!(
+        journal::segment_checksum(&segment[..journal::PRELUDE_BYTES]).unwrap(),
+        0x0123_4567_89ab_cdef
+    );
+    let short = journal::segment_checksum(&segment[..journal::PRELUDE_BYTES - 1]);
+    assert_eq!(short.unwrap_err().kind(), ErrorKind::InvalidData);
+    assert_eq!(journal::segment_checksum(&[]).unwrap_err().kind(), ErrorKind::InvalidData);
+}
+
 /// The recorder's start, as `lactose-app` writes it: the session state from the world, the
 /// regions and the service bytes from what `app` built, segment zero's bytes.
 #[allow(dead_code, reason = "a sketch: the bodies it calls are lane `journal`'s")]
@@ -124,17 +140,22 @@ fn start_of_a_journal(
     Ok((checkpoint, bytes))
 }
 
-/// The recorder's segment: the frames of sixty ticks, or the short last one.
+/// The recorder's segment: the frames of sixty ticks, or the short last one, chained to
+/// the segment before by that segment's checksum. So a journal's segments are encoded one
+/// after another: `before` is the bytes of segment `number - 1`, segment zero's for the
+/// first.
 #[allow(dead_code, reason = "a sketch: the bodies it calls are lane `journal`'s")]
 fn segment_of(
     session: SessionId,
     checkpoint: Tick,
     number: u32,
+    before: &[u8],
     frames: &[JournalFrame],
     stop: bool,
 ) -> Result<(String, Vec<u8>)> {
     let first = Tick(checkpoint.0 + (number - 1) * journal::SEGMENT_TICKS + 1);
-    let bytes = journal::encode_frames(session, number, first, frames, stop)?;
+    let previous = journal::segment_checksum(before)?;
+    let bytes = journal::encode_frames(session, number, previous, first, frames, stop)?;
     assert!(bytes.len() <= journal::MAX_SEGMENT_BYTES);
     Ok((journal::segment_name(number), bytes))
 }

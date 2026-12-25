@@ -488,10 +488,16 @@ impl Simulation {
 
     /// The world, for direct access between runs: a snapshot or restore by
     /// `lactose-predict`, [`set_rollback_horizon`](World::set_rollback_horizon), a service
-    /// hook replaced after build, a region created directly by a test. Everything written
-    /// here is an unjournaled edit: `app` never writes simulation state this way, and the
-    /// [`RegionPolicy`] is the one resource it changes here. Removing a resource or service
-    /// a registered system names makes the next run fail with the simulation handed back.
+    /// hook replaced after build, a region created directly by a test or by a replay driver
+    /// from a journal's checkpoint. Everything written here is an unjournaled edit. `app`
+    /// writes simulation state this way in one place: its replay driver rebuilds the
+    /// regions of a journal's checkpoint here before its first step
+    /// ([`Checkpoint`](crate::journal::Checkpoint)), an edit the journal itself holds. The
+    /// [`RegionPolicy`] is the one resource `app` changes here, and never while a journal
+    /// is being written, since no frame carries the change
+    /// ([`JournalHeader::policy`](crate::journal::JournalHeader::policy)). Removing a
+    /// resource or service a registered system names makes the next run fail with the
+    /// simulation handed back.
     pub fn world_mut(&mut self) -> &mut World {
         &mut self.world
     }

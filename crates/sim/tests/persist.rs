@@ -233,6 +233,7 @@ fn header() -> JournalHeader {
     JournalHeader {
         session: SessionId([7; 16]),
         build: 0,
+        game: 0,
         layout: 0,
         policy: RegionPolicy { activation_radius: 1, streaming_radius: 2, release_radius: 3 },
         pinned: BTreeSet::from([PINNED]),
