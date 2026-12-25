@@ -241,8 +241,9 @@ parted from it follow, for the next step to report. The tag was `LPR1` before a 
   manager's solve groups and sleep-scan buffers, and the rigid-body set's default fixed
   body. Restoring is exact because the backend writes to Rapier only at the start of a
   step: whenever a snapshot is taken, the last step has drained every per-step queue, and
-  what is left at its default is a workspace or a cache the next step rebuilds. That
-  argument is checked by tests, not proven for every Rapier path: CCD, contact clustering,
+  what is left at its default is a workspace or a cache the next step rebuilds. One such
+  cache does not come back equal, the joint assembly after a jointed body is frozen ("Known
+  gaps"). The argument is checked by tests, not proven for every Rapier path: CCD, contact clustering,
   multibody joints and soft bodies are never used by this backend and are not covered.
 
 ## The copy
@@ -312,7 +313,8 @@ dropped and removed every few ticks, a tower of eighty boxes removed whole and r
 joints made and removed, freezes, type switches and shape swaps), the same file holds that
 a copy taken on one pool size restores on the others, that one copy restored twice into a
 backend steps the same both times and still encodes its bytes, and that a copy taken, the
-backend stepped on, and the copy restored steps as the first time.
+backend stepped on, and the copy restored steps as the first time. Neither scene freezes a body
+at a joint on a tick where that parts the two ("Known gaps").
 
 ## A region's collision
 
@@ -526,19 +528,33 @@ leaves to this backend:
 
 - **A kinematic body goes by its key** ("The order of a pair"). What rests on a platform is
   first or second in its pair as the two keys fall, so where the keys differ between two ends
-  the order does (`a_kinematic_platform_is_ordered_by_key` in `src/pairs.rs`). A `Fixed` row
-  has the same gap where `physics-api`'s sync gives the backend a kinematic body for it: on a
-  prediction world, for every body no claim holds. It is first in its pairs on the server, and
-  on the client only when its key is the lower.
+  the order does (`a_kinematic_platform_is_ordered_by_key` in `src/pairs.rs`). A `Fixed` row has
+  no such gap: `physics-api`'s sync gives a prediction world's backend a kinematic body for a
+  row no claim holds, but not for one that says `Fixed`, so it stands on both ends.
 - **A body changed between fixed and dynamic keeps its pairs' order until they part**, where a
   world that met it as it is now has the other
-  (`a_body_that_changes_kind_keeps_its_pairs_order_until_they_part` in `src/pairs.rs`). A claim on
-  a `Fixed` row changes it so on a prediction world.
+  (`a_body_that_changes_kind_keeps_its_pairs_order_until_they_part` in `src/pairs.rs`).
 - **What the patch does not order.** Pairs that end in one step leave the narrow phase in the
   order of their arena slots, and each takes the last pair's place, so after pairs have ended
   the order of those left can still be of the world's history, and so can the solver's islands
   and warm starts. Two worlds with other histories are therefore near and not equal
-  (`distant_awake_bodies_change_what_the_pile_reports` in `tests/determinism.rs`).
+  (`distant_awake_bodies_change_what_the_pile_reports` in `tests/determinism.rs`). Nor are the
+  pairs of a sensor that is made solid sorted: the narrow phase turns its overlaps into
+  contacts itself, the last met first, where a collider that was solid when it met the same
+  bodies has the first met first
+  (`a_sensor_made_solid_has_its_pairs_from_the_last_met_to_the_first` in `src/pairs.rs`). Each
+  of those pairs still has its two sides in the order above.
+- **A restored world can step apart from the live one after a jointed body is frozen**, in the
+  last bits and from the next tick on. Rapier reuses the last step's joint assembly while
+  nothing it watches has changed (`reusable` in
+  `src/dynamics/solver/staged_island_solver/joints.rs` of the vendored crate), and the assembly
+  holds the frame of a joint at a fixed body in world space, from that body's pose
+  (`transform_to_solver_body_space` in `src/dynamics/joint/generic_joint.rs`). The step that
+  takes a freeze rounds the pose once more after the assembly is made, so the live world keeps a
+  frame that a restored one, which has no assembly and makes it anew, does not get. Neither the
+  bytes nor the copy carries the assembly
+  (`a_restored_world_steps_apart_after_a_jointed_body_is_frozen` in `tests/copy.rs`, ignored, and
+  `docs/verification.md`). No thaw was seen to do it.
 - **The sign of zero in `min` and `max`** (architecture section 8.2): `f64::max` and the
   `wide` SIMD lanes can return zeros of different sign on x86-64 and AArch64. No patch under
   fifty lines closes it. The conformance scene, the limited hinge, which runs the limit

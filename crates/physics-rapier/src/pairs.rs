@@ -250,6 +250,50 @@ fn a_steps_new_pairs_are_in_the_order_of_their_keys() {
     assert_eq!(together(&down), expected);
 }
 
+/// A gap of the order (`README.md`, "Known gaps"): a sensor's overlaps that become contacts when
+/// it is made solid stand with the last met first, past the sort of a step's new pairs. A slab
+/// that was solid when the same bodies met it, one after another, has the first met first.
+#[test]
+fn a_sensor_made_solid_has_its_pairs_from_the_last_met_to_the_first() {
+    const BODIES: u64 = 5;
+    let slab = key(500);
+    let solid = Collider::new(Shape::cuboid(Vec3::new(s(8.0), Scalar::HALF, s(8.0))));
+    let place = |n: u64, y: f64| at(2.0 * f64::from(u32::try_from(n).unwrap()) - 6.0, y);
+    let met = |order: &[u64], collider: &Collider| {
+        let (mut b, mut tick) = (backend(), 0);
+        for &n in order {
+            create(&mut b, key(n), Some(RigidBody::dynamic()), 0.3, 50.0);
+            b.set_transform(key(n), &place(n, 50.0));
+        }
+        let ground = at(0.0, -0.5);
+        let desc = BodyDesc {
+            body: None,
+            collider: Some(collider),
+            transform: &ground,
+            velocity: None,
+            frozen: false,
+        };
+        b.create_body(slab, &desc).unwrap();
+        step(&mut b, &mut tick);
+        for &n in order {
+            b.set_transform(key(n), &place(n, 0.45));
+            step(&mut b, &mut tick);
+        }
+        b.set_collider(slab, Some(&solid));
+        step(&mut b, &mut tick);
+        pairs(&b)
+    };
+    let up: Vec<u64> = (1..=BODIES).collect();
+    let down: Vec<u64> = up.iter().rev().copied().collect();
+    let by_key: Vec<[StableKey; 2]> = up.iter().map(|&n| [slab, key(n)]).collect();
+    let against: Vec<[StableKey; 2]> = by_key.iter().rev().copied().collect();
+    let sensor = solid.sensor();
+    assert_eq!(met(&up, &sensor), against);
+    assert_eq!(met(&down, &sensor), by_key);
+    assert_eq!(met(&up, &solid), by_key);
+    assert_eq!(met(&down, &solid), against);
+}
+
 /// The solver colour of the touching pair of `one` and `two`, read off what its first manifold
 /// prints: Rapier gives it to no caller.
 fn colour(backend: &Rapier, one: StableKey, two: StableKey) -> u8 {
