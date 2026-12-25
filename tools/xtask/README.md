@@ -470,7 +470,7 @@ agree. `cargo xtask sour matrix` prints the modes; `src/harness/mod.rs` holds th
   packages of `[harness]` once per configuration and reports, per test, the first tick whose
   hash differs. It also reports a test whose stated configuration is not the one it was
   launched with, and a chaos test that left no execution log. The first configuration is the
-  baseline. Under `--nightly` and `--mode` every configuration runs every test of those
+  baseline. Under `--nightly` and a plain `--mode` every configuration runs every test of those
   packages. Under `--pr` the baseline does, and each later configuration runs the tests that
   opened a session in it, or every test if the baseline failed. A test that opens none has
   the same inputs under every configuration but not the same schedule, so repeating it can
@@ -483,6 +483,21 @@ agree. `cargo xtask sour matrix` prints the modes; `src/harness/mod.rs` holds th
   without the list. `--emit <file>` writes the baseline hashes. `--release` builds the tests
   with the release profile (`--cargo-profile release`), which drops debug assertions and
   overflow checks, and writes to `target/sour-release`.
+- `sour run --mode <name>… --recording-only` launches only the tests that record, in every
+  configuration of the modes named, and its baseline hashes are those of the whole run. It is for
+  a machine that has the other tests' results from elsewhere: the windows-x64 leg of a push,
+  whose `check` jobs run every test, and a run under an emulator. `--pr` and `--nightly` refuse
+  it. `[harness]` `tests` is the only list. It holds what is recorded and not which test records
+  it, so the runner asks `cargo nextest list` for the tests and finds each stream's among them:
+  the test whose name begins the stream's (`…::physics` and `…::a_last` are second streams of
+  one test), under the stream's module or, for a file such as `tests/sour.rs` declared as
+  `recorded`, under another; and for a stream with a name of its own, as `lactose-persist`'s
+  are, every test of its module. A package with no listed test is not built. A stream that no
+  test is found for fails the run before it launches anything, and one that a launched test did
+  not record fails it after, as it fails any run. A run of every test reports a stream it has
+  recorded whose name the narrower run could not use, so a merge's `--pr` finds it first. What
+  the narrower run cannot see is a test that records and is not listed: that takes a run of
+  every test, which the Linux legs of the same push are.
 - `sour compare <reference> <file>` compares two emitted files. Architecture mode is each
   machine emitting and one job comparing (`.github/workflows/sour.yml` on every push and pull
   request, `nightly.yml` over every platform). A missing file, or a reference with no hashes,

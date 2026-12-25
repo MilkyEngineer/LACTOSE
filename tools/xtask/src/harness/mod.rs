@@ -17,6 +17,10 @@
 //! alone. Nothing lists them by hand, and a test that starts to read its configuration is among
 //! them in the run in which it does.
 //!
+//! A run of the recording tests alone launches in every configuration the tests [`recording`]
+//! finds for the policy file's list, and is held to that list as any other run is. Whoever asks
+//! for one has the rest of the tests, and what is missing from the list, from another machine.
+//!
 //! Besides the hashes, the runner checks two things each test owes it: the configuration the
 //! test says it applied must be the one the run was launched with, and a test under a chaos
 //! seed must have left its execution log.
@@ -41,6 +45,7 @@
     reason = "the boundary lints these expectations name are configured only in the boundary crates that include this file"
 )]
 pub mod protocol;
+pub mod recording;
 pub mod stand_in;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -222,15 +227,20 @@ pub struct RunArgs<'a> {
     pub emit: Option<&'a str>,
     /// `--release`, or the dev profile.
     pub profile: Profile,
+    /// `--recording-only`: whether every launch is of the tests that record hashes alone.
+    pub recording_only: bool,
 }
 
 /// Reads the arguments of `sour run`: one of `--pr`, `--nightly` or `--mode <name>…`, at
-/// most one `--emit <file>` and at most one `--release`, in any order.
+/// most one each of `--emit <file>`, `--release` and `--recording-only`, in any order.
+/// `--recording-only` goes with `--mode` alone: what `--pr` and `--nightly` launch is fixed by
+/// architecture section 8.3.
 ///
 /// # Errors
 /// The usage message, for anything else.
 pub fn run_args<'a>(args: &[&'a str]) -> Result<RunArgs<'a>, String> {
     let (mut selection, mut emit, mut profile) = (None, None, Profile::Dev);
+    let mut recording_only = false;
     let mut rest = args;
     loop {
         rest = match (rest, &mut selection) {
@@ -259,16 +269,25 @@ pub fn run_args<'a>(args: &[&'a str]) -> Result<RunArgs<'a>, String> {
                 profile = Profile::Release;
                 tail
             }
+            (["--recording-only", tail @ ..], _) if !recording_only => {
+                recording_only = true;
+                tail
+            }
             ([other, ..], _) => {
                 return Err(format!(
-                    "unexpected `{other}`; give one of --pr, --nightly or --mode <name>…, at \
-                     most one --emit <file> and at most one --release"
+                    "unexpected `{other}`; give one of --pr, --nightly or --mode <name>…, and at \
+                     most one each of --emit <file>, --release and --recording-only"
                 ));
             }
         };
     }
     let selection = selection.ok_or("give one of --pr, --nightly or --mode <name>…")?;
-    Ok(RunArgs { selection, emit, profile })
+    if recording_only && !matches!(selection, Selection::Modes(_)) {
+        return Err("--recording-only goes with --mode <name>… alone: --pr and --nightly launch \
+                    every test"
+            .to_owned());
+    }
+    Ok(RunArgs { selection, emit, profile, recording_only })
 }
 
 /// The variants of one mode that a selection runs.
@@ -1070,7 +1089,8 @@ mod tests {
             RunArgs {
                 selection: only("architecture"),
                 emit: Some("f.tsv"),
-                profile: Profile::Release
+                profile: Profile::Release,
+                recording_only: false,
             }
         );
         assert_eq!(args.profile.nextest_args(), ["--cargo-profile", "release"]);
@@ -1081,7 +1101,8 @@ mod tests {
             RunArgs {
                 selection: Selection::PullRequest,
                 emit: Some("f.tsv"),
-                profile: Profile::Dev
+                profile: Profile::Dev,
+                recording_only: false,
             }
         );
         assert!(dev.profile.nextest_args().is_empty());
@@ -1097,6 +1118,29 @@ mod tests {
             &["--pr", "--nightly"],
             &["--pr", "--emit", "a", "--emit", "b"],
             &["--pr", "--profile", "release"],
+        ] {
+            assert!(run_args(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_named_mode_runs_the_recording_tests_alone() {
+        let args = run_args(&["--recording-only", "--mode", "architecture", "--emit", "f.tsv"]);
+        assert_eq!(
+            args,
+            Ok(RunArgs {
+                selection: only("architecture"),
+                emit: Some("f.tsv"),
+                profile: Profile::Dev,
+                recording_only: true,
+            })
+        );
+        // The nightly repeats every test, and a pull request's modes start from all of them.
+        for wrong in [
+            &["--nightly", "--recording-only"][..],
+            &["--recording-only", "--pr"],
+            &["--mode", "architecture", "--recording-only", "--recording-only"],
+            &["--recording-only"],
         ] {
             assert!(run_args(wrong).is_err(), "{wrong:?}");
         }

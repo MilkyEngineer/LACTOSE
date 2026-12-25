@@ -29,7 +29,7 @@ use std::time::Instant;
 
 use lactose_xtask::client::{self, CLIENT, FixedRun};
 use lactose_xtask::harness::protocol::TestId;
-use lactose_xtask::harness::{self, Dirs, stand_in};
+use lactose_xtask::harness::{self, Dirs, recording, stand_in};
 use lactose_xtask::heavy;
 use lactose_xtask::measure::{self, METAL_BACKEND};
 use lactose_xtask::policy::Policy;
@@ -67,12 +67,15 @@ cargo xtask <command>
                              the crates.io archive's, and the upstream versions free of
                              advisories
   sour matrix                print the SOUR mode matrix
-  sour run <selection> [--emit <file>] [--release]
+  sour run <selection> [--emit <file>] [--release] [--recording-only]
                              run simulation tests under SOUR and compare world hashes;
                              <selection> is --pr, --nightly or --mode <name>…;
                              --emit writes the baseline hashes for `sour compare`;
                              --release builds the tests with the release profile and
-                             writes to target/sour-release
+                             writes to target/sour-release; --recording-only, with
+                             --mode alone, builds and launches only the tests [harness]
+                             `tests` lists for recording hashes, and fails if one is not
+                             found or does not record
   sour compare <ref> <file>  compare two emitted hash files (architecture mode)
   sour self-test             prove the SOUR runner on its stand-in simulations
   heavy [--slots <n>] -- <program> [<arg>…]
@@ -162,6 +165,32 @@ impl Context {
         Dirs { root: self.root.clone(), out: self.target_dir.join("sour") }
     }
 
+    /// `cargo nextest <subcommand>` over `packages`, with `extra` arguments.
+    fn nextest_command(&self, subcommand: &str, packages: &[String], extra: &[&str]) -> Command {
+        let mut command = Command::new(&self.cargo);
+        command.args(["nextest", subcommand, "--locked"]);
+        for package in packages {
+            command.args(["--package", package]);
+        }
+        command.args(extra);
+        command
+    }
+
+    /// The tests of `packages`, which this builds with `extra` arguments as
+    /// [`nextest`](Self::nextest) would.
+    fn list_tests(&self, packages: &[String], extra: &[&str]) -> Result<BTreeSet<TestId>, String> {
+        let output = self
+            .nextest_command("list", packages, extra)
+            .args(["--message-format", "json"])
+            .stderr(Stdio::inherit())
+            .output()
+            .map_err(|e| format!("cannot run `cargo nextest list`: {e}"))?;
+        if !output.status.success() {
+            return Err(format!("`cargo nextest list` ended with {}", output.status));
+        }
+        recording::parse_listing(&String::from_utf8_lossy(&output.stdout))
+    }
+
     /// Runs `cargo nextest run` over `packages` with `vars` set. Its output goes to standard
     /// error, which keeps standard output for findings.
     fn nextest(
@@ -170,13 +199,9 @@ impl Context {
         extra: &[&str],
         vars: &[(&'static str, String)],
     ) -> Result<(), String> {
-        let mut command = Command::new(&self.cargo);
-        command.args(["nextest", "run", "--locked", "--no-tests=fail"]);
-        for package in packages {
-            command.args(["--package", package]);
-        }
-        let status = command
-            .args(extra)
+        let status = self
+            .nextest_command("run", packages, extra)
+            .arg("--no-tests=fail")
             .envs(vars.iter().map(|(name, value)| (name, value)))
             .stdout(Stdio::from(io::stderr()))
             .status()
@@ -1802,7 +1827,7 @@ fn print_matrix() {
 }
 
 fn harness_run(args: &[&str]) -> Checked {
-    let harness::RunArgs { selection, emit, profile } = harness::run_args(args)?;
+    let harness::RunArgs { selection, emit, profile, recording_only } = harness::run_args(args)?;
     // Resolved now: loading the context moves the working directory to the repository root.
     let emit = match emit {
         Some(file) => Some(std::path::absolute(file).map_err(|e| format!("{file}: {e}"))?),
@@ -1815,12 +1840,30 @@ fn harness_run(args: &[&str]) -> Checked {
     let (mut findings, nothing_to_run) = context.harness_coverage();
     let mut baseline = harness::Hashes::new();
     if !nothing_to_run {
-        let packages = &context.policy.harness_packages;
+        let listed = &context.policy.harness_tests;
+        let mut packages = context.policy.harness_packages.clone();
+        let mut recorders = None;
+        if recording_only {
+            packages = recording::packages(&packages, listed);
+            let tests = context.list_tests(&packages, profile.nextest_args())?;
+            let (selected, unresolved) = recording::resolve(listed, &tests);
+            if !unresolved.is_empty() {
+                findings.extend(unresolved);
+                return Ok(findings);
+            }
+            eprintln!(
+                "sour: {} of {} tests launched, for the {} recorded streams listed",
+                selected.len(),
+                tests.len(),
+                listed.len()
+            );
+            recorders = Some(selected);
+        }
         let mut launch = |only: Option<&BTreeSet<TestId>>, vars: &[(&'static str, String)]| {
-            let filter = only.map(harness::filterset);
+            let filter = only.or(recorders.as_ref()).map(harness::filterset);
             let mut args = profile.nextest_args().to_vec();
             args.extend(filter.iter().flat_map(|filter| ["-E", filter]));
-            context.nextest(packages, &args, vars)
+            context.nextest(&packages, &args, vars)
         };
         let dirs =
             Dirs { out: context.target_dir.join(profile.out_dir()), ..context.harness_dirs() };
@@ -1833,7 +1876,10 @@ fn harness_run(args: &[&str]) -> Checked {
         );
         findings.extend(outcome.findings);
         baseline = outcome.baseline.unwrap_or_default();
-        findings.extend(harness::recording_tests(&baseline, &context.policy.harness_tests));
+        findings.extend(harness::recording_tests(&baseline, listed));
+        if !recording_only {
+            findings.extend(recording::unselectable(listed, &baseline, &outcome.readers));
+        }
     }
     if let Some(file) = emit {
         fs::write(&file, harness::emit(&baseline))
