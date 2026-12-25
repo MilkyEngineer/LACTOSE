@@ -132,6 +132,13 @@ impl Ring {
         })
     }
 
+    /// Whether a step after `tick`, up to `through`'s, unloaded `region`, to load it again or
+    /// not.
+    pub(crate) fn ended_since(&self, tick: Tick, through: Tick, region: RegionId) -> bool {
+        let (Some(from), Some(to)) = (self.index(tick), self.index(through)) else { return false };
+        (from..to).any(|before| self.slots[before + 1].input.unloaded.contains(&region))
+    }
+
     /// Whether a step after `tick`, up to `through`'s, took `key` with `region`: the step ended
     /// the region, to load it again or not, and the record of the step before has the entity in
     /// it. One that had left the region by then, or was gone, lived or ended without it.
@@ -145,8 +152,8 @@ impl Ring {
         let (Some(from), Some(to)) = (self.index(tick), self.index(through)) else { return false };
         (from..to).any(|before| {
             let (before, slot) = (&self.slots[before], &self.slots[before + 1]);
-            let ended = slot.input.unloaded.contains(&region) || !slot.regions.contains(&region);
-            ended && before.record.get(&key).is_some_and(|entry| entry.region == region)
+            slot.input.unloaded.contains(&region)
+                && before.record.get(&key).is_some_and(|entry| entry.region == region)
         })
     }
 

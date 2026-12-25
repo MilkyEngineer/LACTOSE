@@ -267,11 +267,13 @@ impl State {
     /// A release with a later frame of its step behind it, and a tombstone whose own step
     /// raised the entity again, is never compared at that step's slot, which holds the proxy as
     /// the later frames left it: those the hook wrote as no fact, and no replay follows a
-    /// correction at that slot to write them again. Nor is what the step stated of the entity
-    /// before it, which it ended: it is compared at `tick` alone, and nowhere if `tick` is the
-    /// step's (a full frame the step popped restarted the ring there, and no replay reaches the
-    /// step). `stated` is the frame's own tick: at `applied`, the frame is the step's last, and
-    /// its release is compared there, since a replay of the step leaves it to that slot's facts.
+    /// correction at that slot to write them again. Nor is what is kept of the entity there,
+    /// which it ends. It then goes where any fact does, to `tick` or to an earlier step's slot
+    /// that keeps something of the entity, whose replay reaches the step; and nowhere if `tick`
+    /// is the step's (a full frame the step popped restarted the ring there, and no replay
+    /// reaches the step), with what the step stated of the entity before it. `stated` is the
+    /// frame's own tick: at `applied`, the frame is the step's last, and its release is compared
+    /// there, since a replay of the step leaves it to that slot's facts.
     fn keep(
         &mut self,
         facts: Vec<Resolved>,
@@ -283,25 +285,24 @@ impl State {
     ) {
         for resolved in facts {
             let key = resolved.fact.key();
-            let at = self.kept_at(&resolved, tick, applied);
             let proxy = match resolved.fact {
                 Fact::Destroyed { raised, .. } => raised,
                 Fact::Released { .. } => stated != applied,
                 _ => false,
             };
-            if proxy && at.unwrap_or(tick) == applied {
+            if proxy {
                 if let Some(kept) = self.kept.get_mut(&applied) {
                     kept.retain(|kept| kept.fact.key() != key);
                 }
                 self.kept.retain(|_, kept| !kept.is_empty());
                 if tick == applied {
                     compared.retain(|earlier| earlier.fact.key() != key);
-                } else {
-                    compared.push(resolved);
+                    continue;
                 }
-                continue;
             }
-            match at {
+            // Asked once the step's slot keeps nothing of the entity: what an earlier step's
+            // keeps of it is then what the release or tombstone follows.
+            match self.kept_at(&resolved, tick, applied) {
                 Some(at) => {
                     let Some(resolved) = self.confined(resolved, at, applied) else { continue };
                     // A move or removal folded into the entity's statement states no
@@ -314,6 +315,36 @@ impl State {
                 None => compared.push(resolved),
             }
         }
+        debug_assert_eq!(
+            self.still_claims(tick, applied),
+            None,
+            "what is kept of an entity the server no longer has claimed ends with its end"
+        );
+    }
+
+    /// An entity whose kept facts break their rule (`README.md`, "Reconciliation"), if any,
+    /// after a frame compared at `tick` and popped at `applied` was classified: the server's
+    /// frames have it claimed no longer, yet the newest fact kept of it at `tick` or later is
+    /// no release or tombstone, nor did a later step end the region that fact names. A rollback
+    /// of a later call would write the fact, and nothing would end what it states.
+    fn still_claims(&self, tick: Tick, applied: Tick) -> Option<StableKey> {
+        let mut newest: BTreeMap<StableKey, (Tick, &Resolved)> = BTreeMap::new();
+        for (&at, kept) in self.kept.iter().filter(|&(&at, _)| !before(at, tick)) {
+            for resolved in kept {
+                let entry = newest.entry(resolved.fact.key()).or_insert((at, resolved));
+                if !before(at, entry.0) {
+                    *entry = (at, resolved);
+                }
+            }
+        }
+        let ended = |at, resolved: &Resolved| match &resolved.fact {
+            Fact::Released { .. } | Fact::Destroyed { .. } => true,
+            _ => resolved.region.is_some_and(|region| self.ring.ended_since(at, applied, region)),
+        };
+        newest
+            .into_iter()
+            .find(|&(key, (at, resolved))| !self.known.contains_key(&key) && !ended(at, resolved))
+            .map(|(key, _)| key)
     }
 
     /// The tick a fact compared at `tick` by the rules, popped at `applied`, is kept at

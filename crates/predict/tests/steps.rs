@@ -64,6 +64,12 @@ impl Client {
         frame.regions.insert(R, message);
     }
 
+    /// `region` made relevant from an empty document.
+    fn empty(&mut self, region: RegionId, stamp: Tick) -> RegionChange {
+        let empty = Baseline::from_rows(AssetSet::new(), [], []).expect("a baseline");
+        self.message(region, stamp, empty)
+    }
+
     fn message(&mut self, region: RegionId, stamp: Tick, baseline: Baseline) -> RegionChange {
         let baseline_hash = baseline.content_hash();
         self.baselines.insert(baseline_hash, Arc::new(baseline));
@@ -311,8 +317,7 @@ fn a_correction_where_a_full_frame_restarted_the_ring_keeps_what_the_step_raised
             let build = |client: &mut Client| {
                 let mut full = join_frame(Tick(15));
                 for region in [REGION, R] {
-                    let empty = Baseline::from_rows(AssetSet::new(), [], []).expect("a baseline");
-                    full.regions.insert(region, client.message(region, Tick(15), empty));
+                    full.regions.insert(region, client.empty(region, Tick(15)));
                 }
                 spawn_it(&mut full, mine, 1);
                 let mut gone = StagedFrame::new(Tick(16));
@@ -576,8 +581,8 @@ fn travelled(
 /// that entered it after, lived through it, and what the server states of a tick before the
 /// reload is compared at that tick: whatever is stated and whether or not it agrees, the
 /// client corrects and holds what it does where the region was never reloaded. Written at the
-/// step that popped it, a tick's rows set a walking player back to where he was then, and a
-/// claim or a move took him back into the region.
+/// step that popped it, a tick's rows set a walking player back to where it was then, and a
+/// claim or a move took it back into the region.
 #[test]
 fn a_reload_of_a_region_an_entity_was_not_in_changes_nothing_for_it() {
     // Travels at, into `R`, the entity's region at 20, and the changes.
@@ -721,6 +726,41 @@ fn a_replay_ends_an_entity_claimed_and_destroyed_that_a_document_placed() {
     }
 }
 
+/// A claim kept at the step that loaded its region, which a later step takes away and loads
+/// again from a document that places the entity as a proxy. The step leaves the claimed one's
+/// tombstone out, so the kept facts end with no release or tombstone; the replay of the step
+/// ends the region they are kept in, and the entity with it.
+#[test]
+fn a_kept_claim_ends_with_its_region_where_the_step_left_its_tombstone_out() {
+    for clumped in [false, true] {
+        let mut client = Client { rig: Rig::joined(), baselines: BTreeMap::new() };
+        client.step_to(20);
+        let mut entry = StagedFrame::new(Tick(14));
+        client.relevant(&mut entry, Vec::new());
+        client.rig.push(entry);
+        client.step();
+        let mut claim = StagedFrame::new(Tick(15));
+        spawn_it(&mut claim, true, 1);
+        client.rig.push(claim);
+        client.step();
+        for frame in leave_and_return(&mut client, vec![cooked_row()]) {
+            client.rig.push(frame);
+            if !clumped {
+                client.step();
+            }
+        }
+        client.step_to(24);
+        let placed = (R, Some(at(7, 7)), Some(Health(7)), None);
+        assert_eq!(client.held().get(&it()), Some(&placed), "clumped: {clumped}");
+        // Through the slot the claim is kept at.
+        let mut own = StagedFrame::new(Tick(18));
+        exact(&mut own, me(), &at(5, 0));
+        client.rig.push(own);
+        assert_eq!(client.step().resimulated, 25 - 18);
+        assert_eq!(client.held().get(&it()), Some(&placed), "clumped: {clumped}");
+    }
+}
+
 /// How the server's frames go on about an entity it has released.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Then {
@@ -812,8 +852,7 @@ fn a_release_undoes_nothing_of_the_rest_of_its_step() {
                 for clumped in [false, true] {
                     let mut client = Client::new(None);
                     let mut loads = StagedFrame::new(Tick(17));
-                    let empty = Baseline::from_rows(AssetSet::new(), [], []).expect("a baseline");
-                    loads.regions.insert(NEW, client.message(NEW, Tick(17), empty));
+                    loads.regions.insert(NEW, client.empty(NEW, Tick(17)));
                     client.rig.push(loads);
                     client.step();
 
@@ -872,29 +911,130 @@ fn a_release_where_a_full_frame_restarted_the_ring_undoes_nothing_of_its_step() 
         Then::Raised(R),
         Then::Claimed(R),
     ];
+    // Whether the full frame has the cart claimed, or a proxy the frame behind it claims.
+    let cases = [(false, false), (false, true), (true, false), (true, true)];
     for then in ends {
-        for corrected in [false, true] {
+        for (claimed_behind, corrected) in cases {
             let build = |client: &mut Client| {
                 let mut full = join_frame(Tick(15));
                 for region in [REGION, R] {
-                    let empty = Baseline::from_rows(AssetSet::new(), [], []).expect("a baseline");
-                    full.regions.insert(region, client.message(region, Tick(15), empty));
+                    full.regions.insert(region, client.empty(region, Tick(15)));
                 }
-                let mut release = StagedFrame::new(Tick(16));
+                if claimed_behind {
+                    Stated::Release.of(&mut full, cart(), REGION, 50);
+                }
+                let mut frames = vec![full];
+                if claimed_behind {
+                    let mut claim = StagedFrame::new(Tick(16));
+                    Stated::Claim.of(&mut claim, cart(), REGION, 52);
+                    frames.push(claim);
+                }
+                let mut release = StagedFrame::new(Tick(17));
                 Stated::Release.of(&mut release, cart(), REGION, 55);
                 if corrected {
                     let own = claimed(REGION, vec![data(at(3, 0))]);
                     release.spawns.insert(net(1), own);
                 }
-                let mut frames = vec![full, release];
-                then.of(&mut frames, REGION, 17);
+                frames.push(release);
+                then.of(&mut frames, REGION, 18);
                 frames
             };
-            let later = || StagedFrame::new(Tick(19));
+            let what = format!("claimed behind it: {claimed_behind}, {then:?}, {corrected}");
+            let later = || StagedFrame::new(Tick(20));
             let (client, _) = one_step_leaves_what_three_do(None, &build, &later);
             let x = if corrected { 3 } else { 0 };
-            assert_eq!(client.rig.position(me()), Some(at(x, 0)), "{then:?}");
-            assert_eq!(client.held().get(&cart()).copied(), then.cart(REGION), "{then:?}");
+            assert_eq!(client.rig.position(me()), Some(at(x, 0)), "{what}");
+            assert_eq!(client.held().get(&cart()).copied(), then.cart(REGION), "{what}");
+        }
+    }
+}
+
+/// The server hands the cart through two regions, the client loading each a step before it is
+/// told of the cart there, so that what the server states of the cart is kept at two steps.
+/// The second step releases it, or ends it and raises it as a proxy. What the first step's
+/// slot keeps must end with it, or the next correction through that slot gives the cart back to
+/// the player, and the server, which has released it, never takes it away again.
+#[test]
+fn a_release_ends_what_an_earlier_step_kept_of_the_entity() {
+    const FIRST: RegionId = RegionId(4);
+    const SECOND: RegionId = RegionId(5);
+    let ends = [None, Some(Then::Row), Some(Then::Destroyed), Some(Then::Raised(SECOND))];
+    // Whether the cart is another's before, and what takes it into the first region.
+    let entries = [(false, Stated::Move), (false, Stated::Claim), (true, Stated::Claim)];
+    let mut cases = Vec::new();
+    for then in ends {
+        for entry in entries {
+            cases.extend([false, true].map(|corrected| (then, entry, corrected)));
+        }
+    }
+    for (then, (theirs, enters), corrected) in cases {
+        for clumped in [false, true] {
+            let what = format!(
+                "{enters:?}, another's: {theirs}, then {then:?}, corrected: {corrected}, \
+                 clumped: {clumped}"
+            );
+            let mut client = Client::new(None);
+            if theirs {
+                let mut spawn = StagedFrame::new(Tick(12));
+                Stated::Release.of(&mut spawn, cart(), REGION, 50);
+                client.rig = Rig::joined();
+                client.rig.push(spawn);
+                client.step_to(20);
+            }
+            let load = |client: &mut Client, region, tick: u32| {
+                let mut frame = StagedFrame::new(Tick(tick));
+                frame.regions.insert(region, client.empty(region, Tick(tick)));
+                client.rig.push(frame);
+                client.step();
+            };
+            load(&mut client, FIRST, 17);
+            let mut entry = StagedFrame::new(Tick(18));
+            enters.of(&mut entry, cart(), FIRST, 52);
+            client.rig.push(entry);
+            client.step();
+            load(&mut client, SECOND, 19);
+            assert_eq!(client.rig.world().region_of(cart()), Some(FIRST), "{what}");
+
+            let mut on = StagedFrame::new(Tick(20));
+            on.moves.insert(cart(), SECOND);
+            if corrected {
+                exact(&mut on, me(), &at(3, 0));
+            }
+            let mut frames = vec![on];
+            if !matches!(then, Some(Then::Raised(_))) {
+                let mut release = StagedFrame::new(Tick(21));
+                Stated::Release.of(&mut release, cart(), SECOND, 55);
+                frames.push(release);
+            }
+            if let Some(then) = then {
+                let next = if frames.len() == 1 { 21 } else { 22 };
+                then.of(&mut frames, SECOND, next);
+            }
+            for frame in frames {
+                client.rig.push(frame);
+                if !clumped {
+                    client.step();
+                }
+            }
+            client.step_to(27);
+            let released = Stated::Release.cart(SECOND, 55);
+            let expected = then.map_or(Some(released), |then| then.cart(SECOND));
+            assert_eq!(client.held().get(&cart()).copied(), expected, "{what}");
+
+            // The oldest tick a later call can correct, and the cart's next row as a proxy.
+            let mut own = StagedFrame::new(Tick(23));
+            exact(&mut own, me(), &at(5, 0));
+            client.rig.push(own);
+            assert!(client.step().resimulated > 0, "{what}");
+            assert_eq!(client.held().get(&cart()).copied(), expected, "{what}");
+            let expected = expected.map(|(region, _, health, claim)| {
+                let mut row = StagedFrame::new(Tick(24));
+                dequantised(&mut row, cart(), &at(90, 0));
+                client.rig.push(row);
+                (region, Some(at(90, 0)), health, claim)
+            });
+            client.step_to(60);
+            assert_eq!(client.held().get(&cart()).copied(), expected, "{what}");
         }
     }
 }
@@ -940,8 +1080,7 @@ fn a_release_behind_a_claim_the_step_left_out_ends_the_claim() {
             let build = |client: &mut Client| {
                 let mut full = join_frame(Tick(15));
                 for region in [REGION, R] {
-                    let empty = Baseline::from_rows(AssetSet::new(), [], []).expect("a baseline");
-                    full.regions.insert(region, client.message(region, Tick(15), empty));
+                    full.regions.insert(region, client.empty(region, Tick(15)));
                 }
                 spawn_it(&mut full, true, 1);
                 let StableKey::Net(net_of_it) = it() else { panic!("a NetId") };
