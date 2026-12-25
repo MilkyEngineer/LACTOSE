@@ -4,8 +4,9 @@
 //! late, claims and predicted spawns all meet, and in the prediction world the corrections
 //! that replay those steps. In half the runs the prediction world runs ahead of the server, so
 //! what a frame states is of a tick it ran before. In a quarter the server hands the player an
-//! entity in each region it opens and takes it back at once. Whatever the order, a client that
-//! has read every frame holds what the server has.
+//! entity in each region it opens and takes it back at once, and there are runs in which it hands
+//! one through two regions and takes it back. Whatever the order, a client that has read every
+//! frame holds what the server has.
 
 use crate::common;
 
@@ -121,6 +122,95 @@ impl Handovers {
     }
 }
 
+/// One entity at a time that the server hands the player through two regions it makes relevant
+/// a tick apart: into each as the packer opens it, claimed; then it releases the entity, and
+/// then writes it. The client reads what follows the entity's entry into the first region in one
+/// step. If it runs ahead of the server it loaded the regions in two steps, at ticks after those
+/// of the server's statements, so both steps' slots keep something the release must end.
+struct Relay {
+    rng: Rng,
+    handed: Option<Handed>,
+    /// Entities handed through both regions and back.
+    through: usize,
+}
+
+struct Handed {
+    key: StableKey,
+    regions: [RegionId; 2],
+    /// Ticks since the two regions left.
+    age: u32,
+    done: u32,
+}
+
+impl Relay {
+    fn step(&mut self, replication: &mut Replication, next: u64) {
+        let rng = &mut self.rng;
+        let Some(handed) = &mut self.handed else {
+            if rng.chance(8) {
+                let (key, first) = (key(1 + rng.below(next - 1)), rng.below(3));
+                let region = |n| REGIONS[1 + usize::try_from(n % 3).expect("small")];
+                let regions = [region(first), region(first + 1)];
+                if replication.world_mut().contains(key) {
+                    put(replication, key, REGIONS[0]);
+                    for region in regions {
+                        replication.change(Change::Relevant(region, false));
+                    }
+                    self.handed = Some(Handed { key, regions, age: 0, done: 0 });
+                }
+            }
+            return;
+        };
+        let (key, [first, second]) = (handed.key, handed.regions);
+        handed.age += 1;
+        if handed.age > 40 || !replication.world_mut().contains(key) {
+            self.handed = None;
+            return;
+        }
+        if handed.age == 10 {
+            replication.change(Change::Relevant(first, true));
+            replication.change(Change::Claimed(key, rng.chance(50)));
+        }
+        if handed.age == 11 {
+            replication.change(Change::Relevant(second, true));
+        }
+        match handed.done {
+            0 if handed.age > 10 && replication.model.opened(first) => {
+                put(replication, key, first);
+                replication.change(Change::Claimed(key, true));
+                handed.done = 1;
+            }
+            1 if handed.age > 11 && replication.model.opened(second) => {
+                put(replication, key, second);
+                handed.done = 2;
+            }
+            2 => {
+                replication.change(Change::Claimed(key, false));
+                handed.done = 3;
+            }
+            3 => {
+                replication.world_mut().insert(key, Health(-1)).expect("live");
+                self.handed = None;
+                self.through += 1;
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the client leaves its frames unread: from the entity's entry into the second
+    /// region to its release.
+    fn waits(&self) -> bool {
+        self.handed.as_ref().is_some_and(|handed| handed.done > 1)
+    }
+}
+
+/// Moves `key` into `region`, unless it is there.
+fn put(replication: &mut Replication, key: StableKey, region: RegionId) {
+    let world = replication.world_mut();
+    if world.region_of(key) != Some(region) {
+        world.move_to_region(key, region).expect("moves");
+    }
+}
+
 /// The script of a run: every kind of change the model has, several a tick.
 struct Script {
     rng: Rng,
@@ -129,6 +219,7 @@ struct Script {
     shots: Shots,
     /// In a quarter of the runs, whose link loses nothing.
     handovers: Option<Handovers>,
+    relay: Option<Relay>,
     /// Whether the server also cuts full frames unasked.
     resyncs: bool,
 }
@@ -145,6 +236,9 @@ impl Script {
         self.shots.step(replication, rng);
         if let Some(handovers) = &mut self.handovers {
             handovers.step(replication, self.next);
+        }
+        if let Some(relay) = &mut self.relay {
+            relay.step(replication, self.next);
         }
         if rng.chance(3) {
             let key = any(rng, &self.cooked.keys);
@@ -187,11 +281,13 @@ struct Met {
     full: u32,
     /// Corrections of the prediction world.
     corrections: u64,
+    /// Entities a [`Relay`] handed through both its regions.
+    relayed: usize,
 }
 
-/// One run of 260 ticks and its catching up, held to the server's world, its claims and its
-/// binds.
-fn run(seed: u64, kind: WorldKind, executor: &Executor, met: &mut Met) {
+/// One run of 260 ticks and its catching up, with a [`Relay`] if `relayed`, held to the
+/// server's world, its claims and its binds.
+fn run(seed: u64, kind: WorldKind, relayed: bool, executor: &Executor, met: &mut Met) {
     let mut replication =
         Replication::new(LayoutConfig::default(), 12, &[REGIONS[0], REGIONS[1]], seed);
     replication.app.kind = kind;
@@ -221,6 +317,7 @@ fn run(seed: u64, kind: WorldKind, executor: &Executor, met: &mut Met) {
             opened: BTreeSet::new(),
             live: Vec::new(),
         }),
+        relay: relayed.then(|| Relay { rng: Rng::new(seed ^ 0x123), handed: None, through: 0 }),
         resyncs: seed.is_multiple_of(3),
     };
     let mut unread = 0_u32;
@@ -231,7 +328,8 @@ fn run(seed: u64, kind: WorldKind, executor: &Executor, met: &mut Met) {
         } else if script.rng.chance(12) {
             unread = 1 + small(script.rng.below(14));
         }
-        replication.hold = unread > 0;
+        let waits = script.relay.as_ref().is_some_and(Relay::waits);
+        replication.hold = unread > 0 || waits;
         replication.tick(executor);
     }
     replication.hold = false;
@@ -260,17 +358,18 @@ fn run(seed: u64, kind: WorldKind, executor: &Executor, met: &mut Met) {
     assert_eq!(app.asked_by_predictor, 0, "{what}: no wait is as long as the ring is deep");
     met.full += replication.cuts;
     met.corrections += app.corrections();
+    met.relayed += script.relay.map_or(0, |relay| relay.through);
 }
 
 /// [`run`] for every seed over the worlds given, each failure printed as it comes and all of
 /// them named at the end.
-fn runs(seeds: impl IntoIterator<Item = u64>, kinds: &[WorldKind]) -> Met {
+fn runs(seeds: impl IntoIterator<Item = u64>, kinds: &[WorldKind], relayed: bool) -> Met {
     let executor = executor(1);
     let mut met = Met::default();
     let mut failed = Vec::new();
     for seed in seeds {
         for &kind in kinds {
-            let ran = AssertUnwindSafe(|| run(seed, kind, &executor, &mut met));
+            let ran = AssertUnwindSafe(|| run(seed, kind, relayed, &executor, &mut met));
             if catch_unwind(ran).is_err() {
                 failed.push((seed, kind));
             }
@@ -296,31 +395,60 @@ const SHORT: Range<u64> = 0..12;
 /// Twelve seeds in order, then the ones that failed.
 #[test]
 fn a_client_that_reads_several_frames_a_step_converges_in_both_worlds() {
-    let met = runs(SHORT.chain(FOUND), &[WorldKind::Client, WorldKind::Prediction]);
+    let met = runs(SHORT.chain(FOUND), &[WorldKind::Client, WorldKind::Prediction], false);
     assert!(met.left_out > 0 && met.held > 0 && met.corrections > 0, "{met:?}");
 }
 
-/// The same runs over [`LONG`], by hand: one test for the replicated world and one for each
-/// half of the prediction world's, the slower, which run side by side and each end before
-/// nextest's limit on a loaded machine.
+/// The first four with a [`Relay`], then the seeds of [`LONG`] whose prediction world once did
+/// not converge with one: the release ended what the step that popped it had kept of the entity
+/// and left what an earlier step had.
+#[test]
+fn an_entity_handed_through_two_regions_and_released_converges_in_both_worlds() {
+    let met = runs((0..4).chain(FOUND_RELAYED), &[WorldKind::Client, WorldKind::Prediction], true);
+    assert!(met.relayed > 0 && met.corrections > 0, "{met:?}");
+}
+
+const FOUND_RELAYED: [u64; 2] = [491, 551];
+
+/// The same runs over [`LONG`], without a [`Relay`] and with one, by hand: one test of each for
+/// the replicated world and one for each half of the prediction world's, the slower, which run
+/// side by side and each end before nextest's limit on a loaded machine.
 const LONG: Range<u64> = 0..1000;
 
 #[test]
 #[ignore = "1,000 seeds"]
 fn a_replicated_world_that_reads_several_frames_a_step_converges_over_many_seeds() {
-    runs(LONG, &[WorldKind::Client]);
+    runs(LONG, &[WorldKind::Client], false);
+}
+
+#[test]
+#[ignore = "1,000 seeds"]
+fn a_replicated_world_whose_server_relays_an_entity_converges_over_many_seeds() {
+    runs(LONG, &[WorldKind::Client], true);
 }
 
 #[test]
 #[ignore = "500 seeds"]
 fn a_prediction_world_that_reads_several_frames_a_step_converges_over_many_seeds() {
-    runs(LONG.take(500), &[WorldKind::Prediction]);
+    runs(LONG.take(500), &[WorldKind::Prediction], false);
+}
+
+#[test]
+#[ignore = "500 seeds"]
+fn a_prediction_world_whose_server_relays_an_entity_converges_over_many_seeds() {
+    runs(LONG.take(500), &[WorldKind::Prediction], true);
 }
 
 #[test]
 #[ignore = "500 seeds"]
 fn a_prediction_world_that_reads_several_frames_a_step_converges_over_many_more_seeds() {
-    runs(LONG.skip(500), &[WorldKind::Prediction]);
+    runs(LONG.skip(500), &[WorldKind::Prediction], false);
+}
+
+#[test]
+#[ignore = "500 seeds"]
+fn a_prediction_world_whose_server_relays_an_entity_converges_over_many_more_seeds() {
+    runs(LONG.skip(500), &[WorldKind::Prediction], true);
 }
 
 /// Frames that wait unread for longer than the predictor's ring is deep: the oldest of them
