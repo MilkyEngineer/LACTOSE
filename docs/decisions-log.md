@@ -17110,9 +17110,11 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
     not meet criterion 3 as worded, since a slow walk and a pressed join are static geometry and
     still miss with it. And the criterion's test is passed without it, by a rebuild that a world
     asks for. Which of the two this is, is the owner's to rule, and the plan's section 9 puts it.
-    The entry merges with the answer yes. On the answer no the lever is a rebuild that a world asks
-    for, as its review left it, set by `walkers`' session alone, and every stack at rest joins what
-    is owed.
+    The entry merges as it stands with the answer yes. An answer that calls the order no defect and
+    admits this one patch by name keeps the lever and the lane, and amends §8.2 and the sentences
+    of this entry that are written for a yes. On an answer that refuses the patch the lever is a
+    rebuild that a world asks for, as its review left it, set by `walkers`' session alone, and
+    every stack at rest joins what is owed.
   - *The colours are given back by the adapter, with no patch.* `NarrowPhase::remove_collider`
     leaves the solver colours of a removed collider's pairs taken on the bodies it touched. Before
     it removes a collider the adapter makes it a sensor and lets the narrow phase process that
@@ -17165,10 +17167,11 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
     sentence of §22: the text that would write the pace into the criterion's reading is held, and
     is applied only with the owner's ruling at the exit. `net-replay` reads the capsule's walk at
     1 m/s and records its counts, its bursts and each correction's jump, held to nothing, and the
-    milestone's record states them beside the criterion with the trial's figures for the pressed
-    join. The owner is asked beforehand whether milestone 4 may end so or must hold the two cases
-    (the plan's section 9), and this entry is written for the first answer. All three kinds are
-    owed at milestone 5, by a row that carries the figures and the candidates.
+    milestone's record states them beside the criterion, with lane `pair-order`'s figures for the
+    pressed join beside the trial's. The owner is asked beforehand whether milestone 4 must fix the
+    two cases or the ruling on them waits for its exit (the plan's section 9), and this entry is
+    written for a ruling at the exit, where "not met" stays open. All three kinds are owed at
+    milestone 5, by a row that carries the figures and the candidates.
   - *Under the clock script only what the stall caused is set apart.* Inside the stall's window a
     correction that a substituted input or a resync caused is counted apart. A mismatch counts
     toward the bound wherever it falls, and each of the twenty-four seed pairs is held to fewer than
@@ -17205,21 +17208,21 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
     first. Milestone 4 builds the mechanism alone.
 - Rules out: a rebuild at a period, at an agreed tick, on one end or at each region change; contacts
   started cold every tick for a claimed body, which holds the counts at 1, 1 and 10 and lets a
-  standing player slide 0.6 to 1.8 m in ten minutes, claimed stacks fall in 17 of 23 arrangements
-  and no claimed crate sleep; a solver-state baseline on the wire, 167 to 189 kB for fifty bodies; a
-  wider tolerance, which is no lever for it (D124); a mend of the pinned version in a file that
-  holds `unsafe`.
-- What would change it: the owner ruling that the pair's order is no defect, and then the rebuild as
-  a call of the backend's that a world asks for, zero by default; the owner answering that milestone
-  4 must hold the slow walk and the pressed join, and then a probe, a third text of this entry and a
-  build of unknown size come into the milestone; a ten-minute traversal at the route's pace that
-  counts ten or more with the lever built, which opens the decision again; a world of milestone 4
-  that holds a kinematic platform, or changes a body between fixed and dynamic, on a path a
-  criterion reads, and then that gap is mended before the exit; a Rapier release that orders its
-  pairs by a caller's key or returns the colours, read at the bump as any patch is; an estimator
-  that cannot end a seed pair's window in sixty frames.
+  player standing on a slope or the terrain slide 0.6 to 1.8 m in ten minutes, claimed stacks fall
+  in 17 of 23 arrangements and no claimed crate sleep; a solver-state baseline on the wire, 167 to
+  189 kB for fifty bodies; a wider tolerance, which is no lever for it (D124); a mend of the pinned
+  version in a file that holds `unsafe`.
+- What would change it: the owner ruling that the pair's order is no defect and not admitting the
+  patch by name, and then the rebuild as a call of the backend's that a world asks for, zero by
+  default; the owner answering that milestone 4 must hold the slow walk and the pressed join, and
+  then a probe, a third text of this entry and a build of unknown size come into the milestone; a
+  ten-minute traversal at the route's pace that counts ten or more with the lever built, which opens
+  the decision again; a world of milestone 4 that holds a kinematic platform, or changes a body
+  between fixed and dynamic, on a path a criterion reads, and then that gap is mended before the
+  exit; a Rapier release that orders its pairs by a caller's key or returns the colours, read at the
+  bump as any patch is; an estimator that cannot end a seed pair's window in sixty frames.
 - Driven by: D119, D124, D199, D200; `predict-claims`' spike and its two reviews; the review of this
-  entry's first text and the one of its second; trial `pair-order-spike`, four rounds, whose branch
+  entry's first text and the two of its second; trial `pair-order-spike`, four rounds, whose branch
   merges nothing, and its logs; decisions 5.4, 5.16 and 5.17 of `docs/plans/milestone-4.md`; the
   rows "Solver history departure in the prediction world" and "A claimed body's sleep state".
 - Replaced: D124's claim policy as `net`'s and D199's "a boundary crate or the game", by the game;
