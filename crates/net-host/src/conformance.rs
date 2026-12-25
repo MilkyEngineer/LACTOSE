@@ -45,6 +45,14 @@ pub enum Delivery {
     Lossy,
 }
 
+/// How many datagrams a burst of the suite sends each way with no poll between them: far
+/// more than one poll is given by any other check, and few enough for the receive buffer a
+/// socket has by default on every platform (Linux's holds some two hundred this small).
+const BURST: u8 = 48;
+
+/// How many bursts follow one another, each sent when the one before it has arrived.
+const BURSTS: u8 = 4;
+
 /// The implementation under test: how its ends are made, and how its time passes.
 pub trait Link {
     /// The end that accepts connections.
@@ -57,7 +65,8 @@ pub trait Link {
     fn pair(&mut self, key: PlayerKey) -> (Self::Server, Self::Client);
 
     /// Another client's transport, not polled yet, whose dial presents `key` to the server
-    /// the last [`pair`](Self::pair) made.
+    /// the last [`pair`](Self::pair) made. The key may have a live connection already: that
+    /// server admits two keys and a second live connection of either, or it fails [`run`].
     fn dial(&mut self, key: PlayerKey) -> Self::Client;
 
     /// The time of the next poll of an end, never earlier than the last it answered:
@@ -322,8 +331,9 @@ pub fn establishes<L: Link>(link: &mut L) {
 }
 
 /// A datagram arrives whole and byte for byte or not at all, at every size from one byte
-/// to [`MAX_DATAGRAM_BYTES`], in both directions; a link that is not lossy delivers each
-/// once, in the order sent if it is ordered, and both ends count it.
+/// to [`MAX_DATAGRAM_BYTES`], in both directions, and as well when many are sent between two
+/// polls; a link that is not lossy delivers each once, in the order sent if it is ordered,
+/// and both ends count it.
 ///
 /// # Panics
 /// With the rule the implementation broke.
@@ -331,8 +341,8 @@ pub fn carries_datagrams_whole<L: Link>(link: &mut L) {
     const SIZES: [usize; 6] = [1, 2, 3, 577, MAX_DATAGRAM_BYTES - 1, MAX_DATAGRAM_BYTES];
     let delivery = link.delivery();
     let (mut server, mut client) = established(link, KEY);
-    let down: Vec<Vec<u8>> = (0..).zip(SIZES).map(|(n, len)| payload(0xd0, n, len)).collect();
-    let up: Vec<Vec<u8>> = (0..).zip(SIZES).map(|(n, len)| payload(0x0b, n, len)).collect();
+    let mut down: Vec<Vec<u8>> = (0..).zip(SIZES).map(|(n, len)| payload(0xd0, n, len)).collect();
+    let mut up: Vec<Vec<u8>> = (0..).zip(SIZES).map(|(n, len)| payload(0x0b, n, len)).collect();
     for (down, up) in down.iter().zip(&up) {
         server.transport.send(server.peer, down).expect("a datagram within the limit");
         client.transport.send(client.peer, up).expect("a datagram within the limit");
@@ -360,6 +370,24 @@ pub fn carries_datagrams_whole<L: Link>(link: &mut L) {
     }
     assert_delivered(delivery, &server.received(), &up, "the server");
     assert_delivered(delivery, &client.received(), &down, "the client");
+
+    for burst in 0..BURSTS {
+        for n in (burst * BURST..).take(BURST.into()) {
+            down.push(payload(0xd1, n, 24));
+            up.push(payload(0x0c, n, 24));
+            server.transport.send(server.peer, &down[down.len() - 1]).expect("established");
+            client.transport.send(client.peer, &up[up.len() - 1]).expect("established");
+        }
+        if delivery != Delivery::Lossy {
+            let count = up.len();
+            until(&mut now, &mut server, &mut client, "a burst arrives", |server, client| {
+                server.received().len() >= count && client.received().len() >= count
+            });
+        }
+    }
+    settle(&mut now, &mut server, &mut client);
+    assert_delivered(delivery, &server.received(), &up, "the server, in bursts");
+    assert_delivered(delivery, &client.received(), &down, "the client, in bursts");
     server.assert_ordered("server");
     client.assert_ordered("client");
 }
@@ -518,8 +546,10 @@ pub fn delivers_what_was_sent_before_a_close<L: Link>(link: &mut L) {
 /// later the greater; each answers its own client's key; a datagram is yielded under the
 /// connection of the client that sent it and reaches the client it was sent to and no
 /// other; one client's close ends its connection alone; a client that dials after it gets
-/// an ID no connection had; and the server's close of one connection ends that one alone,
-/// and what the server sends on another after it still arrives.
+/// an ID no connection had, though it was the newest that ended; and the server's close of
+/// one connection ends that one alone, and what the server sends on another after it still
+/// arrives. Two live connections of one key are two connections like any others, and the
+/// newer stands when the older ends: that is how a player whose link dropped comes back.
 ///
 /// # Panics
 /// With the rule the implementation broke.
@@ -608,10 +638,64 @@ pub fn keeps_connections_apart<L: Link>(link: &mut L) {
     settle(&mut || link.now(), &mut server, &mut second);
     assert_eq!(server.disconnected_on(b), None, "a server's close ends one connection");
     assert_eq!(second.disconnected(), None, "a server's close ends one connection");
-    assert_ordered(&server.events, &[a, b, c], "server");
+
+    // The key of a live connection dials again, after the newest connection has ended.
+    let (d, mut again) = joined(link, &mut server, OTHER_KEY, "a second dial of one key");
+    assert!(d.0 > c.0, "an ID is never used again: {a:?}, {b:?}, {c:?}, then {d:?}");
+    assert_eq!(server.transport.player_key(b), Some(OTHER_KEY), "the older of one key");
+    assert_eq!(server.transport.player_key(d), Some(OTHER_KEY), "the newer of one key");
+    let [first_up, second_up] = sent;
+    let from_older = [first_up, second_up, payload(0x0b, 4, 6)];
+    let from_newer = [payload(0x0b, 5, 8), payload(0x0b, 6, 10)];
+    let to_older = [down[1].clone(), last, payload(0xd0, 4, 6)];
+    let to_newer = [payload(0xd0, 5, 8), payload(0xd0, 6, 10)];
+    server.transport.send(b, &to_older[2]).expect("the older of one key stands");
+    server.transport.send(d, &to_newer[0]).expect("the newer of one key stands");
+    second.transport.send(second.peer, &from_older[2]).expect("the older of one key stands");
+    again.transport.send(again.peer, &from_newer[0]).expect("the newer of one key stands");
+    for _ in 0..WAIT_ROUNDS {
+        server.poll(link.now());
+        second.poll(link.now());
+        again.poll(link.now());
+        let arrived = server.received_on(b).len()
+            + server.received_on(d).len()
+            + second.received().len()
+            + again.received().len();
+        if delivery == Delivery::Lossy || arrived >= 8 {
+            break;
+        }
+    }
+    settle(&mut || link.now(), &mut server, &mut second);
+    settle(&mut || link.now(), &mut server, &mut again);
+    assert_delivered(delivery, &server.received_on(b), &from_older, "under the older of one key");
+    assert_delivered(delivery, &second.received(), &to_older, "at the older of one key");
+
+    // The older ends, by its client.
+    second.transport.disconnect(second.peer);
+    if delivery != Delivery::Lossy {
+        until(&mut || link.now(), &mut server, &mut second, "the older's close", |server, _| {
+            server.disconnected_on(b).is_some()
+        });
+    }
+    server.transport.send(d, &to_newer[1]).expect("the newer outlives the older");
+    again.transport.send(again.peer, &from_newer[1]).expect("the newer outlives the older");
+    if delivery != Delivery::Lossy {
+        let what = "what crosses on the newer of one key after the older's end";
+        until(&mut || link.now(), &mut server, &mut again, what, |server, again| {
+            server.received_on(d).len() >= 2 && again.received().len() >= 2
+        });
+    }
+    settle(&mut || link.now(), &mut server, &mut again);
+    assert_delivered(delivery, &server.received_on(d), &from_newer, "under the newer of one key");
+    assert_delivered(delivery, &again.received(), &to_newer, "at the newer of one key");
+    assert_eq!(server.disconnected_on(d), None, "the older's close ends one connection");
+    assert_eq!(again.disconnected(), None, "the older's close ends one connection");
+    assert_eq!(server.transport.player_key(d), Some(OTHER_KEY), "the newer keeps its key");
+    assert_ordered(&server.events, &[a, b, c, d], "server");
     first.assert_ordered("the first client");
     second.assert_ordered("the second client");
     third.assert_ordered("the third client");
+    again.assert_ordered("the second dial of one key");
 }
 
 /// A dial the server refuses yields one event on the client's end, `Disconnected` with

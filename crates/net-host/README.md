@@ -217,12 +217,15 @@ and changes nothing the crate ships.
   whole, in both directions, and under `Ordered` in order; an empty payload, one over the
   limit and one to no connection are refused and send nothing; either end's close ends
   the connection at both, a send after it fails, and a second close does nothing; the
-  datagrams sent before a close are handed over before it (under `Ordered`); and with two
+  datagrams sent before a close are handed over before it (under `Ordered`); four bursts of 48
+  small datagrams each way, with no poll within one, arrive as the link says; and with two
   clients, each has its own ID in ascending order and its own key, each one's datagrams
   come under its connection, one's close leaves the other, a client that dials after
-  a close gets a new ID, and the server's close of one connection leaves the others,
-  which still receive what it sends them. The test of every implementation runs them,
-  and the loopback sketch of `tests/consumers.rs` does, with five loopbacks that are
+  a close gets a new ID, the newest connection's close included, and the server's close of one
+  connection leaves the others, which still receive what it sends them. Two live connections of
+  one key are two: each receives what is sent to it, and the older's close leaves the newer.
+  The test of every implementation runs them, and the loopback sketch of
+  `tests/consumers.rs` does, with five loopbacks that are
   wrong in one way each (a close that drops what was sent, a server's close nobody
   hears, connections crossed, a server's close that ends every connection, one that
   mutes the others), which the suite fails. What it does not reach is the

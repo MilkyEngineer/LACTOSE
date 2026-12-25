@@ -102,7 +102,8 @@ pub enum Refusal {
     /// this key already.
     Full,
     /// The server's connections from this address have as many keys as it accepts from
-    /// one address.
+    /// one address, or this address has ended too many of late
+    /// ([`CLOSED_PER_ADDRESS_CAP`](crate::wire::CLOSED_PER_ADDRESS_CAP)).
     AddressFull,
 }
 
