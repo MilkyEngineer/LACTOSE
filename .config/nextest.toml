@@ -13,11 +13,20 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 filter = 'test(/^spike::ten_minutes_/)'
 slow-timeout = { period = "60s", terminate-after = 10 }
 
+# The lists of the order of a pair (`crates/app/tests/spike/departure/order.rs`), eight runs of
+# ten minutes of ticks to a test in release: 375 to 856 s each with four of them run together,
+# at load averages of 20 to 55 on an M1. That is one run and no timing measurement. Thirty
+# periods leave twice that. Before the override below, since the first that names a test holds.
+[[profile.default.overrides]]
+filter = 'test(/^spike::departure::order::/)'
+slow-timeout = { period = "60s", terminate-after = 30 }
+
 # The spike's ignored probes of what makes a client's solver leave the server's
 # (`crates/app/tests/spike/departure.rs`) replay up to ten minutes of ticks in release, some of
 # them once for each lever: the slowest, the capsule that joins later and is never put back at
-# home, took 93 s with all eleven run together, at a load average of 17 before and 24 after on
-# an M1. That is one run and no timing measurement. Ten periods leave six times that.
+# home, took 93 s with the eleven of that day run together, at a load average of 17 before and
+# 24 after on an M1. That is one run and no timing measurement. Ten periods leave six times
+# that.
 [[profile.default.overrides]]
 filter = 'test(/^spike::departure::/)'
 slow-timeout = { period = "60s", terminate-after = 10 }

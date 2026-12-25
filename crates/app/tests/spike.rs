@@ -1880,6 +1880,7 @@ struct ClientClock {
     base: Instant,
     joined: u32,
     script: ClockScript,
+    seed: u64,
 }
 
 impl ClientClock {
@@ -1889,7 +1890,7 @@ impl ClientClock {
         match self.script {
             ClockScript::Exact => Duration::from_nanos(elapsed),
             ClockScript::Drifting => {
-                let wake = xxh64(&frame.to_le_bytes(), CLOCK_SEED);
+                let wake = xxh64(&frame.to_le_bytes(), self.seed);
                 let late = if frame > self.joined && wake.is_multiple_of(4) {
                     (wake >> 8) % (period * 3 / 4)
                 } else {
@@ -2036,10 +2037,23 @@ struct Probe {
     /// The tick of the full frame the client joins on. Before a later one than the first
     /// the server applies the scene's script itself, until the client's own samples arrive.
     join: u32,
+    /// The first frame of the drifting clock's stall, and the seed of its late wakes.
+    stall: u32,
+    clock_seed: u64,
+    /// The frames from which the client's next estimate is a snap, in order: it resyncs, and
+    /// asks for a full frame.
+    snaps: &'static [u32],
 }
 
 impl Probe {
-    const NONE: Self = Self { game: None, lossless: false, join: 1 };
+    const NONE: Self = Self {
+        game: None,
+        lossless: false,
+        join: 1,
+        stall: STALL.start,
+        clock_seed: CLOCK_SEED,
+        snaps: &[],
+    };
 }
 
 impl Plan {
@@ -2053,6 +2067,11 @@ impl Plan {
             prefix: None,
             probe: Probe::NONE,
         }
+    }
+
+    /// The frames the client stalls over under the drifting clock.
+    fn stall(self) -> Range<u32> {
+        self.probe.stall..self.probe.stall + STALL.end - STALL.start
     }
 
     fn game(self) -> &'static Game {
@@ -2151,6 +2170,8 @@ struct ClientEnd {
     sequence: u16,
     newest: Option<(Tick, f64)>,
     arrived: bool,
+    /// How many of the plan's snaps it has made.
+    snapped: usize,
     joined: u32,
     /// The last frame the client ran.
     ran: u32,
@@ -2373,7 +2394,7 @@ fn run(
         server = Some(current);
 
         // The client's half: what arrived, the frame, the estimate, the inputs.
-        let stalled = plan.clock == ClockScript::Drifting && STALL.contains(&n);
+        let stalled = plan.clock == ClockScript::Drifting && plan.stall().contains(&n);
         if !stalled {
             // A client that knows it stalled measures no round trip across the stall: the
             // packets it sent before it waited in the link for it.
@@ -2408,8 +2429,12 @@ fn run(
                                 rate_thousandths: 1000,
                                 snap: true,
                             });
-                            let clock =
-                                ClientClock { base: Instant::now(), joined: n, script: plan.clock };
+                            let clock = ClientClock {
+                                base: Instant::now(),
+                                joined: n,
+                                script: plan.clock,
+                                seed: plan.probe.clock_seed,
+                            };
                             end = Some(ClientEnd {
                                 client: Some(client),
                                 receiver: Receiver::new(),
@@ -2418,6 +2443,7 @@ fn run(
                                 sequence: 0,
                                 newest: None,
                                 arrived: false,
+                                snapped: 0,
                                 joined: n,
                                 ran: n,
                                 predicted: BTreeMap::new(),
@@ -2594,9 +2620,13 @@ fn client_frame(
     let now = end.clock.periods(n);
     if std::mem::take(&mut end.arrived)
         && let Some(newest) = end.newest
-        && let Some(estimate) = end.estimator.update(n, newest, now, tick)
+        && let Some(mut estimate) = end.estimator.update(n, newest, now, tick)
     {
         outcome.rates.push(estimate.rate_thousandths);
+        if plan.probe.snaps.get(end.snapped).is_some_and(|&from| n >= from) {
+            end.snapped += 1;
+            estimate.snap = true;
+        }
         client.clock(estimate);
     }
     if resync {
@@ -3103,10 +3133,10 @@ fn measure(scene: Scene, clock: ClockScript) {
 // One test per scene and clock, each under the ten-minute limit `.config/nextest.toml`
 // gives these tests. Run in release, one at a time so that the rollback times are the
 // scene's own: `cargo nextest run -p lactose-app --test integration --release --run-ignored
-// only --test-threads 1 --no-capture spike::`. Not shorter: on the server's clock the
-// thrown scene corrects nothing until the client's solver history departs from the
-// server's, minutes in, and every cycle after, so a run that ends before the departure
-// reports almost none.
+// only --test-threads 1 --no-capture spike::ten_minutes_`. Not shorter: before a pair
+// was ordered by key (D203) the thrown scene on the server's clock corrected nothing until
+// the client's solver history departed from the server's, minutes in, and every cycle after,
+// so a run that ended before the departure reported almost none.
 
 #[test]
 #[ignore = "ten minutes of ticks, in release"]

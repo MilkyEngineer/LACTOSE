@@ -928,6 +928,20 @@ addendum, review r2 of `lactose-net-host`, N1, prediction world)
   The spike records the corrections and the largest absorbed difference per kind, and
   milestone 4 re-sets the defaults from them; `net`'s claim policy claims a thrown object
   with its throw and releases it at rest.
+- The two ends hold different solver histories after a late join or a resync, since a full
+  frame carries rows and no solver state. The backend keeps one part of that history out of
+  its results (D203): which of two colliders is first in their pair, and which of a step's new
+  pairs comes first, follow their keys, with what stands first, and not the order a world met
+  them in (`crates/physics-rapier/README.md`, "The order of a pair"). That keeps the two ends
+  near each other and does not make them equal. It rests on a key naming one body on both
+  ends, which a spawn's origin key does too (above). Two gaps of the rule reach a client. A
+  kinematic body goes by its key and does not stand, and the prediction world holds every body
+  no claim covers as a kinematic one, a `Fixed` row's among them. And a body changed between
+  fixed and dynamic keeps its pairs' order until they part. Where the keys fall that way the
+  two ends order a pair differently, and a claimed body in it can be corrected for as long as
+  the two touch. What still counts ten corrections or more in ten minutes in some runs, a walk
+  at one or two metres a second, a join pressed along a standing box and pushed crates, is
+  counted by `crates/app/tests/spike/departure/order.rs`.
 
 **Physics** (`crates/physics-api/README.md`, "Snapshot and restore")
 
