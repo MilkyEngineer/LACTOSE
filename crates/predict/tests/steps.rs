@@ -292,3 +292,48 @@ fn what_a_frame_states_of_an_entity_does_not_reach_the_one_a_later_document_plac
         }
     }
 }
+
+/// A full frame places the entity in `R`; `R` leaves with it, or, where the entity is the
+/// player's, a tombstone destroys it; and it enters again elsewhere, a proxy, with other
+/// components. One step pops all three, so the full frame restarts the ring at the step's
+/// own slot, and what the frames behind it state is compared with that slot, which holds the
+/// proxy: the tombstone must not take it, whatever else a correction there is for, since no
+/// replay spawns it again. Nor does the proxy keep a row of the entity destroyed.
+#[test]
+fn a_correction_where_a_full_frame_restarted_the_ring_keeps_what_the_step_raised_again() {
+    for mine in [false, true] {
+        for corrected in [false, true] {
+            let build = |client: &mut Client| {
+                let mut full = join_frame(Tick(15));
+                for region in [REGION, R] {
+                    let empty = Baseline::from_rows(AssetSet::new(), [], []).expect("a baseline");
+                    full.regions.insert(region, client.message(region, Tick(15), empty));
+                }
+                spawn_it(&mut full, mine, 1);
+                let mut gone = StagedFrame::new(Tick(16));
+                if mine {
+                    let cause = TombstoneCause::Destroyed;
+                    let destroyed = Tombstone { region: R, tick: Tick(16), cause };
+                    gone.despawns.insert(it(), destroyed);
+                } else {
+                    gone.regions.insert(R, RegionChange::Irrelevant);
+                    gone.despawns.insert(it(), left(16));
+                }
+                if corrected {
+                    let cart = claimed(REGION, vec![data(at(60, 0)), data(Health(10))]);
+                    gone.spawns.insert(net(2), cart);
+                }
+                let mut raised = StagedFrame::new(Tick(17));
+                let StableKey::Net(id) = it() else { panic!("a NetId") };
+                raised.spawns.insert(id, remote(REGION, 9, vec![data(at(4, 0))]));
+                vec![full, gone, raised]
+            };
+            let (client, _) = one_step_leaves_what_three_do(None, &build, &nothing);
+            let raised = (REGION, Some(at(4, 0)), None, None);
+            let what = format!("claimed: {mine}, corrected: {corrected}");
+            assert_eq!(client.held().get(&it()), Some(&raised), "{what}");
+            let cart_at = if corrected { at(60, 0) } else { at(50, 0) };
+            assert_eq!(client.rig.position(cart()), Some(cart_at), "{what}");
+        }
+    }
+}

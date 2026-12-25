@@ -55,8 +55,12 @@ pub(crate) enum Fact {
         region: Option<RegionId>,
         claimed: bool,
     },
-    /// The entity is gone.
-    Destroyed { key: StableKey },
+    /// The entity is gone. `raised` is whether a later frame of the step that popped the
+    /// tombstone raised it again as a proxy: that step's own slot then holds the proxy, and
+    /// the tombstone is not compared there (`State::keep`). Written there it would despawn
+    /// what the server has sent and will not send again, with no replay of the spawn to
+    /// follow.
+    Destroyed { key: StableKey, raised: bool },
 }
 
 impl Fact {
@@ -68,7 +72,7 @@ impl Fact {
             | Self::Moved { key, .. }
             | Self::Removed { key, .. }
             | Self::Rows { key, .. }
-            | Self::Destroyed { key } => key,
+            | Self::Destroyed { key, .. } => key,
         }
     }
 
@@ -100,7 +104,7 @@ impl Fact {
         known: &mut BTreeMap<StableKey, RegionId>,
     ) {
         match self {
-            Self::Released { key, .. } | Self::Destroyed { key } => {
+            Self::Released { key, .. } | Self::Destroyed { key, .. } => {
                 known.remove(key);
             }
             Self::Claimed { key, region, .. } | Self::Moved { key, region, .. } => {

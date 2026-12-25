@@ -186,7 +186,7 @@ impl State {
             {
                 let mut facts = self.resolve(popped.facts);
                 facts.retain(|resolved| !matches!(resolved.fact, Fact::Rows { .. }));
-                band.extend(self.keep(facts, restart, popped.applied_at, &mut touched));
+                self.keep(facts, restart, popped.applied_at, &mut touched, &mut band);
                 confirm(out);
                 continue;
             }
@@ -201,9 +201,10 @@ impl State {
             };
             replaced.extend(frame_replaced);
             let facts = self.resolve(popped.facts);
-            let facts = self.keep(facts, tick, popped.applied_at, &mut touched);
-            if !facts.is_empty() {
-                plan.facts.entry(tick).or_default().extend(facts);
+            let mut compared = plan.facts.remove(&tick).unwrap_or_default();
+            self.keep(facts, tick, popped.applied_at, &mut touched, &mut compared);
+            if !compared.is_empty() {
+                plan.facts.insert(tick, compared);
             }
             confirm(out);
         }
@@ -235,18 +236,38 @@ impl State {
 
     /// Folds into the kept facts those of `facts`, compared at `tick` by the rules and
     /// popped at `applied`, that `kept_at` places there, noting their entities in
-    /// `touched`; returns the rest, to compare at `tick`.
+    /// `touched`; adds the rest to `compared`, the facts to compare at `tick`.
+    ///
+    /// A tombstone whose own step raised the entity again is never compared at that step's
+    /// slot, which holds the raised proxy. Nor is what the step stated of the entity before
+    /// it, which the tombstone ended: it is compared at `tick` alone, and nowhere if `tick`
+    /// is the step's (a full frame the step popped restarted the ring there).
     fn keep(
         &mut self,
         facts: Vec<Resolved>,
         tick: Tick,
         applied: Tick,
         touched: &mut BTreeSet<(Tick, StableKey)>,
-    ) -> Vec<Resolved> {
-        let mut rest = Vec::new();
+        compared: &mut Vec<Resolved>,
+    ) {
         for resolved in facts {
             let key = resolved.fact.key();
-            match self.kept_at(&resolved, tick, applied) {
+            let at = self.kept_at(&resolved, tick, applied);
+            if matches!(resolved.fact, Fact::Destroyed { raised: true, .. })
+                && at.unwrap_or(tick) == applied
+            {
+                if let Some(kept) = self.kept.get_mut(&applied) {
+                    kept.retain(|kept| kept.fact.key() != key);
+                }
+                self.kept.retain(|_, kept| !kept.is_empty());
+                if tick == applied {
+                    compared.retain(|earlier| earlier.fact.key() != key);
+                } else {
+                    compared.push(resolved);
+                }
+                continue;
+            }
+            match at {
                 Some(at) => {
                     let Some(resolved) = self.confined(resolved, at) else { continue };
                     // A move or removal folded into the entity's statement states no
@@ -256,10 +277,9 @@ impl State {
                         touched.insert((at, key));
                     }
                 }
-                None => rest.push(resolved),
+                None => compared.push(resolved),
             }
         }
-        rest
     }
 
     /// The tick a fact compared at `tick` by the rules, popped at `applied`, is kept at

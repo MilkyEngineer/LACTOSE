@@ -81,12 +81,18 @@ impl StagedState for PredictionHook {
             at: 0,
             replaying,
             unmade_claims: BTreeSet::new(),
+            destroyed: BTreeSet::new(),
         };
         for (at, frame) in frames.iter().enumerate() {
             step.at = at;
             facts.push(apply_frame(world, local, frame, &mut step, &mut unechoed));
         }
         keep_local(world, local, replaying);
+        for fact in facts.iter_mut().flatten() {
+            if let Fact::Destroyed { key, raised } = fact {
+                *raised = world.contains(*key) && !claimed_by(world, local, *key);
+            }
+        }
         let entry = record(world)?;
         if !replaying {
             entry.unechoed += unechoed;
@@ -110,6 +116,9 @@ struct Step {
     /// The entities whose claim was left out, whose exact rows are then no defect of the
     /// sender.
     unmade_claims: BTreeSet<StableKey>,
+    /// The entities a frame of the tick destroyed as facts, so still live and claimed: one a
+    /// later frame releases is another of that key, and takes nothing of the old one.
+    destroyed: BTreeSet<StableKey>,
 }
 
 impl Step {
@@ -496,7 +505,17 @@ fn apply_delta(
             Some(_) if claimed_by(world, local, key) => {
                 let components = spawn.components.clone();
                 facts.push(Fact::Released { key, region: spawn.region, components });
-                if !replaying {
+                if replaying {
+                    continue;
+                }
+                if step.destroyed.remove(&key) {
+                    match world.despawn_alone(key) {
+                        Ok(()) => {
+                            spawn_proxy(world, key, spawn.region, &spawn.components, replaying);
+                        }
+                        Err(error) => refused("a tombstone", key, &error, replaying),
+                    }
+                } else {
                     match world.remove::<ClaimedBy>(key) {
                         Ok(_) => {
                             upsert(world, key, spawn.region, &spawn.components, replaying);
@@ -593,7 +612,9 @@ fn apply_delta(
             continue;
         }
         if claimed_by(world, local, key) || !world.contains(key) {
-            facts.push(Fact::Destroyed { key });
+            step.destroyed.insert(key);
+            // Raised or not, the step's end says.
+            facts.push(Fact::Destroyed { key, raised: false });
         } else if !settled_by_its_region(world, key, tombstone)
             && let Err(error) = world.despawn_alone(key)
         {
