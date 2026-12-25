@@ -16968,6 +16968,64 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   membership alone. `RelevancePolicy::always`, `ClientInterest::include` and
   `RegionInterest::full` as a caller's call, by `ClientInterest::resync(tick, regions,
   entities)`.
+- Addendum (lane `net-transport`, 25 December 2026): *the transports, the randomness and the
+  network thread are built, and building them and their review settled what the facade left open.*
+  No function's signature moved. `UdpCounters` counts two things more; in `lactose-net-host` the
+  wire's text states what follows, with two constants, and the conformance suite asks three things
+  more: a burst, a second live dial of one key, and a dial after the newest connection ended.
+  - *An IPv4 address mapped into an IPv6 one (`::ffff:0:0/96`) is that IPv4 address* to the caps. A
+    socket that serves both families reports every IPv4 peer so, and by 64 bits all of them would
+    be one address. No other IPv6 address that holds an IPv4 one is told apart from its neighbours.
+  - *A server's `poll` has a place for its owner's own closes: first.* Then what the socket gave, in
+    its order, then the timeouts by ascending ID; on the loopback, own closes, the connections by
+    ascending ID, then dials, so that over either a client that leaves a full server leaves its seat
+    to the next dial. A connection is silent from the poll that read its last datagram with its
+    token, and a repeated connect is none.
+  - *A poll reads at most `MAX_DATAGRAMS_PER_POLL` datagrams, and one that waits behind that bound is
+    not heard.* Under a flood a live peer may so be timed out; a grace would let the flood keep every
+    dead connection.
+  - *The connections an address ends are capped too* (`CLOSED_PER_ADDRESS_CAP`, 4 for each its cap
+    allows): an address with that many ended in two `COOKIE_SECONDS`, sixteen at the default, is
+    refused `AddressFull`. Without it one address could make and end connections without limit, each
+    two entries for the session and two for the packer. The sixteen are the address's together: a
+    neighbour that connects and leaves can spend them and keep a player of the same address who
+    dropped out until enough expire, the trade of that player's own seat refused with the rest.
+    Sparing a key that is live would let its holder make and end connections without limit again.
+    A host whose players share an address raises `per_address`, which raises both caps; a swarm on
+    127.0.0.1 gives it as many as it has clients.
+  - *That bound holds while at most `MAX_CLOSED_REMEMBERED / (CLOSED_PER_ADDRESS_CAP * per_address)`
+    addresses do this, 64 at the default.* The server remembers 1,024 ended connections of all
+    addresses together. In the review's probe 64 addresses made 1,024 connections and were then
+    refused, and 65 that took turns made 20,020 with none refused: each one's are forgotten before
+    they count. The mailboxes then grow as fast as the server reads connects, and a connect repeated
+    for a forgotten connection makes one nobody holds. A home line may hold 256 such addresses, a /64
+    of IPv6 each. Accepted: to refuse connects while the list is full would let whoever keeps it full
+    keep every other address out.
+  - *A server answers at most `MAX_HELLOS_PER_POLL`, 32, hellos a poll* and drops and counts the rest
+    (`hellos_over`): a hello is the dearest datagram a stranger can send. A client says hello again.
+  - *A server that has given all 2^32 - 1 connection IDs refuses every connect `Full`* until it is
+    started again; no ID is given twice.
+  - *A datagram the system has no room to send is dropped, as a link drops one*, and `send` answers
+    `Ok`: it is no fault of the connection's, and a channel sends again.
+  - *At most 32 full datagrams leave for one peer in one pump.* A socket's receive buffer is the
+    system's default, which the standard library cannot set: 634 full datagrams measured on macOS,
+    about 93 on Linux by the kernel's sources, at most 54 on Windows by arithmetic. `net-wire` and
+    `net-pack` pace by it (`crates/net/README.md`, "What waits in a socket").
+  - *A connect that can be given no token is dropped and counted (`without_entropy`)*: the source of
+    randomness failed, or drew one the same peer already holds.
+  - *A hello whose padding is not zero is not one*, so that every packet has one byte form.
+  - *`Wait` waits in the socket on macOS and sleeps on Linux and on Windows.* On an M1, macOS 27.2.1,
+    ten runs of 500 waits of 1 ms at load averages of 3.87 14.68 20.76 before and 3.34 13.86 20.32
+    after: a receive timeout kept 1.08 to 1.14 ms at the median and 1.26 to 1.27 ms at the 99th
+    percentile, a sleep 1.08 to 1.09 ms and 1.51 to 1.52 ms. Linux keeps a receive timeout in ticks
+    of 1 to 10 ms, and Windows in whole milliseconds, which older versions overran by half a second;
+    `crates/net/README.md`, "What a wait costs", names the sources. Neither is measured: a unit test
+    prints both waits' figures in CI's log.
+  - *"No datagram makes it allocate" was wrong of the server* and is replaced by what bounds it: a
+    datagram of data is copied into its event, and a connection takes an entry. The parser allocates
+    nothing, even when it refuses, which the mutation harness counts.
+  - *The loop is proved over a half of the tests' own*, shaped as the real ones; which of its proofs
+    `net-pack` repeats over `ServerNetwork` and `net-client` over `ClientNetwork` the README lists.
 
 **D202. Only a push narrows: a SOUR mode after its baseline launches the tests that opened a session in it, a nightly and a named mode launch every test, and a session is a harness test's only way to its configuration** (§8.3, `tools/xtask`, `.github/workflows/nightly.yml`, `CLAUDE.md`, `docs/agents.md`)
 - Why: SOUR launched every test of the harness packages in every configuration. 116 of 1,553 open a

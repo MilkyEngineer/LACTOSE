@@ -1,7 +1,7 @@
 //! Compile-only consumer sketches against the facade: what each lane the plan names
 //! writes against this crate (`net-transport`, `net-wire`, `net-pack`, `net-client`,
 //! `net-input`) and what each caller above it writes (`server-net` and `client-worlds` in
-//! `lactose-app`, `swarm`), type-checked and never run, since every body of the crate is
+//! `lactose-app`, `swarm`), type-checked and never run, since most bodies of the crate are
 //! `todo!()`. They pin the surface the README promises: a change that breaks one is a
 //! signature change to list. Where a caller's own crate cannot be named from here (`app`
 //! sits above this crate), its part is a parameter. There are nine: the sixth answers
@@ -31,15 +31,14 @@ use lactose_net::server::{
 };
 use lactose_net::thread::NetworkThread;
 use lactose_net::transport::{
-    Impaired, ImpairedConfig, Impairment, LoopbackClient, LoopbackConfig, LoopbackDialer,
-    LoopbackServer, UdpClient, UdpPacket, UdpRefusal, UdpServer, UdpServerConfig,
+    Impaired, ImpairedConfig, Impairment, LoopbackConfig, LoopbackDialer, LoopbackServer,
+    UdpClient, UdpPacket, UdpRefusal, UdpServer, UdpServerConfig,
 };
 use lactose_net::wire::{
     ClientMessage, FromClient, FromServer, ServerMessage, WireForm, WireSchema, compress, expand,
     parse_from_client,
 };
 use lactose_net_api::{RegionRelevance, StagedFrame, StagingFrame};
-use lactose_net_host::conformance::{self, Delivery, Link};
 use lactose_net_host::interest::{RelevancePolicy, SendBudget};
 use lactose_net_host::message::{
     ClientReady, EndReason, JoinAccepted, ResyncReason, ResyncRequest,
@@ -51,141 +50,8 @@ use lactose_reflect::Registry;
 use lactose_sim::{PlayerSample, RegionAtlas, TickInput};
 use lactose_task::Platform;
 
-// ---- 1. `net-transport`: the three transports under the conformance suite ----
-
-/// The loopback as the suite's link: one server's end and the clients its dialer
-/// makes, every poll at one instant. It loses nothing and keeps order.
-struct LoopbackLink {
-    handshake: Handshake,
-    now: Instant,
-    dialer: Option<LoopbackDialer>,
-}
-
-impl Link for LoopbackLink {
-    type Server = LoopbackServer;
-    type Client = LoopbackClient;
-
-    fn pair(&mut self, key: PlayerKey) -> (LoopbackServer, LoopbackClient) {
-        let config = LoopbackConfig { handshake: self.handshake, connections: 4 };
-        let (server, dialer) = LoopbackServer::new(config);
-        let client = dialer.dial(self.handshake, &key.0).expect("sixteen bytes");
-        self.dialer = Some(dialer);
-        (server, client)
-    }
-
-    fn dial(&mut self, key: PlayerKey) -> LoopbackClient {
-        let dialer = self.dialer.as_ref().expect("a pair was made");
-        dialer.dial(self.handshake, &key.0).expect("sixteen bytes")
-    }
-
-    fn now(&mut self) -> Instant {
-        self.now
-    }
-
-    fn delivery(&self) -> Delivery {
-        Delivery::Ordered
-    }
-}
-
-/// The UDP transport as the suite's link, over the machine's own loopback address, with
-/// instants a fixed step apart: the transport reads no clock, so the test's time is the
-/// link's to give. The loopback address loses nothing at these rates and may reorder, so
-/// the suite holds the transport that ships to every arrival.
-struct UdpLink {
-    handshake: Handshake,
-    now: Instant,
-    seed: u64,
-    server: Option<SocketAddr>,
-}
-
-impl Link for UdpLink {
-    type Server = UdpServer;
-    type Client = UdpClient;
-
-    fn pair(&mut self, key: PlayerKey) -> (UdpServer, UdpClient) {
-        let any: SocketAddr = "127.0.0.1:0".parse().expect("an address");
-        let config = UdpServerConfig {
-            handshake: self.handshake,
-            connections: 4,
-            per_address: DEFAULT_CONNECTIONS_PER_ADDRESS,
-        };
-        self.seed += 1;
-        let server = UdpServer::bind(any, config, Box::new(SeededEntropy::new(self.seed)))
-            .expect("a socket");
-        self.server = Some(server.local_address());
-        let client = self.dial(key);
-        (server, client)
-    }
-
-    fn dial(&mut self, key: PlayerKey) -> UdpClient {
-        let server = self.server.expect("a pair was made");
-        self.seed += 1;
-        let entropy = Box::new(SeededEntropy::new(self.seed));
-        UdpClient::dial(server, self.handshake, &key.0, entropy).expect("a socket")
-    }
-
-    fn now(&mut self) -> Instant {
-        self.now += Duration::from_micros(200);
-        self.now
-    }
-
-    fn delivery(&self) -> Delivery {
-        Delivery::Unordered
-    }
-}
-
-/// The impaired wrapper as the suite's link: a loopback under a link that delays and
-/// reorders, with no loss, so that every datagram still arrives and the close still
-/// comes behind what was sent before it.
-struct DelayedLink {
-    handshake: Handshake,
-    now: Instant,
-    dialer: Option<LoopbackDialer>,
-}
-
-impl DelayedLink {
-    fn delayed(client: LoopbackClient, seed: u64) -> Impaired<LoopbackClient> {
-        let delay = Impairment {
-            delay: Duration::from_millis(40),
-            jitter: Duration::from_millis(10),
-            loss_permille: 0,
-        };
-        Impaired::new(client, ImpairedConfig { send: delay, receive: delay, seed })
-    }
-}
-
-impl Link for DelayedLink {
-    type Server = LoopbackServer;
-    type Client = Impaired<LoopbackClient>;
-
-    fn pair(&mut self, key: PlayerKey) -> (LoopbackServer, Impaired<LoopbackClient>) {
-        let config = LoopbackConfig { handshake: self.handshake, connections: 4 };
-        let (server, dialer) = LoopbackServer::new(config);
-        let client = dialer.dial(self.handshake, &key.0).expect("sixteen bytes");
-        self.dialer = Some(dialer);
-        (server, Self::delayed(client, 7))
-    }
-
-    fn dial(&mut self, key: PlayerKey) -> Impaired<LoopbackClient> {
-        let dialer = self.dialer.as_ref().expect("a pair was made");
-        Self::delayed(dialer.dial(self.handshake, &key.0).expect("sixteen bytes"), 8)
-    }
-
-    fn now(&mut self) -> Instant {
-        self.now += Duration::from_millis(1);
-        self.now
-    }
-
-    fn delivery(&self) -> Delivery {
-        Delivery::Unordered
-    }
-}
-
-fn net_transport_runs_the_suite(handshake: Handshake, start: Instant) {
-    conformance::run(&mut LoopbackLink { handshake, now: start, dialer: None });
-    conformance::run(&mut UdpLink { handshake, now: start, seed: 0, server: None });
-    conformance::run(&mut DelayedLink { handshake, now: start, dialer: None });
-}
+// ---- 1. `net-transport`: its parser, its thread and its randomness; the links it runs the
+// conformance suite over are in `transports.rs` ----
 
 /// The handshake's parser reached with no socket, as the mutation harness reaches it, and
 /// the proof that a datagram without its connection's token changes nothing read from

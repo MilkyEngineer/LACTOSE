@@ -136,6 +136,7 @@ separate = [
   "lactose-ecs::alloc",
   "lactose-input::lookup",
   "lactose-io::requests",
+  "lactose-net::hostile",
   "lactose-net-host::interpolation_alloc",
   "lactose-persist::container",
   "lactose-physics-rapier::memory",

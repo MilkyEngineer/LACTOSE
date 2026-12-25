@@ -10,8 +10,9 @@
 //!
 //! # Status
 //!
-//! Facade: every signature is final and every body is `todo!()`. The lanes that build it
-//! are named in the README, part by part.
+//! [`transport`], [`random`] and [`thread`] are built. The rest is facade: every signature
+//! is final and every body is `todo!()`. The lanes that build it are named in the README,
+//! part by part.
 //!
 //! # Where to start
 //!
@@ -34,7 +35,7 @@
     dead_code,
     unused_variables,
     clippy::ptr_arg,
-    reason = "facade: every body is todo!() until the lanes of milestone 4 build it; the \
+    reason = "facade: most bodies are todo!() until the lanes of milestone 4 build them; the \
               lane that removes the last todo!() removes this"
 )]
 
