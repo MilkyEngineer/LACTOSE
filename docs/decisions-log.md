@@ -17005,84 +17005,119 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   `sour-arch`, findings 1, 2 and 5.
 - Replaced: the runner's launch of every test in every configuration of a push.
 
-**D203. Every world rebuilds its solver from its rows at a period, so a client's solver is within one period of the server's across a join, a resync and a region border; no patch for the colours Rapier leaks; criterion 3 read after a resync; the sleep-state rule and the claim policy's rules, which the game declares** (§8.2, §9.4, §16, §22, `lactose-physics-api`, `lactose-physics-rapier`, `lactose-predict`, `game-sim`, `docs/plans/milestone-4.md`)
+**D203. A pair of colliders is ordered by key and not by the arena's history, what stands first, by a patch of sixteen lines that stands on the owner's ruling; the solver colours a removed collider leaves are given back by the adapter; no rebuild at a period; criterion 3 held at the route's pace, as joined and after a resync, with a slow walk, a join pressed along a static and pushed crates owed at milestone 5; the sleep-state rule and the claim policy's rules, which the game declares** (§8.2, §9.4, §16, §22, `vendor/rapier3d-f64-0.36.0`, `lactose-physics-rapier`, `lactose-predict`, `game-sim`, `docs/plans/milestone-4.md`)
 - Why: D199 left the lever of the solver's history, the sleep-state rule and the claim policy to a
   planner's decision after `predict-claims`' spike, and built none of them unless the dynamic
-  capsule missed criterion 3's bound by its solver history. It does. The pinned Rapier keeps state
-  no row carries: the solver colours `NarrowPhase::remove_collider` leaves taken (A), the arena's
-  free places, handed out last freed first, which order a pair (B), and the broad phase's count of
-  its own steps (C). A full frame builds a client's solver fresh, regions bound before bodies, and
-  the server's holds the same things in the order its session brought them. A capsule joined at tick
-  1 counts 2 or 3 corrections in ten minutes on `walkers`' terrain. Joined past a border it counts
-  371 to 800, and resynced past one 323 to 395, in stretches of thousands of ticks with almost none
-  between.
-  - *The lever is a rebuild at a period, at the same tick on every end.* At every tick that
-    `PhysicsConfig`'s period divides, 300 by default and zero for never, the sync takes the path of
-    a world reloaded in place (§16): the setup's bytes restored, every due collision bound in
-    ascending region order, every body and joint created from its rows in ascending key order. It is
-    a function of the tick and the rows, so nothing is sent and nothing agreed, a re-simulation and
-    a replay repeat it, and it is inside the boundary on a path SOUR records at every load. It
-    returns A's masks, B's free places and C's count to the setup's together. With it the same runs
-    count 1 to 3. Periods of 60, 120, 600, 1,200 and 1,800 ticks each counted 1 at the one join they
-    were read at, and 300 is the figure every other run was read at. Rules out a rebuild at an
-    agreed tick after each join or resync, which every other client must join in by a message; a
-    rebuild on one end, which left 11 corrections on a second route; a rebuild at each region
-    change, each end at its own tick (D119).
-  - *A server does not rebuild for a join.* The rebuild ticks are the world's. A server's solver is
-    at most one period old at any join, a client's fresh one differs from it by what the server's
-    took in since, and the two are equal from the next rebuild tick: they differed on 280 to 700 of
-    the 36,000 ticks after a join, in the planner's runs of the spike's probe. A region newly bound
-    is two regions from the player, 32 s at the route's pace, against a period of 5 s.
-  - *A rebuild shows a game nothing.* A pair that touches across it reports no start and no stop, no
-    trigger fires again, `Teleported` is not written and no handle row leaves its entity. Warm
-    starts are dropped and every body is created awake, as at a load. `lactose-physics-api` is a
-    frozen facade and the lane's pull request calls the amendment out (§20).
-  - *No patch enters for A or B.* Neither reaches the capsule: 63 corrections against 63 with A
-    mended, 141 and 148 with both. The rebuild returns the masks every period, and a leaked colour
-    does nothing until about 127 of a body's 128 are taken. A's mend as both reviews place it is in
-    a file that holds `unsafe`, which §8.2 refuses, and B is a change of behaviour and no defect.
-    The owner reports A upstream. On the thrown sets the rebuild reads as the two mends do, 0.3 and
-    5.0 corrections a minute against 0.3 and 5.4.
-  - *Built in milestone 4, by lane `solver-rebuild`, nine runs, before `client-worlds`.* By D119's
-    figure a rebuild costs 0.2 to 0.33 ms at 300 to 500 bodies, on one tick in 300, and the spike
-    read 101 to 103 µs in its own scene. `net-32` reports its rebuild ticks apart. The floor of the
-    plan is 192 runs where it was 181, with two runs for `net-api-m4`, which builds D200's rule for
-    a step that pops several frames in both hooks.
-  - *Criterion 3 is read after a resync as well.* Each character is read again with a resync past a
-    border, once in `net-solo` and at three places of the route in `net-replay`, ten minutes each,
-    under the same bound. At milestone 4 a join creates its character, so the case is a resync's and
-    a reconnect's. Under the clock script the stall's window ends at the last input substituted for
-    the stall, and sixty frames after the stall's end at the latest. Every correction outside it
-    counts, reported by cause. `net-input`'s estimator is proved over the spike's pair of seeds and
-    twenty-four more, since four of those counted ten or more under the spike's own.
+  capsule missed criterion 3's bound by its solver history. It does. Joined or resynced once the
+  server's walk on `walkers`' terrain is under way, it counts up to 807 corrections in ten minutes,
+  and ten or more in 85 of 88 runs drawn unseen. The pinned Rapier orders a step's new pairs, and
+  the two colliders of each, by their places in its arenas. A place is a function of the order a
+  world met its bodies in, and a server's order and a joining client's differ. Which collider is
+  first decides the frame a contact's memory is kept in, so the two ends warm-start one contact
+  differently for as long as it lasts.
+  - *The lever is the pair's order, made a function of keys.* Sixteen changed lines in the broad
+    phase's update, a file that holds no `unsafe`, sort a step's new pairs by their colliders'
+    `user_data` and put the lower first in each. The adapter writes a collider's key there, with one
+    bit set for a collider the solver moves, so what stands is first in a pair and two movers go by
+    key. Standing is no `RigidBody` row, a region's mesh, or a fixed body. With the ground first a
+    contact is remembered in the ground's frame. The pinned version keeps a contact's memory while
+    its point moves under 2 cm in that frame, and a capsule at the route's 4 m/s moves 6.7 cm a
+    tick, so every tick starts cold on both ends and one correction leaves them within 1e-13.
+    Nothing is sent, agreed or done at a period.
+  - *It was read on a list drawn before its last build.* Trial `pair-order-spike` drew 136 runs of
+    ten minutes from one seed. The 88 on the terrain at the route's pace, as joined, resynced, under
+    loss, backwards and by other hops, count at most 7 and none ten or more, against at most 807
+    with nothing. Nothing at rest moves: 23 arrangements of stacks, walls and heaps stay at 0.000 mm
+    with none awake. The bytes are equal in both layouts and with one and four workers. No cost of a
+    step showed above the noise of a machine that was not quiet. Of 20,270 recorded rows 9,636 move,
+    in every physics stream and in the world streams of four tests.
+  - *The patch stands on the owner's ruling, and this entry is written for the answer yes.* §8.2
+    admits a patch for a defect of the pinned version: inside the boundary a route that breaks a
+    rule of that section, anywhere a defect that blocks a milestone criterion, never a feature. An
+    arena's place is a process-local index, §8.2 says such an index is never a semantic key, and
+    here one orders a result inside the boundary. Against that, §16 has until now accepted the
+    backend's dependence on its history as a property kept out of the comparison. Which of the two
+    this is, is the owner's to rule, and the plan's section 9 puts it. The entry merges with the
+    answer yes. On the answer no the lever is a rebuild that a world asks for, as its review left
+    it, set by `walkers`' session alone, and every stack at rest joins what is owed.
+  - *The colours are given back by the adapter, with no patch.* `NarrowPhase::remove_collider`
+    leaves the solver colours of a removed collider's pairs taken on the bodies it touched. Before
+    it removes a collider the adapter makes it a sensor and lets the narrow phase process that
+    change, which returns them. A thrown set joined at tick 3,001 counts 669 with the pairs ordered
+    alone and 2 with the colours returned as well. The sixteen lines are all the pair order's, and
+    with the sixteen main carries the patch is 32 of §8.2's fifty. A mend inside the library would
+    touch a file that holds `unsafe`, which §8.2 refuses, and none is made. The owner reports the
+    leak upstream.
+  - *No rebuild at a period.* This entry's first text rebuilt every world's solver from its rows
+    every 300 ticks. It fell to its review and to the trial. A rebuild is a cold start: it moves a
+    stack of ten at rest by 6.5 mm a period and fells a straight stack of fifteen inside a thousand
+    ticks. The two ends are not equal after it, since each rebuilds from its own rows. And it holds
+    neither a slow walk, 42 in a run with three runs of eight at ten or more, nor pushed crates, 30
+    with two of eight. `PhysicsConfig` gains no period, `lactose-physics-api` is not amended, and
+    the journal's header records none.
+  - *Criterion 3 is held at the route's pace, as joined and after a resync, and what the pair order
+    does not hold is said.* `net-solo` and `net-replay` read each character over `walkers`' terrain
+    at 4 m/s, as it joins and with a resync past a border, ten minutes each, fewer than ten. Where a
+    contact's memory outlives a tick the pair order leaves a difference a correction does not give
+    back, since a correction writes rows and not impulses. Three kinds stay above the bound, read in
+    eight runs each: a walk at 1 m/s, at most 26 with four runs at ten or more; a join pressed along
+    a static box, 50 with five; pushed crates, 132 with four. With nothing they read 1,065, 727 and
+    6,850. `net-replay` reads the walk at 1 m/s and records it, held to nothing. The milestone's
+    record states all three beside the criterion, and the verdict on the criterion is the owner's at
+    the exit. They are owed at milestone 5, by a row that carries the figures and the candidates.
+  - *Under the clock script only what the stall caused is set apart.* Inside the stall's window a
+    correction that a substituted input or a resync caused is counted apart. A mismatch counts
+    toward the bound wherever it falls, and each of the twenty-four seed pairs is held to fewer than
+    ten mismatches as well. `net-input` owes its estimator's proof over those pairs: three of the
+    trial's eight stalls counted 20 to 32 under the pair order, all within 400 ticks of the stall,
+    from a steering input the server held while it substituted for those the stall lost.
+  - *Two gaps of the form are known and owed.* A kinematic body does not stand, since a proxy is
+    kinematic on a client and dynamic on the server and the adapter is not told which a body is, so
+    a capsule on a kinematic platform is ordered by key. A body that changes between fixed and
+    dynamic keeps its pairs' order until they part. No world of milestone 4 meets either. Each is
+    stated in the adapter's README, held by a test of what happens today, and owed at milestone 5 in
+    the same row.
   - *The sleep-state rule: the server puts a claimed body back at the claim, and no activation state
-    travels.* Waking the body on both ends leaves 59.8 corrections a minute of 61.4, so sleep is the
-    size of the correction and not its count. The server taking the body out of its solver and
-    creating it again from its rows leaves 24.4, the claim and the release themselves. It is for a
-    body that touches no dynamic body. Built at milestone 5.
-  - *The claim policy is the game's, in `game-sim`.* A claim is written by a system at its input's
-    tick, in the server's world and the claimant's prediction world alike. A player claims what its
-    input spawns, or an unclaimed dynamic body that its input acts on in that tick and that touches
-    no other dynamic body. Of two asks in a tick the lower player key holds, and no claim overwrites
-    one. A refusal is told by the frame of its tick, which names the claimant. The release is the
-    server's alone: at rest, at a touch of an unclaimed dynamic body, at its player's leave, and
-    when the body leaves its claimant's relevance set. Built at milestone 5 with the first
-    interaction two players share; milestone 4 builds the mechanism alone.
-- Rules out: a solver-state baseline on the wire, 167 to 189 kB for fifty bodies; the server's
-  places sent with a full frame, which are process-local state and need an arena that inserts at a
-  named place; a wider tolerance, which is no lever for it (D124).
-- What would change it: a ten-minute traversal with the lever built that counts ten or more after a
-  join or a resync, and then the period, a pair ordered by key in the broad phase, and a baseline,
-  in that order; a rebuild tick over 1 ms at `net-32`'s median, or one that pushes a join's tick
-  past 16 ms, and then a longer period with the traversals read again; a pile at rest that does not
-  stand a cold start every period, or what waking it costs a server and its packer, read before
-  milestone 5's first scene that holds one; a body that loses about 126 touching colliders inside
-  one period, and then A's patch and §8.2's rule on a file that holds `unsafe`, which is the owner's
-  question; an estimator that cannot end a seed pair's window in sixty frames.
-- Driven by: D119, D124, D199; `predict-claims`' spike and its two reviews; the first review of
-  `net-facade`; decisions 5.4, 5.16 and 5.17 of `docs/plans/milestone-4.md`; the rows "Solver
-  history departure in the prediction world" and "A claimed body's sleep state".
+    travels.* It stands as `predict-claims`' spike read it on main's pair order. Waking the body on
+    both ends leaves 59.8 corrections a minute of 61.4, so sleep is the size of that correction and
+    not its count. The server taking the body out of its solver and creating it again from its rows
+    leaves 24.4, the claim and the release themselves. It is for a body that touches no dynamic
+    body. A put-back leaves no colour taken now. Under the pair order a claimed crate at rest sleeps
+    on both ends, in 60 of 60 looks; a rule that starts a claimed body's contacts cold never lets it
+    sleep, and none is taken. Built at milestone 5, and read again under the pair order first.
+  - *The claim policy is the game's, in `game-sim`.* A claim is written at its input's tick. A
+    player claims what its input spawns, or an unclaimed dynamic body that its input acts on in that
+    tick and that touches no other dynamic body. A client predicts its own claim by the same rule.
+    Two asks of one body in a tick are settled in the server's world alone, by a system of its own,
+    since an exclusive system that runs in a prediction world must be one of the engine's by name:
+    the asks are taken in ascending `PlayerId` from a start the tick rotates, the first holds, and
+    no claim overwrites one. A `PlayerId` and not a player's key, which is 128 bits a client
+    chooses. A refusal has no message, and no field names a body's claimant: a client learns from
+    its frame only whether it holds the body itself, and the loser drops its predicted claim at that
+    frame, one correction. The release is the server's alone: at rest, at a touch of an unclaimed
+    dynamic body, at its player's leave, and when the body leaves its claimant's relevance set. No
+    system has yet written a claim in a prediction world; the spike's claims are the server's. Built
+    at milestone 5 with the first interaction two players share, which proves a predicted claim
+    first. Milestone 4 builds the mechanism alone.
+- Rules out: a rebuild at a period, at an agreed tick, on one end or at each region change; contacts
+  started cold every tick for a claimed body, which holds the counts at 1, 1 and 10 and lets a
+  standing player slide 0.6 to 1.8 m in ten minutes, claimed stacks fall in 17 of 23 arrangements
+  and no claimed crate sleep; a solver-state baseline on the wire, 167 to 189 kB for fifty bodies; a
+  wider tolerance, which is no lever for it (D124); a mend of the pinned version in a file that
+  holds `unsafe`.
+- What would change it: the owner ruling that the pair's order is no defect, and then the rebuild as
+  a call of the backend's that a world asks for, zero by default; a ten-minute traversal at the
+  route's pace that counts ten or more with the lever built, which opens the decision again; a world
+  of milestone 4 that holds a kinematic platform, or changes a body between fixed and dynamic, on a
+  path a criterion reads, and then that gap is mended before the exit; a Rapier release that orders
+  its pairs by a caller's key or returns the colours, read at the bump as any patch is; an estimator
+  that cannot end a seed pair's window in sixty frames.
+- Driven by: D119, D124, D199, D200; `predict-claims`' spike and its two reviews; the review of this
+  entry's first text; trial `pair-order-spike`, four rounds, whose branch merges nothing; decisions
+  5.4, 5.16 and 5.17 of `docs/plans/milestone-4.md`; the rows "Solver history departure in the
+  prediction world" and "A claimed body's sleep state".
 - Replaced: D124's claim policy as `net`'s and D199's "a boundary crate or the game", by the game;
   the lever of the row "Solver history departure in the prediction world" as a solver-state
-  baseline, by the rebuild; D199's reading of criterion 3 from the join alone; D199's stall and the
-  sixty frames after it counted apart whole; D199's "built at milestone 5" for the solver's lever.
+  baseline, by the pair's order; D199's reading of criterion 3 from the join alone; D199's stall and
+  the sixty frames after it counted apart whole; D199's "built at milestone 5" for the solver's
+  lever; §16's "the pinned Rapier cannot" for the order of a pair, which the patch gives it.
