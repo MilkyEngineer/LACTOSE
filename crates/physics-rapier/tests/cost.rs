@@ -152,7 +152,8 @@ fn the_tail_of_a_small_scene_on_one_and_four_threads() {
 }
 
 /// Every step of crates that fall together and settle, on one solver thread: the first ones
-/// begin most of the pairs, which the vendored patch sorts (D203).
+/// begin most of the pairs, which the vendored patch sorts (D203). None may sleep, or most of
+/// the steps would be of a world at rest.
 #[test]
 #[ignore = "a measurement, in release"]
 fn each_step_of_a_falling_pile() {
@@ -164,7 +165,9 @@ fn each_step_of_a_falling_pile() {
             let [x, z, y] = [i % 12, i / 12 % 12, i / 144].map(f64::from);
             let shape = lactose_physics_api::Collider::new(Shape::cuboid(v(0.4, 0.4, 0.4)));
             let place = at(0.81 * x - 4.5, 0.45 + 0.81 * y, 0.81 * z - 4.5);
-            create(&mut *b, key(10 + u64::from(i)), Some(RigidBody::dynamic()), Some(shape), place);
+            let mut body = RigidBody::dynamic();
+            body.can_sleep = false;
+            create(&mut *b, key(10 + u64::from(i)), Some(body), Some(shape), place);
         }
         let mut each: Vec<_> = (1..=600)
             .map(|tick| {
