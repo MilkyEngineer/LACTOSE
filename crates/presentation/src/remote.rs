@@ -25,7 +25,8 @@ pub struct RemotePhase {
     pub key: StableKey,
     /// How the row's slot was sampled.
     pub status: SampleStatus,
-    /// The sample's phase, and what it is of; [`ReceivedPhase::NONE`] where it has none.
+    /// The sample's phase, and what it is of; [`ReceivedPhase::NONE`] where the slot held no
+    /// state.
     pub phase: ReceivedPhase,
 }
 

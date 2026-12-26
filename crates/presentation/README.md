@@ -415,8 +415,9 @@ in the older and the newer snapshot.
 received, some ticks ahead of the time the row's root is sampled at, so a character's root and
 its pose are taken from one sample.
 
-- The rule holds for a row whose key has a sample in `RemotePhases` with the status
-  `Interpolated` and a phase other than `ReceivedPhase::NONE`. The row is posed from a copy of
+- The rule holds for a row whose key has a sample in `RemotePhases` that is not `Missing`:
+  `Interpolated`, and `Held` too, whose root stands at the state it is held at, before the first
+  state after a spawn, around a teleport or past the newest. The row is posed from a copy of
   the newer snapshot's `AnimState` in which the `u32` at the offset `of` and the `u32` at the
   offset `phase` are the sample's. So the state shown is the one the sample names, at the
   sample's phase, wherever the newest row stands and at every fraction. There is no return to
@@ -424,9 +425,9 @@ its pose are taken from one sample.
 - Where the sample's `of` is the row's own `u32` there, the copy is the row but for its phase,
   and its blend is drawn as the row's. Where it is not, no blend is drawn: the outgoing state,
   its phase and its weight belong to the state the row is in.
-- Every other row is posed by the rule before this one: a row sampled `Held` or `Missing`, a
-  sample with no phase, a row with no sample, and every row where `pose` is given `None`, as it
-  is for a world with no remote view and for the prediction world.
+- Every other row is posed by the rule before this one: a row sampled `Missing`, a row with no
+  sample, and every row where `pose` is given `None`, as it is for a world with no remote view
+  and for the prediction world.
 - The offsets are the caller's, from the wire's form, and this crate holds no value for them. An
   offset that ends outside an `AnimState`, or a pair that is not of two of its words, is a
   caller's defect and may panic. The sample's own values never do: each is valid in its word,
@@ -441,10 +442,18 @@ its pose are taken from one sample.
   - Part of each blend is not drawn. The row is 2 to 6 ticks ahead of the sample, so its blend
     is drawn only until the row's own ends: of the 68 frames at a time the server's character
     blends, 48 to 63 draw none.
-- `ReceivedPhase::NONE` is both words zero, which is also the honest phase of a character in
-  state 0, with no blend, exactly at its start: such a frame is posed by the snapshots, as a
-  sample with no phase is. A playing clip passes that phase within a tick; a character that
-  stands there, in a state of speed zero, is shown as its newest row has it.
+- A transition from a state to itself, of which the walker's machine has none, leaves the word at
+  `of` as it was: the state is its own outgoing state in the blend of a restart, and with no
+  blend too. So the buffer takes the two entries for one, and the phase runs forward through the
+  rest of the clip and into the new entry within the gap between two received states; and the
+  newest row's blend is drawn before the sample has reached the restart. A machine with restarts
+  must cure both, with a word at `of` that tells one entry of a state from the next.
+- `RemotePhases` says that the form has a phase, so a sample of `ReceivedPhase::NONE`, both words
+  zero, is taken as what it is in such a form: state 0, with no blend, at its start. So a
+  character that stands there is posed there until its sample leaves. The cost: an entity that
+  gains its `AnimState` after its first received state, whose states before that say `NONE`,
+  shows the start of state 0 for one gap, until the sampled time reaches the first state that has
+  one.
 
 **The pose's bound.** The test holds a palette entry in `f32` within `(8 d + 32) 2^-24` of the
 same rule evaluated in `f64` on each of the turn's nine entries, `d` the skeleton's depth (the
@@ -548,6 +557,8 @@ The tests are the module `pose/remote.rs` and a case of `cost.rs`.
 |---|---|
 | A remote character in the state and at the phase its sample names | `a_remote_walkers_round_is_posed_in_the_state_and_at_the_phase_its_sample_names`: a walker of the session's script and machine, its `AnimState` at each tick from a `Server` world; a `Client` world told of it every 4 ticks, from each of the four ticks the telling can begin on, by the staged row and by a state pushed to the buffer with the phase read at the offsets the registry gives; 768 frames at 144 Hz sampled 6 ticks behind. Every frame is sampled `Interpolated`, is held to the `f64` reference in the state the character was last told in at the sampled time and at the sample's phase, with the row's blend where the two are of one state, and is not what the snapshots alone would show; in one state the phase never goes back; and the states are shown in the order walk, idle, wave, idle, walk |
 | The two remainders, counted | The same test, for each beginning of the telling, over the 720 frames of the round: those whose phase stands, those at a time the server's character blends which draw none, and those that draw one |
-| Every other row is posed by the snapshots, bit for bit | `a_row_no_interpolated_phase_is_sampled_for_is_posed_by_the_snapshots`: rows whose phase the pair interpolates, posed with the samples and without, at four fractions: one with no slot, one sampled with no phase, one held at its newest state, one held before a teleport, one whose slot was released and one whose slot never had a state are the same bits, and one sampled with a phase beside them is not and does not move with the fraction; remote rows that are no characters are passed over; a frame with no remote view lends no phase and poses every row by the snapshots |
+| Every other row is posed by the snapshots, bit for bit | `a_row_with_no_sampled_state_is_posed_by_the_snapshots_and_every_other_by_its_sample`: rows whose phase the pair interpolates, posed with the samples and without, at four fractions: one with no slot, one whose slot was released and one whose slot never had a state are the same bits; beside them one sampled between two states, one held at its newest state, one held before a teleport and one whose words are both zero are not, and are the reference's at the sample; remote rows that are no characters are passed over; a frame with no remote view lends no phase and poses every row by the snapshots |
+| A held character's pose and root are of one tick | `a_held_character_is_posed_at_the_tick_its_root_is_drawn_at`: a walking character first told at tick 40 and teleported at 62, between two states, shown at 144 Hz from six ticks before the first: its root placed at `x` equal to the tick, each frame's phase is the walk's at the tick the root is drawn at, held in 24 frames, in 14 of them with a newer state staged, and it never goes back |
+| Standing at the start of state 0 | `a_character_that_stands_at_the_start_of_state_0_leaves_it_when_its_sample_does`: a state 0 whose speed is a parameter, zero and then one: posed at its start for as long as the sample is, 5 frames of them with a newest state that has left, and then onward and never back |
 | The clips a sampled row needs | `a_sampled_row_needs_the_clips_of_what_it_shows`: over a rig with no idle clip, the row left out is the one whose sample idles or whose drawn blend comes from the idle, not the one whose newest state does; a sample that names no state is posed at rest |
 | Cost (steering) | `cost.rs`, `pose_of_5k_remote_walkers`, ignored, run by hand in release: 5,000 remote walkers, each at a tick of its walk so that none blends either way, 200 frames, each posed by the snapshots and by the samples in alternating order, on one frame worker and on four. On an M1 under other load, three runs, load averages 23 to 28 over one minute: one worker 11.4 to 12.5 ms median by either, the samples 21 to 34 µs more within a frame; four workers 3.7 to 3.8 ms by either, the samples 42 to 45 µs more |

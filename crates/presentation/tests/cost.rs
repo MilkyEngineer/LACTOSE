@@ -314,7 +314,7 @@ fn pose_of_5k_remote_walkers() {
             assert!(told(8).in_state(WALK) && told(8).blend().is_none());
             let slot = client.remote(key(u64::from(n) + 1), WALKER, told(0));
             for ago in [8, 4, 0] {
-                client.push(slot, 20 - ago, received(&told(ago)), false);
+                client.push(slot, 20 - ago, received(&told(ago)), None);
             }
         }
         client.world.advance(2);

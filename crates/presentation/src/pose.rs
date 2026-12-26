@@ -235,8 +235,9 @@ impl Poses {
     /// slice of the palettes, and the call returns once all have.
     ///
     /// `remote` is given for a client's replicated world whose wire form has a phase: a row
-    /// sampled as interpolated is then posed in the state its sample names, at the sample's
-    /// phase, whatever the fraction. `None` poses every row by the snapshots alone.
+    /// whose slot held a state, interpolated or held, is then posed in the state its sample
+    /// names, at the sample's phase, whatever the fraction. `None` poses every row by the
+    /// snapshots alone.
     pub fn pose(
         &mut self,
         ctx: &mut JobContext<'_>,
@@ -255,9 +256,9 @@ impl Poses {
         let mut samples = remote.iter().flat_map(|remote| remote.samples).peekable();
         for (key, row) in newer.rows::<AnimState>() {
             while samples.next_if(|sample| sample.key < key).is_some() {}
-            let sample = samples.next_if(|sample| sample.key == key).filter(|sample| {
-                sample.status == SampleStatus::Interpolated && sample.phase != ReceivedPhase::NONE
-            });
+            let sample = samples
+                .next_if(|sample| sample.key == key)
+                .filter(|sample| sample.status != SampleStatus::Missing);
             let (Some(rig), Some(mesh)) =
                 (newer.get::<AnimRig>(key), newer.get::<MeshInstance>(key))
             else {

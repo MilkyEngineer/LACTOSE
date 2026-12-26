@@ -669,8 +669,8 @@ never leaves loops forever.
 - A remote character's transform is not in the snapshot (section 5.3): presentation samples
   it from the interpolation buffer. Its `AnimRig` and `AnimState` are in the replicated
   world's snapshot as the last staged frame left them (`crates/present-api/README.md`, "The
-  snapshot"); a phase interpolated between frames is the interpolation buffer's,
-  `lactose-net-host`'s deferred item. No character has bone rows on
+  snapshot"); the phase between two received states is the interpolation buffer's sample, and
+  `lactose-presentation` poses the character by it (D204). No character has bone rows on
   a client ("Prediction and replication" above): a remote character's render skeleton
   follows its state, and a ragdoll on a client, a remote character's or the local player's
   limp one (whose predicted `SimPose` is empty), is presentation's blend from the last
