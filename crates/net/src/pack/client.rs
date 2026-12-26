@@ -482,7 +482,12 @@ impl Client {
             }
             out.push(PackerOutput::Datagram { to: self.connection, bytes });
             shared.counters.fragments += 1;
-            let rate = shared.config.budget.packets_per_second;
+            let hurried = self.frames.in_place().is_some_and(|frame| self.channel.begun(frame));
+            let rate = if hurried {
+                shared.config.join.packets_per_second
+            } else {
+                shared.config.budget.packets_per_second
+            };
             self.next_fragment = Some(self.next_fragment.unwrap_or(now) + interval(rate));
         }
         self.next_fragment = self.next_fragment.max(Some(now));

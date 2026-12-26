@@ -5,17 +5,23 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use lactose_core::{StableKey, Tick};
 use lactose_ecs::RegionId;
 use lactose_net_api::RegionRelevance;
 use lactose_net_host::message::{EndReason, JoinAccepted, MessageSequence};
+use lactose_net_host::wire::{FRAGMENT_PAYLOAD_BYTES, UNREPORTED_STALL_SECONDS};
 use lactose_sim::TimeScale;
 
 use super::client::{Client, Held, HeldBack};
-use super::{CUT_RETRY_TICKS, CutId, PackerOutput, Shared, entries, tick_after};
+use super::{
+    CUT_RETRY_TICKS, CutId, PackerOutput, RESYNC_SPACING_TICKS, Shared, entries, tick_after,
+};
 use crate::wire::{FullFrame, ServerMessage};
+
+/// How long a place is held without progress.
+const STALL: Duration = Duration::from_secs(UNREPORTED_STALL_SECONDS);
 
 /// A full frame a connection wants and has no place for.
 struct Want {
@@ -35,7 +41,13 @@ enum Stage {
     /// The frame is cut and lacks documents.
     Cut(Cut),
     /// The frame is queued.
-    Queued { message: MessageSequence },
+    Queued {
+        message: MessageSequence,
+        fragments: u32,
+        /// When the place is given back whatever the client reports, from the first
+        /// [`pack`](super::Packer::pack) after the queueing.
+        until: Option<Instant>,
+    },
 }
 
 struct Cut {
@@ -68,8 +80,13 @@ pub(super) struct Frames {
     stale: bool,
     /// Whether the connection was queued its `JoinAccepted`.
     accepted: bool,
+    /// The count of gathered frames at the last cut of a frame the client asked for.
+    pub(super) last_asked: Option<u64>,
     /// What waits behind a frame that is cut and not queued.
     behind: Option<Vec<Held>>,
+    /// When the place last made progress before its frame was queued; `None` until the
+    /// next `pack`, for what an input has moved since the last.
+    progress: Option<Instant>,
 }
 
 impl Frames {
@@ -174,7 +191,9 @@ impl Frames {
         if self.want.is_some() || matches!(self.stage, Some(Stage::Asked { .. } | Stage::Cut(_))) {
             return;
         }
-        self.want = Some(Want { asked: true, order: Some(shared.next_order()), from: 0 });
+        let from = self.last_asked.map_or(0, |cut| cut + u64::from(RESYNC_SPACING_TICKS));
+        let order = (shared.frames >= from).then(|| shared.next_order());
+        self.want = Some(Want { asked: true, order, from });
     }
 
     /// Has a want that waited for its time ask, once that has come.
@@ -219,6 +238,35 @@ impl Frames {
         let from = shared.frames + u64::from(CUT_RETRY_TICKS);
         self.want = Some(Want { asked: self.asked, order: None, from });
     }
+
+    /// What a place that makes no progress, or none fast enough, comes to at `now`. `false`
+    /// ends the connection: the server could not make the frame.
+    fn keeps_place(&mut self, now: Instant, shared: &mut Shared) -> bool {
+        match &mut self.stage {
+            None => {}
+            Some(Stage::Asked { .. } | Stage::Cut(_)) => {
+                let progress = *self.progress.get_or_insert(now);
+                return now.saturating_duration_since(progress) < STALL;
+            }
+            Some(Stage::Queued { fragments, until, .. }) => {
+                let rate = u32::from(shared.config.join.packets_per_second.max(1));
+                let sent = Duration::from_secs(1) * *fragments / rate;
+                if now >= *until.get_or_insert(now + STALL + 3 * sent) {
+                    self.stage = None;
+                    shared.counters.places_outlasted += 1;
+                }
+            }
+        }
+        true
+    }
+
+    /// The instant [`keeps_place`](Self::keeps_place) next has something to say.
+    pub(super) fn place_due(&self) -> Option<Instant> {
+        match self.stage.as_ref()? {
+            Stage::Asked { .. } | Stage::Cut(_) => self.progress.map(|progress| progress + STALL),
+            Stage::Queued { until, .. } => *until,
+        }
+    }
 }
 
 impl Client {
@@ -229,10 +277,11 @@ impl Client {
     }
 
     /// Takes the place the connection was given.
-    pub(super) fn take_place(&mut self, shared: &mut Shared) {
+    pub(super) fn take_place(&mut self, shared: &mut Shared, now: Instant) {
         let want = self.frames.want.take().expect("a place is given to one that wants it");
         self.frames.asked = want.asked;
         self.ask_frame(shared);
+        self.frames.progress = Some(now);
     }
 
     /// Asks for the cut of the present frame: of every region the client wants, the
@@ -246,12 +295,14 @@ impl Client {
         self.asked.clear();
         let request = shared.request(self.connection, regions.clone(), true);
         self.frames.stage = Some(Stage::Asked { request, regions });
+        self.frames.progress = None;
     }
 
     /// Decides at `now` what the connection's place comes to, and asks again for a frame
     /// whose cut is void.
     pub(super) fn keep_place(&mut self, shared: &mut Shared, now: Instant) {
         if self.stalled(now) {
+            shared.counters.stalled += u64::from(self.frames.has_place());
             self.end(EndReason::Protocol);
             return;
         }
@@ -270,6 +321,10 @@ impl Client {
                 }
             }
         }
+        if !self.frames.keeps_place(now, shared) {
+            shared.counters.stalled += 1;
+            self.end(EndReason::JoinEnded);
+        }
     }
 
     /// The answer to the request of a full frame's cut.
@@ -286,6 +341,7 @@ impl Client {
             return;
         };
         let mut regions = std::mem::take(regions);
+        self.frames.progress = None;
         let own = self.home.expect("only a frame that can be cut is asked for");
         let current = shared.mirror.tick == Some(tick);
         if current {
@@ -378,6 +434,9 @@ impl Client {
         let behind = frames.behind.get_or_insert(first);
         behind.retain(|held| tick_after(held.stamp, tick));
         (frames.cut, frames.stale) = (true, false);
+        if frames.asked {
+            frames.last_asked = Some(shared.frames);
+        }
         frames.stage = Some(Stage::Cut(Cut {
             request,
             tick,
@@ -401,6 +460,7 @@ impl Client {
         }
         cut.documents.insert(document.region, document);
         let whole = cut.awaited.is_empty();
+        self.frames.progress = None;
         if whole {
             self.queue_frame(shared);
         }
@@ -434,11 +494,12 @@ impl Client {
             let accepted = shared.encode(&ServerMessage::Accepted(accepted));
             self.send(accepted.expect("a message of a few bytes"));
         }
+        let fragments = bytes.len().div_ceil(FRAGMENT_PAYLOAD_BYTES) as u32;
         let Some(message) = self.send(bytes) else { return };
         shared.counters.full_frames += 1;
         let frames = &mut self.frames;
         frames.accepted = true;
-        frames.stage = Some(Stage::Queued { message });
+        frames.stage = Some(Stage::Queued { message, fragments, until: None });
         self.release_held(shared, &regions, tick);
     }
 

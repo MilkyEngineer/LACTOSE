@@ -655,7 +655,7 @@ impl Packer {
             client.keep_place(shared, now);
         }
         self.take_back_places();
-        self.give_places();
+        self.give_places(now);
         let (shared, clients) = self.split();
         for client in clients {
             if let Some(bytes) = client.state(shared, now) {
@@ -686,12 +686,17 @@ impl Packer {
         if !shared.requests.is_empty() || !shared.changes.is_empty() {
             return Some(now);
         }
+        let is_free = self.places.len() < shared.config.join.clients;
         let due = |client: &Client| {
             let granted = || client.frames.asking().is_some() && client.can_be_cut(shared);
-            if client.end.is_some() || client.frames.is_void() || granted() {
+            if client.end.is_some() || client.frames.is_void() || is_free && granted() {
                 return Some(now);
             }
-            let due = [client.state_due(shared, now), client.fragment_due(now)];
+            let due = [
+                client.state_due(shared, now),
+                client.fragment_due(now),
+                client.frames.place_due(),
+            ];
             due.into_iter().flatten().min()
         };
         self.connections
@@ -877,16 +882,16 @@ impl Packer {
         });
     }
 
-    /// Gives a place to each that asks, in the order of asking.
-    fn give_places(&mut self) {
-        loop {
+    /// Gives the free places to those that ask, in the order of asking.
+    fn give_places(&mut self, now: Instant) {
+        while self.places.len() < self.shared.config.join.clients {
             let (shared, clients) = self.split();
             let first = clients
                 .filter(|client| client.can_be_cut(shared))
                 .filter_map(|client| Some((client.frames.asking()?, client)))
                 .min_by_key(|&(order, _)| order);
             let Some((_, client)) = first else { return };
-            client.take_place(shared);
+            client.take_place(shared, now);
             let connection = client.connection;
             self.places.push(connection);
         }

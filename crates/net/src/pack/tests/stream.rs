@@ -480,7 +480,7 @@ fn state_datagrams_never_pass_the_bytes_a_second_of_the_budget() {
 #[test]
 fn a_pump_of_one_connection_is_never_more_than_its_limit() {
     let mut hand = Hand::new(&[R1]);
-    hand.packer.shared.config.budget.packets_per_second = 60_000;
+    hand.packer.shared.config.join.packets_per_second = 60_000;
     hand.tables.insert(R1, 370 * 40);
     hand.spawn(key(OWN), R1, &[count(1)]);
     hand.step();

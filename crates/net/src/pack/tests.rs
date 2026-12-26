@@ -19,6 +19,8 @@ mod cuts;
 #[cfg_attr(miri, allow(dead_code, reason = "the server end's tests use a part of it"))]
 pub(crate) mod hand;
 #[cfg(not(miri))]
+mod joins;
+#[cfg(not(miri))]
 #[path = "../../../net-host/tests/common/mod.rs"]
 #[allow(
     unused_imports,

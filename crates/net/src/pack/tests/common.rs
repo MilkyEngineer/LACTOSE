@@ -468,6 +468,9 @@ impl Replication {
         else {
             return;
         };
+        if !self.spaced {
+            client.frames.last_asked = None;
+        }
         if self.acks_lost {
             // The model sends all it owes in every packet, and its tests with no
             // acknowledgement count on what was lost being sent again; the packer waits
