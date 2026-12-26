@@ -282,7 +282,11 @@ impl Client {
                     && !self.asked.values().any(|asked| asked.contains(region))
             })
             .collect();
-        self.ask(shared, missing);
+        // Asked for without room, a region's document is made, dropped and made again a second
+        // later, each time with an `Irrelevant` that takes a little more of the room.
+        if self.channel.room() >= 2 * MAX_FRAGMENTS_PER_MESSAGE {
+            self.ask(shared, missing);
+        }
     }
 
     /// Asks for the documents of regions that enter.
@@ -361,6 +365,9 @@ impl Client {
             Ok(bytes) if self.has_room(&bytes) => {
                 self.send(bytes);
                 for (_, bytes) in shared.kept.after(region, stamp) {
+                    if !self.interest.regions.contains(region) {
+                        break;
+                    }
                     self.region_changed(shared, region, stamp, bytes);
                 }
             }
@@ -385,7 +392,8 @@ impl Client {
     }
 
     /// Sends a change of a region whose document is queued. `bytes` is `None` for one that
-    /// fits no message.
+    /// fits no message. One of a single fragment has the room kept for it: the region leaves
+    /// by a message as large.
     pub(super) fn region_changed(
         &mut self,
         shared: &mut Shared,
@@ -394,7 +402,7 @@ impl Client {
         bytes: Option<Arc<[u8]>>,
     ) {
         match bytes {
-            Some(bytes) if self.has_room(&bytes) => {
+            Some(bytes) if bytes.len() <= FRAGMENT_PAYLOAD_BYTES || self.has_room(&bytes) => {
                 self.send(bytes);
             }
             _ => self.region_unfit(shared, region, stamp),
@@ -418,8 +426,12 @@ impl Client {
     // ---- What the client sends ----
 
     /// A `ClientReady`: a region that opens has its residents enter, and each entity of its
-    /// set of departures is sent what became of it.
+    /// set of departures is sent what became of it. One for a region whose document is not
+    /// queued is a guess: the client was told of no such stamp.
     pub(super) fn ready(&mut self, shared: &mut Shared, ready: ClientReady) {
+        if self.frames.holds_back() || self.entering.contains_key(&ready.region) {
+            return;
+        }
         match self.interest.regions.acknowledge(ready) {
             ReadyOutcome::Ignored => return,
             ReadyOutcome::Readied => {}

@@ -1,8 +1,11 @@
 //! What does not fit, and what becomes of it.
 
-use lactose_core::StableKey;
-use lactose_ecs::RegionId;
+use std::time::Duration;
+
+use lactose_core::{StableKey, Tick};
+use lactose_ecs::{RegionId, RegionMode};
 use lactose_net_api::{RegionChange, TombstoneCause};
+use lactose_net_host::interest::SendBudget;
 use lactose_net_host::message::EndReason;
 use lactose_net_host::transport::ConnectionId;
 use lactose_net_host::wire::MAX_ENTITIES_PER_CLIENT;
@@ -143,7 +146,7 @@ fn a_region_whose_message_does_not_fit_leaves_and_is_asked_for_again_later() {
     hand.tables.clear();
     hand.steps(CUT_RETRY_TICKS + 5);
     assert!(hand.interest(connection).regions.is_ready(R2));
-    let (stamp, change) = (lactose_core::Tick(hand.tick), RegionChange::Assets(table(5, OVER)));
+    let (stamp, change) = (Tick(hand.tick), RegionChange::Assets(table(5, OVER)));
     hand.packer.handle(PackerInput::Region { stamp, region: R2, change });
     assert!(hand.interest(connection).regions.get(R2).is_none());
     assert_eq!(hand.counters().too_large, asked.len() as u64 + 1);
@@ -154,6 +157,108 @@ fn a_region_whose_message_does_not_fit_leaves_and_is_asked_for_again_later() {
     assert!(hand.requests[0].0 >= from + CUT_RETRY_TICKS);
     assert!(hand.interest(connection).regions.is_ready(R2));
     assert_eq!(hand.peer(connection).ended, None);
+}
+
+/// Documents of most of a message each, for a client that reports at its own pace: thirty
+/// fragments a second, as the default budget sends them, and one every five seconds.
+#[test]
+fn a_client_whose_reports_come_late_keeps_its_own_region_and_its_connection() {
+    for (entering, every, seconds) in [(4, 33, 100), (8, 5000, 100)] {
+        let regions: Vec<RegionId> = (1..=1 + entering).map(RegionId).collect();
+        let mut hand = session(&[R1]);
+        let budget = SendBudget::default();
+        hand.packer.shared.config.budget = budget;
+        hand.packer.shared.config.policy.radius = 16;
+        let connection = hand.admit(1, key(OWN));
+        hand.steps(6);
+        hand.requests.clear();
+        for &region in &regions[1..] {
+            hand.tables.insert(region, 60_000);
+        }
+        hand.peer(connection).dribble = Some(Duration::from_millis(every));
+        hand.packer.shared.config.atlas = row(&regions);
+        for second in 0..seconds {
+            hand.steps(60);
+            // Of the player's own region: one fragment.
+            let modes = [RegionMode::Frozen, RegionMode::Simulated];
+            let change = RegionChange::Mode(modes[second % 2]);
+            let stamp = Tick(hand.tick);
+            hand.packer.handle(PackerInput::Region { stamp, region: R1, change });
+            assert_eq!(hand.peer(connection).ended, None, "after {second} s");
+            assert!(hand.interest(connection).regions.is_ready(R1), "after {second} s");
+        }
+        // Each asked for once, and again only once it had the room.
+        let asked: usize = hand.requests.iter().map(|(_, request)| request.regions.len()).sum();
+        assert!(asked <= 2 * entering as usize, "{asked} documents");
+    }
+}
+
+/// What a region's message leaves room for: the frame that a client asks for behind it.
+#[test]
+fn a_region_is_not_queued_unless_a_message_of_any_length_fits_behind_it() {
+    let regions = [R1, R2, R3, R4, RegionId(5), RegionId(6)];
+    let mut hand = session(&[R1]);
+    let connection = hand.admit(1, key(OWN));
+    hand.steps(4);
+    for region in &regions[1..] {
+        hand.tables.insert(*region, 60_000);
+    }
+    hand.peer(connection).silent = true;
+    hand.packer.shared.config.atlas = row(&regions);
+    hand.step();
+    // 805 fragments each of 3,515. The fourth fits, and nothing behind it would.
+    assert_eq!(hand.counters().too_large, 2);
+    assert_eq!(hand.interest(connection).regions.len(), 4);
+    // The player's own region alone, in the end, and it fits behind the three.
+    hand.tables.insert(R1, 60_000);
+    hand.ask(connection);
+    hand.steps(6);
+    assert_eq!(cuts(&hand).last(), Some(&vec![R1]));
+    assert_eq!((hand.counters().full_frames, hand.peer(connection).ended), (2, None));
+}
+
+#[test]
+fn nothing_follows_a_region_that_left_by_a_change_that_waited_for_its_document() {
+    let mut hand = session(&[R1]);
+    let connection = hand.admit(1, key(OWN));
+    hand.steps(4);
+    hand.documents = false;
+    hand.packer.shared.config.atlas = row(&[R1, R2]);
+    hand.step();
+    let (cut, request) = hand.requests.pop().expect("asked for");
+    let stamp = Tick(cut + 1);
+    for change in [RegionChange::Assets(table(5, OVER)), RegionChange::Mode(RegionMode::Frozen)] {
+        hand.packer.handle(PackerInput::Region { stamp, region: R2, change });
+    }
+    hand.step();
+    hand.hand_over(request.id, R2, cut);
+    hand.steps(3);
+    let changes = hand.peer(connection).changes(R2);
+    assert!(
+        matches!(changes[..], [RegionChange::Relevant(_), RegionChange::Irrelevant]),
+        "{} changes",
+        changes.len()
+    );
+}
+
+/// The player's own region is the one no frame goes without, from when it is that.
+#[test]
+fn a_region_left_out_that_becomes_the_players_own_is_asked_for_at_once() {
+    let mut hand = session(&[R1, R2, R3]);
+    hand.documents = false;
+    let connection = hand.admit(1, key(OWN));
+    hand.step();
+    let (_, first) = hand.requests[0].clone();
+    hand.packer.handle(PackerInput::Refused { request: first.id, region: R2 });
+    hand.step();
+    let (_, second) = hand.requests[1].clone();
+    hand.move_to(key(OWN), R2);
+    hand.step();
+    hand.documents = true;
+    hand.packer.handle(PackerInput::Refused { request: second.id, region: R3 });
+    hand.steps(3);
+    assert_eq!(cuts(&hand), [vec![R1, R2, R3], vec![R1, R3], vec![R1, R2]]);
+    assert_eq!(hand.peer(connection).frames().len(), 1);
 }
 
 #[test]

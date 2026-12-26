@@ -257,6 +257,42 @@ fn no_state_datagram_of_a_full_frames_tick_leaves_before_it_or_after() {
     assert_eq!(frames.last().map(|(_, frame)| frame.tick.0), Some(cut));
 }
 
+/// A server's frame that runs no step packs twice at one tick, and the request arrives
+/// between the two. A gather's frame has answered the client on the way, so it awaits none.
+#[test]
+fn a_frame_asked_for_after_a_ticks_datagram_left_is_of_a_later_tick() {
+    let mut hand = session(2, 1);
+    let connection = hand.admit(1, key(1));
+    hand.regather();
+    hand.steps(4);
+    hand.requests.clear();
+    hand.gather();
+    hand.pack_at(hand.now());
+    let state = |hand: &mut Hand| hand.peer(connection).states.last().expect("sent").header.tick.0;
+    assert_eq!(state(&mut hand), hand.tick);
+    let frames = hand.peer(connection).frames().len();
+    hand.ask(connection);
+    let again = hand.now() + Duration::from_millis(2);
+    hand.pack_at(again);
+    assert!(asked(&hand).is_empty());
+    assert_eq!(hand.packer.due(), None, "nothing until the next frame");
+    assert_eq!(hand.packer.waiting(), [connection]);
+    // One that asks later and was sent nothing of the tick goes by it.
+    let other = hand.admit(2, key(2));
+    assert_eq!(hand.packer.due(), Some(again));
+    hand.documents = false;
+    hand.pack_at(again);
+    assert_eq!((hand.packer.joining(), hand.packer.waiting()), (vec![other], vec![connection]));
+    let (tick, request) = hand.requests[0].clone();
+    hand.documents = true;
+    hand.hand_over(request.id, R1, tick);
+    hand.steps(6);
+    let last = hand.peer(connection).frames().last().expect("asked for").1.tick.0;
+    assert_eq!(hand.peer(connection).frames().len(), frames + 1);
+    assert!(last > tick, "a frame of {last} behind a datagram of {tick}");
+    assert_eq!(asked_of(&hand, connection), [last]);
+}
+
 #[test]
 fn a_gathers_frame_answers_a_request_that_waits_at_once_and_uncounted() {
     let mut hand = session(1, 4);

@@ -58,6 +58,8 @@ struct Cut {
     frame: Option<FullFrame>,
     awaited: BTreeSet<RegionId>,
     documents: BTreeMap<RegionId, Arc<RegionRelevance>>,
+    /// The regions whose documents cannot be made.
+    refused: BTreeSet<RegionId>,
     void: Option<Void>,
 }
 
@@ -284,6 +286,13 @@ impl Client {
         self.home.is_some() && (self.frames.accepted || self.is_home(shared))
     }
 
+    /// Whether its cut may be asked for now: the answer names the tick of the gathered frame
+    /// given last, and a client that was sent something of that tick and awaits no frame
+    /// would be handed one no newer than what it staged.
+    pub(super) fn may_be_asked_for(&self, shared: &Shared) -> bool {
+        self.can_be_cut(shared) && !self.stream.has_told(shared.frames)
+    }
+
     /// Takes the place the connection was given.
     pub(super) fn take_place(&mut self, shared: &mut Shared, now: Instant) {
         let want = self.frames.want.take().expect("a place is given to one that wants it");
@@ -318,9 +327,13 @@ impl Client {
             self.end(EndReason::Protocol);
             return;
         }
-        let void = match &self.frames.stage {
-            Some(Stage::Cut(cut)) => cut.void,
-            _ => None,
+        // The one region no frame goes without, if this cut is what lacks it and not one before,
+        // when it was not the player's own.
+        let (void, lacks_own) = match &self.frames.stage {
+            Some(Stage::Cut(cut)) => {
+                (cut.void, self.home.is_some_and(|own| cut.refused.contains(&own)))
+            }
+            _ => (None, false),
         };
         match void {
             None => {}
@@ -335,8 +348,7 @@ impl Client {
                 }
             }
             Some(Void::LeftOut) => {
-                // The one region no frame goes without.
-                if self.home.is_some_and(|own| self.frames.left_out.remove(&own)) {
+                if lacks_own {
                     self.frames.give_way(shared);
                 } else {
                     self.frames.recuts += 1;
@@ -466,6 +478,7 @@ impl Client {
             frame: Some(frame),
             awaited: regions.into_iter().collect(),
             documents: BTreeMap::new(),
+            refused: BTreeSet::new(),
             void: None,
         }));
     }
@@ -498,6 +511,7 @@ impl Client {
         if cut.void == Some(Void::Regathered) || !cut.awaited.remove(&region) {
             return false;
         }
+        cut.refused.insert(region);
         cut.void = Some(Void::LeftOut);
         self.frames.progress = None;
         self.leave_out(shared, region);

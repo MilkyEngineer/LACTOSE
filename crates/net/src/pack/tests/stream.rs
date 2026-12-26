@@ -10,13 +10,14 @@ use lactose_net_host::interest::SendBudget;
 use lactose_net_host::packet::{AckField, EntityHandle, PacketSequence};
 use lactose_net_host::transport::ConnectionId;
 use lactose_net_host::wire::{
-    CLOSE_REPEATS, DATAGRAM_STATE, STATE_FIXED_BYTES_MAX, SUBSTITUTED_WINDOW_TICKS,
+    CLOSE_REPEATS, DATAGRAM_STATE, MAX_ENTITIES_PER_CLIENT, STATE_FIXED_BYTES_MAX,
+    SUBSTITUTED_WINDOW_TICKS,
 };
 use lactose_reflect::Reflect;
 
 use super::hand::*;
 use super::model::Rng;
-use crate::pack::{MAX_SENT_PER_PUMP, PackerInput};
+use crate::pack::{MAX_SENT_PER_PUMP, PackerInput, RESYNC_SPACING_TICKS};
 use crate::wire::{StateDatagram, WireValue};
 
 const OWN: u64 = 1;
@@ -37,6 +38,35 @@ fn naming(hand: &mut Hand, connection: ConnectionId, from: usize, owed: u32) -> 
     let states = &hand.peer(connection).states[from..];
     let naming = states.iter().filter(|state| state.substituted.contains(&Tick(owed)));
     naming.map(|state| state.header.tick.0).collect()
+}
+
+/// What is destroyed is owed until it is acknowledged, and every datagram walks what is owed.
+#[test]
+fn a_client_that_acknowledges_nothing_is_cut_a_frame_before_what_it_is_owed_grows_long() {
+    const A_TICK: usize = 50;
+    for acknowledges in [true, false] {
+        let (mut hand, connection) = joined();
+        hand.peer(connection).acknowledges = acknowledges;
+        let mut most = 0;
+        for round in 0..240_u64 {
+            let born = || (0..2 * A_TICK as u64).map(|n| key(10 + 1000 * round + n));
+            born().for_each(|key| hand.spawn(key, R1, &[count(round)]));
+            hand.step();
+            born().for_each(|key| hand.despawn(key));
+            hand.step();
+            most = most.max(hand.interest(connection).entities.len());
+        }
+        let frames = hand.peer(connection).frames().len();
+        assert_eq!(hand.peer(connection).ended, None);
+        if acknowledges {
+            assert_eq!(frames, 1, "it is owed {most} at most");
+        } else {
+            // Beside the bound, what is destroyed until the next may be asked for and is cut.
+            let spacing = RESYNC_SPACING_TICKS as usize + 4;
+            assert!(most <= 2 * MAX_ENTITIES_PER_CLIENT + A_TICK * spacing, "{most}");
+            assert_eq!(frames, 3, "{most}");
+        }
+    }
 }
 
 // ---- Substituted ticks ----

@@ -688,7 +688,7 @@ impl Packer {
         }
         let is_free = self.places.len() < shared.config.join.clients;
         let due = |client: &Client| {
-            let granted = || client.frames.asking().is_some() && client.can_be_cut(shared);
+            let granted = || client.frames.asking().is_some() && client.may_be_asked_for(shared);
             if client.end.is_some() || client.frames.is_void() || is_free && granted() {
                 return Some(now);
             }
@@ -724,7 +724,8 @@ impl Packer {
     /// The connections that want a full frame and hold no place, in the order they will
     /// be given one: the order of asking, and ascending `ConnectionId` among those one
     /// input made ask. Those that do not ask yet, for a request that came too soon or a
-    /// region the server lacked, stand last.
+    /// region the server lacked, stand last. One that was sent something of the gathered
+    /// frame given last is given no place before the next, and lets the others by.
     #[must_use]
     pub fn waiting(&self) -> Vec<ConnectionId> {
         let waiting = self.connections.iter().filter_map(|(&id, connection)| match connection {
@@ -882,12 +883,13 @@ impl Packer {
         });
     }
 
-    /// Gives the free places to those that ask, in the order of asking.
+    /// Gives the free places to those that ask and can be cut a frame of the present tick, in
+    /// the order of asking.
     fn give_places(&mut self, now: Instant) {
         while self.places.len() < self.shared.config.join.clients {
             let (shared, clients) = self.split();
             let first = clients
-                .filter(|client| client.can_be_cut(shared))
+                .filter(|client| client.may_be_asked_for(shared))
                 .filter_map(|client| Some((client.frames.asking()?, client)))
                 .min_by_key(|&(order, _)| order);
             let Some((_, client)) = first else { return };

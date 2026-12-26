@@ -8,6 +8,7 @@
 //!
 //! `hand` is a packer whose frames, answers and peers a test writes by hand. The other
 //! modules use it, one for each part of the packer, and so do the server end's tests.
+//! `sessions` takes its components and its atlas from there and is a model of its own.
 //!
 //! Under Miri `hand` alone is compiled, for those: the packer compresses, and zstd is a C
 //! library.
@@ -29,6 +30,8 @@ mod joins;
 mod model;
 #[cfg(not(miri))]
 mod runs;
+#[cfg(not(miri))]
+mod sessions;
 #[cfg(not(miri))]
 mod stream;
 #[cfg(not(miri))]

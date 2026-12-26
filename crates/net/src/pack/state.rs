@@ -12,7 +12,9 @@ use lactose_net_host::packet::{
     AckField, EntityHandle, PacketRecord, PacketRing, PacketSequence, TickHeader,
 };
 use lactose_net_host::transport::MAX_DATAGRAM_BYTES;
-use lactose_net_host::wire::{STATE_FIXED_BYTES_MAX, SUBSTITUTED_WINDOW_TICKS};
+use lactose_net_host::wire::{
+    MAX_ENTITIES_PER_CLIENT, STATE_FIXED_BYTES_MAX, SUBSTITUTED_WINDOW_TICKS,
+};
 
 use super::client::{Client, interval};
 use super::entries::Draft;
@@ -33,6 +35,11 @@ mod weight {
     pub(super) const NEAR: [u32; 2] = [4, 2];
     pub(super) const FAR: u32 = 1;
 }
+
+/// The most entities a client is named and owed the end of, together, before it is cut a full
+/// frame, which owes none. Every datagram walks and sorts them all, so one for a client that
+/// acknowledges nothing would cost what the server ever destroyed.
+const MAX_NAMED_AND_OWED: usize = 2 * MAX_ENTITIES_PER_CLIENT;
 
 /// What a state datagram that left is remembered by.
 struct Sent {
@@ -137,6 +144,12 @@ impl Stream {
         self.made_at = frames;
     }
 
+    /// Whether the connection was sent something of the `frames`th gathered frame, the one
+    /// given last: a datagram, or a full frame cut at it.
+    pub(super) fn has_told(&self, frames: u64) -> bool {
+        self.made_at == frames
+    }
+
     /// The tick a datagram or a full frame states as the newest a sample was applied at.
     pub(super) fn applied_input(&self) -> Tick {
         self.applied.unwrap_or(self.cut)
@@ -224,6 +237,10 @@ impl Client {
         let elapsed = u32::try_from(shared.frames - self.stream.made_at).unwrap_or(u32::MAX);
         self.stream.made_at = shared.frames;
         let due = self.due(shared, elapsed);
+        if self.interest.entities.len() > MAX_NAMED_AND_OWED {
+            // As if it had asked: under the same spacing, and for a place like any other.
+            self.frames.request(shared);
+        }
 
         let datagram = self.stream.datagram(tick, self.interest.epoch, now);
         let named = datagram.substituted.clone();

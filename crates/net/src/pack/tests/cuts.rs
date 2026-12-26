@@ -2,13 +2,14 @@
 
 use lactose_asset_api::{AssetFailure, AssetId, VersionTable};
 use lactose_core::{ErrorKind, Tick};
-use lactose_ecs::RegionMode;
+use lactose_ecs::{RegionId, RegionMode};
 use lactose_net_api::RegionChange;
+use lactose_net_host::message::ClientReady;
 use lactose_net_host::transport::ConnectionId;
 use lactose_sim::{AssetFailureEvent, TimeScale};
 
 use super::hand::*;
-use crate::pack::{CUT_RETRY_TICKS, CutRequest, PackerInput};
+use crate::pack::{CUT_RETRY_TICKS, CutRequest, PackerInput, PackerOutput};
 use crate::wire::ServerMessage;
 
 const OWN: u64 = 1;
@@ -231,6 +232,97 @@ fn what_is_queued_after_a_full_frames_cut_waits_behind_the_frame() {
     assert_eq!(messages[1..], behind, "what is stamped after it, in the order given");
 }
 
+/// A frame that is cut again is of a later tick than the first cut, and has what was stamped
+/// between the two.
+#[test]
+fn what_waited_behind_a_cut_and_is_in_the_next_is_not_sent() {
+    let (mut hand, connection) = joined();
+    hand.packer.shared.config.atlas = row(&[R1, R2]);
+    hand.steps(4);
+    hand.requests.clear();
+    hand.documents = false;
+    hand.ask(connection);
+    hand.step();
+    let (cut, request) = hand.requests.pop().expect("asked for");
+    let from = hand.peer(connection).messages.len();
+    let scale = TimeScale { thousandths: 500 };
+    hand.packer.handle(PackerInput::TimeScale { from: Tick(cut + 1), scale });
+    hand.packer.handle(PackerInput::Failure(failure(cut + 1)));
+    hand.packer.handle(PackerInput::Failure(failure(cut + 3)));
+    hand.steps(1);
+    hand.packer.handle(PackerInput::Refused { request: request.id, region: R2 });
+    hand.documents = true;
+    hand.steps(4);
+    assert_eq!(hand.requests.pop().map(|(tick, _)| tick), Some(cut + 2));
+    let messages = &hand.peer(connection).messages[from..];
+    let [(_, ServerMessage::Full(frame)), (_, ServerMessage::Failure(behind))] = messages else {
+        panic!("{messages:?}");
+    };
+    assert_eq!((frame.tick, frame.time_scale), (Tick(cut + 2), scale));
+    assert_eq!(*behind, failure(cut + 3));
+}
+
+/// It was told to nobody then, since nothing is queued before a first frame's cut.
+#[test]
+fn what_was_given_before_the_first_cut_and_holds_after_it_waits_behind_the_frame() {
+    let (mut hand, _) = joined();
+    hand.spawn(key(9), R1, &[count(9)]);
+    let late = hand.admit(9, key(9));
+    let (tick, scale) = (hand.tick, TimeScale { thousandths: 100 });
+    hand.packer.handle(PackerInput::Failure(failure(tick + 1)));
+    hand.packer.handle(PackerInput::TimeScale { from: Tick(tick + 5), scale });
+    hand.packer.handle(PackerInput::Failure(failure(tick + 6)));
+    hand.steps(5);
+    let messages: Vec<&ServerMessage> =
+        hand.peer(late).messages.iter().map(|(_, message)| message).collect();
+    let [ServerMessage::Accepted(_), ServerMessage::Full(frame), behind @ ..] = &messages[..]
+    else {
+        panic!("{messages:?}");
+    };
+    assert_eq!((frame.tick, frame.time_scale), (Tick(tick + 1), TimeScale::REAL_TIME));
+    let owed = [
+        ServerMessage::TimeScale { from: Tick(tick + 5), scale },
+        ServerMessage::Failure(failure(tick + 6)),
+    ];
+    assert!(behind.iter().copied().eq(&owed), "{behind:?}");
+}
+
+/// The stamp of a cut is a tick, which a client can guess.
+#[test]
+fn a_ready_that_comes_before_its_document_is_queued_is_ignored() {
+    let ready = |hand: &mut Hand, connection, region, cut| {
+        let ready = ClientReady { region, tick: Tick(cut) };
+        hand.packer.handle(PackerInput::Ready { connection, ready });
+    };
+    let readied = |hand: &Hand| {
+        hand.told.iter().filter(|told| matches!(told, PackerOutput::Ready { .. })).count()
+    };
+    let (mut hand, connection, request, cut) = entering();
+    hand.told.clear();
+    ready(&mut hand, connection, R2, cut);
+    hand.steps(3);
+    assert!(!hand.interest(connection).regions.is_open(R2));
+    assert_eq!(readied(&hand), 0);
+    hand.hand_over(request.id, R2, cut);
+    hand.steps(3);
+    assert_eq!((hand.counters().stale_documents, readied(&hand)), (0, 1));
+    assert!(hand.interest(connection).regions.is_ready(R2));
+
+    // Of a full frame's, which is open from its cut.
+    hand.ask(connection);
+    hand.step();
+    let (cut, request) = hand.requests.pop().expect("asked for");
+    hand.told.clear();
+    ready(&mut hand, connection, R1, cut);
+    hand.steps(3);
+    assert_eq!(readied(&hand), 0);
+    for region in [R1, R2] {
+        hand.hand_over(request.id, region, cut);
+    }
+    hand.steps(3);
+    assert_eq!(readied(&hand), 2);
+}
+
 #[test]
 fn a_client_admitted_later_learns_the_time_scale_and_no_earlier_failure() {
     let (mut hand, _) = joined();
@@ -246,6 +338,47 @@ fn a_client_admitted_later_learns_the_time_scale_and_no_earlier_failure() {
     assert!(matches!(peer.messages[0].1, ServerMessage::Accepted(_)));
     assert!(matches!(&peer.messages[1].1, ServerMessage::Full(frame) if frame.time_scale == scale));
     assert_eq!(peer.messages.len(), 2);
+}
+
+/// The regions of the interest follow the player's own entity, and the server is told of each
+/// that comes and goes.
+#[test]
+fn relevance_follows_the_player() {
+    let mut hand = Hand::new(&[R1, R2, R3, R4]);
+    hand.packer.shared.config.policy.radius = 1;
+    hand.spawn(key(OWN), R1, &[count(1)]);
+    hand.step();
+    let connection = hand.admit(1, key(OWN));
+    let ready = |hand: &Hand| -> Vec<RegionId> {
+        let regions = hand.interest(connection).regions.iter();
+        regions.filter(|(_, state)| state.ready).map(|(region, _)| region).collect()
+    };
+    hand.steps(4);
+    assert_eq!(ready(&hand), [R1, R2]);
+    for (to, holds) in [(R2, vec![R1, R2, R3]), (R3, vec![R2, R3, R4]), (R4, vec![R3, R4])] {
+        hand.move_to(key(OWN), to);
+        hand.steps(4);
+        assert_eq!(ready(&hand), holds, "the player in {to:?}");
+    }
+}
+
+#[test]
+fn a_ready_region_that_leaves_is_reported_unready_once() {
+    let (mut hand, connection) = joined();
+    hand.packer.shared.config.atlas = row(&[R1, R2]);
+    hand.steps(4);
+    hand.told.clear();
+    hand.packer.shared.config.atlas = row(&[R1]);
+    hand.steps(4);
+    let left = PackerOutput::Unready { connection, player: player(1), region: R2 };
+    assert_eq!(hand.told, [left]);
+    // One that was not ready is not reported.
+    let (mut hand, connection, ..) = entering();
+    hand.told.clear();
+    hand.packer.shared.config.atlas = row(&[R1]);
+    hand.steps(4);
+    assert!(hand.interest(connection).regions.get(R2).is_none());
+    assert_eq!(hand.told, []);
 }
 
 #[test]
