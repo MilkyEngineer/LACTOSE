@@ -21,11 +21,11 @@ fn work(env: &Env, store: &Store, act: impl FnOnce()) -> u64 {
     store.residency_work() - before
 }
 
-/// The work of five small steps in a store that holds `held` assets, each with one
+/// The work of seven small steps in a store that holds `held` assets, each with one
 /// dependency, under one hold: a hold of one more asset with a dependency, its release, a
-/// `request_newest` of one asset, an `unload` of that version, and a mount that renames
+/// hold on a table of that asset's version, its release, a `request_newest` of one asset, an `unload` of that version, and a mount that renames
 /// one held asset, which is reloaded.
-fn small_steps(held: usize) -> [u64; 5] {
+fn small_steps(held: usize) -> [u64; 7] {
     let env = Env::new(&format!("keeping_{held}")).unchecked();
     let (loaders, _) = test_loaders();
     let store = env.store(loaders);
@@ -48,6 +48,9 @@ fn small_steps(held: usize) -> [u64; 5] {
     let mut one = None;
     let hold = work(&env, &store, || one = Some(store.hold(&set_of([extra]), NOW)));
     let release = work(&env, &store, || store.release(one.unwrap()).unwrap());
+    let table = table_of([(extra, text(b"extra", [extra_dependency]).version())]);
+    let hold_table = work(&env, &store, || one = Some(store.hold_table(&table, NOW)));
+    let release_table = work(&env, &store, || store.release(one.unwrap()).unwrap());
     let request = work(&env, &store, || store.request_newest(asked, NOW));
     let version = store.newest(asked).ready().expect("loaded").version();
     let unload = work(&env, &store, || store.unload(asked, version));
@@ -56,7 +59,7 @@ fn small_steps(held: usize) -> [u64; 5] {
     let mount = work(&env, &store, || env.mount(&store, pack).unwrap());
     store.release(all).unwrap();
     env.shutdown();
-    [hold, release, request, unload, mount]
+    [hold, release, hold_table, release_table, request, unload, mount]
 }
 
 /// The work of three steps in a store that holds `held` assets that all declare one
@@ -93,7 +96,7 @@ fn shared_steps(held: usize) -> [u64; 3] {
     [hold, release, mount]
 }
 
-/// Five small steps cost the same in a store that holds 100 assets and in one that holds
+/// Seven small steps cost the same in a store that holds 100 assets and in one that holds
 /// 1,000, and little: the keeping looks below what each step changed. So do a hold and a
 /// release of one more asset that declares a dependency 100 or 1,000 held assets share,
 /// and a mount that renames all of those, each reloaded, costs no more for each than for
@@ -106,7 +109,9 @@ fn a_steps_keeping_follows_what_it_changes_not_what_the_store_holds() {
     let small = small_steps(100);
     let large = small_steps(1_000);
     assert_eq!(small, large, "the work of a small step is the same whatever is held");
-    for (step, work) in ["hold", "release", "request", "unload", "mount"].iter().zip(large) {
+    let steps =
+        ["hold", "release", "table hold", "table hold's release", "request", "unload", "mount"];
+    for (step, work) in steps.iter().zip(large) {
         assert!(work <= BOUND, "a {step}'s keeping visited {work} items");
     }
 

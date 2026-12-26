@@ -767,6 +767,38 @@ fn a_hold_is_pending_through_the_renewal_of_its_own_load() {
     env.shutdown();
 }
 
+/// The same of a hold on a table (`lactose-asset-api`'s `README.md`, "Residency", *Its own
+/// loads*): its own load renewed is its own in that one's place, so `pinned` is `Pending`
+/// where `get` answers the ended load's failure, and then `Ready`.
+#[test]
+fn a_table_hold_is_pending_through_the_renewal_of_its_own_load() {
+    let env = Env::with_background_workers("mounts_renew_table_hold", 3);
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let (held, a, extra) = (id("held"), id("renewed"), id("extra"));
+    let (first, second, version) = renewed_packs(&env, a, held, extra);
+
+    env.mount(&store, first).unwrap();
+    gate.hold(b"hold");
+    gate.hold(b"extra");
+    let hold = store.hold_table(&table_of([(a, version)]), NOW);
+    gate.wait_entered(b"hold");
+    env.mount(&store, second).unwrap();
+    gate.open(b"hold");
+    // The renewal asks for `extra`, which only the intact header declares.
+    gate.wait_entered(b"extra");
+    assert!(caught(&store.get(a, version), a, version), "the ended load's failure");
+    let answer = store.pinned(hold).expect("a live hold");
+    assert!(matches!(answer, Readiness::Pending), "the renewal is the table hold's own");
+    gate.open(b"extra");
+    env.settle(&store);
+    let table = store.pinned(hold).and_then(Readiness::ready).expect("the renewal is published");
+    assert_eq!(table.table().get(a), Some(version));
+    store.release(hold).unwrap();
+    assert_eq!(stats(&store).charged_bytes, 0, "the release gives back all it charged");
+    env.shutdown();
+}
+
 /// The renewal of a load that was not a hold's own is not the hold's own: a hold whose own
 /// step the memory budget refused answers that refusal while a later call's retry is in
 /// flight, and the ended load's failure while its renewal is; then `Ready`.

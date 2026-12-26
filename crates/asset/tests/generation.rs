@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use common::*;
 use lactose_asset::Store;
 use lactose_asset_api::{
-    AssetCatalog, AssetFailure, AssetId, AssetResidency, AssetSet, AssetVersion, Budgets,
+    AssetCatalog, AssetFailure, AssetId, AssetResidency, AssetSet, AssetVersion, Budgets, HoldId,
     LoadPriority, MemoryBudget, PublishedAssets, Readiness,
 };
 use lactose_core::ErrorKind;
@@ -226,8 +226,23 @@ fn readers_never_see_two_answers_under_one_generation() {
 /// answer the refusal in the step that ends the retry.
 #[test]
 fn pinned_reads_a_holds_answer_and_its_own_loads_from_one_value() {
+    pinned_reads_one_value("generation_pinned_readers", |store, asset, _| {
+        store.hold(&set_of([asset]), NOW)
+    });
+}
+
+/// The same of a hold on a table, whose refused hold and whose retry both name the
+/// member's exact version.
+#[test]
+fn pinned_reads_a_table_holds_answer_and_its_own_loads_from_one_value() {
+    pinned_reads_one_value("generation_pinned_table_readers", |store, asset, version| {
+        store.hold_table(&table_of([(asset, version)]), NOW)
+    });
+}
+
+fn pinned_reads_one_value(name: &str, take: fn(&Store, AssetId, AssetVersion) -> HoldId) {
     const ROUNDS: usize = 40;
-    let env = Env::new("generation_pinned_readers");
+    let env = Env::new(name);
     let (loaders, gate) = test_loaders();
     let store = env.store(loaders);
     let member = |round: usize| id(&format!("member {round}"));
@@ -271,13 +286,13 @@ fn pinned_reads_a_holds_answer_and_its_own_loads_from_one_value() {
     };
     for (round, (asset, cooked)) in assets.iter().enumerate() {
         budget(1);
-        let refused = store.hold(&set_of([*asset]), NOW);
+        let refused = take(&store, *asset, cooked.version());
         env.settle(&store);
         assert!(matches!(store.pinned(refused), Some(Readiness::Failed(_))), "round {round}");
         store.release(refused).unwrap();
         budget(MemoryBudget::UNBOUNDED.resident_bytes);
         gate.hold(&content(round));
-        let held = store.hold(&set_of([*asset]), NOW);
+        let held = take(&store, *asset, cooked.version());
         *watched.lock().unwrap() = Some(held);
         gate.wait_entered(&content(round));
         gate.open(&content(round));

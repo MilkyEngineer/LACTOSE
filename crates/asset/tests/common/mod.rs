@@ -19,8 +19,9 @@ use std::time::{Duration, Instant};
 
 use lactose_asset::{PackBuilder, Storage, Store};
 use lactose_asset_api::{
-    Asset, AssetId, AssetKind, AssetResidency, AssetSet, Budgets, CookedAsset, CookedHeader,
-    ErasedLoader, IoBudget, Loader, MemoryBudget, ResidencyStats, SimulationAsset,
+    Asset, AssetId, AssetKind, AssetResidency, AssetSet, AssetVersion, Budgets, CookedAsset,
+    CookedHeader, ErasedLoader, IoBudget, Loader, MemoryBudget, ResidencyStats, SimulationAsset,
+    VersionTable,
 };
 use lactose_core::{AllocTag, Error, ErrorKind, Result};
 use lactose_io::{Io, IoConfig};
@@ -548,6 +549,14 @@ pub fn set_of(ids: impl IntoIterator<Item = AssetId>) -> AssetSet {
         set.insert(id);
     }
     set
+}
+
+pub fn table_of(entries: impl IntoIterator<Item = (AssetId, AssetVersion)>) -> VersionTable {
+    let mut table = VersionTable::new();
+    for (id, version) in entries {
+        table.set(id, version);
+    }
+    table
 }
 
 /// Sets the window to `bytes` and leaves the memory budget unbounded.

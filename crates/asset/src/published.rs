@@ -1,6 +1,6 @@
 //! What lookups read, off the store's lock (`README.md`, "Lookups off the store's lock"):
 //! the published versions with their handles, each asset's current version, the recorded
-//! failures, the live holds' sets, the generation and the residency reading, as one value.
+//! failures, the live holds' sets and tables, the generation and the residency reading, as one value.
 //!
 //! A step builds the next value under the store's lock and puts it into the first slot and
 //! then the second before it releases that lock; a lookup tries a read of the first slot,
@@ -44,14 +44,24 @@ pub(crate) struct AssetEntry {
     pub(crate) versions: BTreeMap<u64, Answer>,
 }
 
+/// What a hold is on, for as long as it is live. The step that takes the hold and the
+/// published value share the one copy.
+#[derive(Clone)]
+pub(crate) enum Held {
+    Set(Arc<AssetSet>),
+    Table(Arc<VersionTable>),
+}
+
 /// A live hold as `pinned` reads it. A step changes it in place where no published value
 /// shares it, and otherwise copies the two pointers and the count.
 #[derive(Clone)]
-pub(crate) struct HeldSet {
-    pub(crate) set: Arc<AssetSet>,
+pub(crate) struct LiveHold {
+    pub(crate) on: Held,
     /// The loads in flight that are the hold's own (`lactose-asset-api`'s `README.md`,
-    /// "Residency", *A hold's own loads*): each version's bits by its asset's, there being
-    /// at most one own load of an asset, the load of the version the index names.
+    /// "Residency", *A hold's own loads* and *A hold on a table*): each version's bits by
+    /// its asset's, there being at most one own load of an asset, the load of the version
+    /// the index names for a hold on a set and of the version the table names for one on a
+    /// table.
     pub(crate) own: SharedMap<u64>,
     /// How many loads `own` holds.
     pub(crate) owns: usize,
@@ -63,7 +73,7 @@ pub(crate) struct HeldSet {
 pub(crate) struct Published {
     pub(crate) assets: SharedMap<Arc<AssetEntry>>,
     /// Each live hold, by the hold's bits.
-    pub(crate) holds: SharedMap<Arc<HeldSet>>,
+    pub(crate) holds: SharedMap<Arc<LiveHold>>,
     pub(crate) generation: u64,
     pub(crate) stats: ResidencyStats,
 }
@@ -191,17 +201,28 @@ impl Published {
         Readiness::Ready(pinned.expect("one handle per entry, in the table's order"))
     }
 
-    /// `pinned`: `resolve` then `pin`, and `Pending` in place of `Failed` while a load of
-    /// the hold's own is in flight for an asset the set lacks.
+    /// `pinned`: of a hold on a set `resolve` then `pin`, and `Pending` in place of `Failed`
+    /// while a load of the hold's own is in flight for an asset the set lacks; of a hold on
+    /// a table `pin`, and `Pending` in place of `Failed` while any load of its own is in
+    /// flight.
     pub(crate) fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>> {
         let held = self.holds.get(hold.to_bits())?;
-        let answer = match self.resolve(&held.set) {
+        let set = match &held.on {
+            Held::Set(set) => set,
+            Held::Table(table) => {
+                return Some(match self.pin(table) {
+                    Readiness::Failed(_) if held.owns > 0 => Readiness::Pending,
+                    answer => answer,
+                });
+            }
+        };
+        let answer = match self.resolve(set) {
             Readiness::Ready(table) => self.pin(&table),
             Readiness::Pending => Readiness::Pending,
             Readiness::Failed(failure) => Readiness::Failed(failure),
         };
         if matches!(answer, Readiness::Failed(_)) && held.owns > 0 {
-            let (_, lacked) = self.reach(&held.set);
+            let (_, lacked) = self.reach(set);
             if lacked.iter().any(|id| held.own.get(id.to_bits()).is_some()) {
                 return Some(Readiness::Pending);
             }
