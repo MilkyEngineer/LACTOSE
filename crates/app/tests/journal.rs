@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
-use std::pin::pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
@@ -109,9 +108,16 @@ impl Disk {
     fn hold_back(&self) -> Held {
         let gate = Arc::new(Gate::default());
         let waker = Waker::from(Arc::clone(&gate));
-        let mut listing = pin!(self.io.read_dir(self.root.clone()));
-        // The request holds the waker from its first poll on, before a thread can end it.
-        let _ = listing.as_mut().poll(&mut Context::from_waker(&waker));
+        // A poll submits the request and only then keeps the waker, so the thread may end the
+        // request in between: that poll is ready, no waker is called, and another request is
+        // made. One that is pending has the waker, and its end calls it. The request lives
+        // until the thread is held, since dropping it takes the waker back.
+        let _listing = loop {
+            let mut listing = Box::pin(self.io.read_dir(self.root.clone()));
+            if listing.as_mut().poll(&mut Context::from_waker(&waker)).is_pending() {
+                break listing;
+            }
+        };
         let mut state = gate.state();
         while !state.entered {
             state = gate.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
