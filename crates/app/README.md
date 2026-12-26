@@ -3818,10 +3818,14 @@ writes against it.
     (`Unsupported`; `crates/sim/README.md`, "Journal replay", *What a checkpoint
     promises*). A failure of the save point, of the encoding or of the replace is the
     start's error and goes to no policy: nothing was promised yet.
-  - *A start that failed* started no journal. `Server::journal()` is still `Off`, and
-    the start may be tried again, into that directory or another. A replace that failed
-    after its rename may have left a segment zero behind, which the next start into the
-    directory overwrites.
+  - *A start that failed* started no journal. Its error hands the server back, with
+    `Server::journal()` still `Off`, and the start may be tried again, into that
+    directory or another. One failure loses the server, and `ServerError::server` is then
+    `None`: that of the checkpoint's save point where `save_point` itself would lose it,
+    which is where the diff of a region that unloaded failed or the executor ended inside
+    it. No policy hears of either, so the binary that called says what became of it. A
+    replace that failed after its rename may have left a segment zero behind, which the
+    next start into the directory overwrites.
   - *A frame.* Each `Server::step` of a journaling server that ran its tick records the
     frame the sync point applied: the caller's frame after the streaming driver put its
     loads, tables and unloads into it, as `JournalFrame::record`, and after the step the
@@ -3844,7 +3848,8 @@ writes against it.
     (`Executor::spawn(WorkerClass::Background, ..)`) encodes a segment (`encode_frames`,
     given the checksum of the segment before it, which is `segment_checksum` of those
     bytes) and hands the bytes to `Io::replace`, under the next number. The step does
-    not wait for it. A segment's task starts when the one before it has ended well and
+    not wait for it, though it can wait for a load that is queued behind it (*Whose
+    pool*). A segment's task starts when the one before it has ended well and
     not sooner: its prelude holds the checksum the one before it ended with, and a
     journal on disk holds no gap. In that scene a segment of a standing player is 2,824
     bytes, of a walking one 4.5 to 4.8 kB, and the one that streams all 16 regions in
@@ -3852,8 +3857,11 @@ writes against it.
     with the 16 regions loaded and contacts live 771,573, of which the solver's bytes are
     384,212.
   - *What waits.* A disk slower than the tick leaves full segments waiting, each frame
-    of which keeps its overlays alive. At most `MAX_WAITING_SEGMENTS`, ten, wait behind
-    the one in flight. The step whose frame would make an eleventh wait fails the
+    of which keeps its overlays alive. Each step, and each `Server::frame` whether or not
+    a tick is due, looks whether the one in flight has ended and hands over the next: a
+    paused server whose frames go on writes what waits, and one that is given no frame
+    writes it at `stop_journal`. At most `MAX_WAITING_SEGMENTS`, ten, wait behind the one
+    in flight. The step whose frame would make an eleventh wait fails the
     journal instead: the error, of kind `ResourceExhausted`, goes to the policy as
     `Source::Journal`, the state is `Failed` with the number of the segment in flight,
     and what waited is dropped. So the writer never holds more than the segment in
@@ -3865,6 +3873,17 @@ writes against it.
     journal fails. On the M1's disk no segment waited: stepped flat out, at about 1,100
     ticks a second, the measurement above found one in flight at most. A disk a test
     holds back gives ten.
+  - *Whose pool.* The pool `start_journal` is given has a thread to spare, or is the
+    journal's own. A pool runs one request a thread, and a replace that stands still, as
+    on a disk that answers nothing, keeps its thread for as long as it stands. Where the
+    store reads its packs through a pool with no other thread, every region's read is
+    queued behind that replace. Under `Lockstep` the step that waits for such a load waits
+    with it, and at `SETTLE_LIMIT`, sixty seconds, the step fails with
+    `ResourceExhausted`, the server kept; under `Free` no step waits and the loads come
+    late. That the journal fails at its cap, eleven seconds in, frees no thread.
+    `IoConfig::for_platform` gives half the cores the platform names, which on a host
+    of four vCPUs is one thread: a server there starts a pool of one thread for its journal,
+    `IoConfig::new(NonZero::<u32>::MIN)`, beside the store's.
   - *A write that failed.* An encoding or a replace that fails goes to the policy as
     `Source::Journal`, which answers `Log`. The table asked is `ErrorPolicy::MILESTONE_4`
     whatever the server was built with: a journal is a session's, and an earlier
@@ -3872,8 +3891,8 @@ writes against it.
     after a tick is a failure of the segment the frame would have gone into. The writer
     hands over no later segment, drops what waited and records no later frame, and the
     server runs on.
-    `Server::journal()` is `JournalState::Failed { segment, kind }` from the first step
-    after the task reported it. Every segment before `segment` is on disk whole, and
+    `Server::journal()` is `JournalState::Failed { segment, kind }` from the first step or
+    frame after the task reported it. Every segment before `segment` is on disk whole, and
     the journal holds no gap. Whether `segment` itself is there is not known: a replace
     can fail after its rename, which leaves the new file in place, and a write that was
     in flight when the cap was passed may yet end. A reader says where the journal ends:
@@ -3890,7 +3909,9 @@ writes against it.
     never answers it never resolves, and a binary that must exit bounds it itself. The
     future owns the server, so a binary that gives up on it drops the server with it,
     and past its bound the binary exits the process without `Io::shutdown`: that call
-    waits for the IO pool's thread, which is stuck in the same replace.
+    waits for the IO pool's thread, which is stuck in the same replace. With the server
+    goes its world. So a binary that saves as it ends saves first, `save_point` with
+    `encode_save` and its replace, and stops the journal after it.
   - *Any other end.* `Server::shutdown`, a crash or a kill writes nothing more: the
     frames in hand and the segments that waited are lost. `shutdown` drops the writer's
     task, and a task that is dropped is cancelled: an encoding that had not begun never
@@ -3923,8 +3944,10 @@ writes against it.
     cancels the task (*Any other end*).
 - **Reading and replaying** (implemented; lane `session-ci` runs it across hosts).
   - `read_journal(io, directory)` gives a `JournalReader` each segment's bytes in number
-    order through `Io::read_file`, a file that does not exist as `None`, until the reader
-    wants no more. It resolves to the journal and its `JournalEnd`, or to the reader's
+    order through `Io::open` and one `File::read_at` of the length the open found, a file
+    that does not exist as `None`, until the reader wants no more. A file longer than
+    `MAX_SEGMENT_BYTES` is refused by that length (`ResourceExhausted`) with none of it
+    read. It resolves to the journal and its `JournalEnd`, or to the reader's
     refusal, by the reader's one order of checks (`crates/sim/README.md`, "Journal
     replay", *Reading*). Any other failure of a read is the future's error.
   - `replay(executor, game, cooked, journal)` is the replay driver. It builds one
@@ -3957,12 +3980,20 @@ writes against it.
   - *Compared.* After each step the world hash is compared with the frame's, where the
     frame holds one. The replay stops at the first that differs, which is
     `ReplayReport::mismatch` and no error.
+  - *What a pass is.* A replay passed where `mismatch` is `None`, `equal` is the number
+    of frames the session is known to have run after its checkpoint, `unhashed` is zero,
+    and `read_journal` gave `JournalEnd::Stopped`. Each is needed. A journal of no frame
+    has no mismatch and an `equal` of zero, a frame without a hash was compared with
+    nothing, and the report says nothing of the segments a journal lost at its end. Lane
+    `session-ci` asserts the four, with the ticks its job ran for the number.
   - *Refused before any step,* by the first of these that applies: a header whose
     build ID is not `boundary_build_id()` (`VersionMismatch`); a header whose `game` is
     not the hash of `game`'s name (`InvalidData`), since one build can hold two games
     whose registries are equal and whose rules are not; a layout whose content hash is
     not the header's, or that lacks a pinned region (`InvalidData`); a service key no
-    service of this build answers to (`Unsupported`).
+    service of this build answers to (`Unsupported`); a checkpoint that lacks the physics
+    snapshot and is not `Checkpoint::start` of tick zero, the only one the writer records
+    without it (`InvalidData`).
   - *Refused at the step that needs it:* a baseline or a table version the store does
     not hold, and a baseline whose content hash is not the one the journal names
     (`NotFound`). A store that lacks what a journal names is a refusal and never a hash
@@ -4055,7 +4086,13 @@ writes against it.
     `lactose-task` and of this crate, and the `Cargo.toml` of every member of the
     workspace, a boundary member or not. Cargo judges a file by its modification time: a
     file put in place with a time before the last build, as a copy that keeps times does,
-    is not seen, by this script as by every crate Cargo compiles. A run takes 47 ms at
+    is not seen, by this script as by every crate Cargo compiles. *What follows.* In a
+    target that was built into before, one ID can cover two sources. A boundary file is
+    put in place with an older time, and nothing is rebuilt; then another input is
+    edited, the script runs and hashes both, and the crate the first file belongs to is
+    still the old object. So a replay that is evidence, as the milestone's across hosts
+    is, is of a binary built into an empty target; a CI job's fresh checkout builds into
+    one. A run takes 47 ms at
     the median of 20, and the first after a pause 55 to 62 ms, with the files in the
     system's cache (Apple M1, load averages 3.7 to 5.7; with nothing cached it is not
     measured). Its two build-dependencies, with theirs, build in 2.6 to 4.8 s on an empty
@@ -5216,26 +5253,30 @@ boundary build ID* (D201). The journal's bytes, the reader's eight checks, a ses
 and the solver's bytes are proved where they live: `crates/sim/README.md`, "Journal replay",
 and `crates/physics-api/README.md`, "The checkpoint's bytes". The tests of `tests/journal.rs`
 run over a server that loads no region and a pool of one thread, which a test holds back by
-a waker that does not return; `tests/journal/walk.rs` over the scene `walkers`, streamed under
-`Lockstep`.
+a waker that does not return; `tests/journal/walk.rs` and `tests/journal/restored.rs` over
+the scene `walkers`, streamed under `Lockstep`.
 
 | Test | The rule it fails without |
 |---|---|
 | `walk::a_streamed_session_replays_from_its_start_and_from_a_checkpoint_with_contacts_live`, recorded under SOUR with its `::physics` stream | The milestone 4 plan's criterion 2 in process. 220 ticks under the activation radius 1, the streaming radius 2 and the release radius 2 with a corner region pinned: all 16 regions load, all but the pinned one unload with their records and load again, two players join, leave and join again, one with a `StreamingTarget`, and a stack of boxes falls on the terrain among 256 walkers. One server journals from its start, and one, whose every hash is the first's, from tick 150, two boxes having lain on the ground and on one another for ten ticks. Each journal, read back, replays over a store that never streamed to the hash of every tick |
-| `walk::a_replay_builds_its_world_from_the_header_and_the_whole_checkpoint` | The replay's world is the header's and the checkpoint's: another gravity, collision budget, policy or pinned set in the header, and a checkpoint without its solver bytes or its anchors or with another `NetId` counter, each hash apart |
+| `walk::a_replay_builds_its_world_from_the_header_and_the_whole_checkpoint` | The replay's world is the header's and the checkpoint's: another gravity, collision budget, activation radius or pinned set in the header, a table that enters in a frame, and a checkpoint without its anchors or with another `NetId` counter, each hash apart |
+| `restored::a_session_replays_with_its_region_resources_a_held_join_and_an_owner_unloaded` | A session in which a region with a persistent and a transient resource unloads with a predicted row that then comes to own one elsewhere, journaled from its start and from the tick whose join waits for its region: each journal replays to the hash of every tick, the checkpoint's session state is the simulation's, and the resources a frame loads, the resources, the binds, the held join and the targets a checkpoint holds and the policy's other two radii each hash apart when they are changed or left out |
+| `journal::replay::tests::a_frame_with_every_field_set_is_the_input_a_replay_steps` | A frame with each of its fields set, a load's among them, comes back equal through the input the replay builds and `JournalFrame::record`. It is what holds the fields no hash sees: the asset failures, the time scale, the readiness until lane `hold` applies it, and the modes and the unloads, which an `Anchored` world drops. A field added to a frame, a load, an input or a bundle fails its build |
 | `walk::a_server_started_from_a_save_is_journaled_before_its_first_step`, not recorded, as no resume in this crate's tests is | A server started from a save has a checkpoint of no region and of its solver, and its frames load the saved regions with their records |
 | `a_journal_holds_every_frame_with_its_hash_in_segments_of_sixty`, `a_stop_on_a_full_segment_writes_an_empty_last_one` | Each frame with its input and its hash, the header's eight values read from the world, a fresh server's checkpoint, the segments' names and number; nothing recorded after a stop |
 | `two_recordings_of_one_run_are_the_same_bytes` | A journal is a function of its run |
 | `a_journal_that_starts_after_a_step_holds_the_solver_as_its_one_service` | The solver's bytes are recorded with no region loaded |
 | `a_failed_replace_fails_the_journal_and_the_server_runs_on`, `a_failed_replace_in_a_stop_fails_the_journal_and_keeps_the_server` | `Failed` with the segment and the replace's own kind, no later segment, no gap before it, and every step after it returns |
 | `a_disk_held_back_waits_for_no_frame_and_fails_the_journal_at_the_cap` | With a disk that answers nothing 719 steps return, ten segments behind the one in flight, and the 720th and those after it return too, the journal `Failed` with `ResourceExhausted` |
+| `a_paused_server_writes_what_waits_frame_by_frame` | Six segments that a held disk left waiting land after the disk answers, in frames that run no tick |
 | `a_stop_writes_what_is_in_flight_and_what_waits_in_order` | A stop is pending while the disk answers nothing, and then writes the one in flight, ten that waited and the frames in hand |
 | `a_shutdown_waits_for_no_segment_and_leaves_a_whole_one_last` | `Server::shutdown` returns with a replace that has not ended, and the journal ends at a whole segment |
 | `server::tests::a_step_that_fails_before_its_tick_is_not_journaled` | A step that fails with the server kept records nothing |
 | `a_start_that_failed_is_tried_again`, `a_world_no_header_describes_starts_no_journal`, `a_world_that_holds_a_joint_starts_no_journal_from_a_checkpoint` | Each refusal of a start with its kind, the server handed back, `Off`, and no file written; a fresh server's journal is refused for no row |
 | `a_read_that_fails_is_no_end_of_a_journal` | A file that is not there ends a journal, and any other failure of a read is the read's error |
+| `a_file_longer_than_any_segment_is_refused_unread` | The bound is asked of the file's length before a buffer is asked for |
 | `a_replay_stops_at_the_first_hash_that_differs_and_counts_the_rest` | `ReplayReport`'s five fields, and a frame out of its tick refused |
-| `what_a_header_names_and_a_replay_cannot_honour_is_refused_before_a_world` | The five refusals of a header and a checkpoint, each with its kind, in their order, with no world built and no path in a message |
+| `what_a_header_names_and_a_replay_cannot_honour_is_refused_before_a_world` | The six refusals of a header and a checkpoint, each with its kind, in their order, with no world built and no path in a message |
 | `a_replay_whose_store_lacks_what_a_frame_names_ends_with_the_stores_error` | A baseline that is not there or hashes otherwise, a table's version that is not there, and an asset held by its index alone: `NotFound` |
 | `a_replay_builds_its_world_with_the_checkpoints_binds` | The binds reach the world's builder |
 | `tests/build_id.rs` | The ID over small trees: its inputs and no other file, their order, the members a manifest makes, what Cargo is told, one ID for two checkouts at two paths, no path outside the tree in an ID or an error, and the embedded value the one of this workspace |

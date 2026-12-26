@@ -2,7 +2,8 @@
 //! session"; D201), over a server that loads no region: what a segment holds is
 //! `lactose-sim`'s to test, and here a frame is told by its tick, its hash and its time
 //! scale. `walk` records and replays a session that streams, with contacts live and what a
-//! replay asks of its store.
+//! replay asks of its store, and `restored` one whose checkpoint holds what a session loses
+//! when a region unloads.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -31,11 +32,13 @@ use lactose_io::{Io, IoConfig};
 use lactose_math::{Scalar, Vec3};
 use lactose_physics_api::{Joint, JointKind, Transform};
 use lactose_sim::journal::{
-    Checkpoint, Journal, JournalEnd, JournalLoad, SEGMENT_TICKS, SessionId, segment_name,
+    Checkpoint, Journal, JournalEnd, JournalLoad, MAX_SEGMENT_BYTES, SEGMENT_TICKS, SessionId,
+    segment_name,
 };
 use lactose_sim::{RegionAtlas, RegionCell, RegionControl, RegionPolicy, TickInput, TimeScale};
 use lactose_task::Executor;
 
+mod restored;
 pub(crate) mod walk;
 
 /// Full segments and their ticks, in the arithmetic of these tests.
@@ -481,6 +484,42 @@ fn a_stop_writes_what_is_in_flight_and_what_waits_in_order() {
     end(disk, server);
 }
 
+/// The disk falls behind, the server is paused, the disk answers again: no tick is due, and
+/// each frame hands over a segment that waited, until all are on disk.
+#[test]
+fn a_paused_server_writes_what_waits_frame_by_frame() {
+    const WAITED: u32 = 6;
+    let disk = Disk::new();
+    let directory = disk.directory("a");
+    let server = started(&disk, quiet(&disk.executor), &directory);
+    let held = disk.hold_back();
+    let (mut server, hashes) = run(&disk, server, WAITED * FULL + 5);
+    server.set_time_scale(TimeScale::PAUSED);
+    // The tick that carries the pause, by a step: a frame may owe more than that one.
+    let frame = TickInput::default();
+    let paused = disk.executor.block_on(server.step(&disk.executor, frame));
+    server = paused.map_err(Box::new).expect("the step").0;
+    let tick = server.tick();
+    drop(held);
+    let last = directory.join(segment_name(WAITED));
+    let mut frames = 0;
+    while !last.exists() {
+        assert!(frames < 2_000, "{:?} are on disk", files(&directory).keys());
+        frames += 1;
+        let mut none_due = |_: Tick| -> Option<TickInput> { panic!("a paused server ran a tick") };
+        let framed = server.frame(&disk.executor, std::time::Instant::now(), &mut none_due);
+        let (next, output) = disk.executor.block_on(framed).map_err(Box::new).expect("the frame");
+        server = next;
+        assert_eq!((output.ticks, server.tick()), (0, tick));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(frames >= WAITED - 1, "a frame hands over one segment at most: {frames}");
+    let (journal, end_) = read(&disk, &directory).unwrap();
+    assert_eq!(end_, JournalEnd::Missing { number: WAITED + 1 });
+    holds(&journal, &hashes[..(WAITED * FULL) as usize]);
+    end(disk, server);
+}
+
 /// A server shut down with a segment in flight, others waiting and frames in hand: the
 /// shutdown waits for none of them, and the journal ends at a whole segment.
 #[test]
@@ -596,6 +635,25 @@ fn a_read_that_fails_is_no_end_of_a_journal() {
     end(disk, server);
 }
 
+/// A file longer than any segment is refused by its length, before any of it is read: the
+/// answer is this crate's and names the number, where the reader's would name neither.
+#[test]
+fn a_file_longer_than_any_segment_is_refused_unread() {
+    let disk = Disk::new();
+    let directory = disk.directory("a");
+    let server = started(&disk, quiet(&disk.executor), &directory);
+    let (server, _) = run(&disk, server, 1);
+    let (server, _) = stopped(&disk, server);
+    let over = MAX_SEGMENT_BYTES as u64 + 1;
+    let last = std::fs::File::create(directory.join(segment_name(1))).unwrap();
+    last.set_len(over).unwrap();
+    drop(last);
+    let error = read(&disk, &directory).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ResourceExhausted);
+    assert!(error.message().starts_with(&format!("segment 1's file is {over} bytes")), "{error}");
+    end(disk, server);
+}
+
 // ---- Replayed ----
 
 pub(crate) fn equal(checkpoint: u32, frames: u32) -> ReplayReport {
@@ -658,6 +716,8 @@ fn what_a_header_names_and_a_replay_cannot_honour_is_refused_before_a_world() {
     let service: Edit = |journal| {
         journal.checkpoint.services.insert(1, Vec::new());
     };
+    // No session's start, and nothing of the solver.
+    let solver: Edit = |journal| journal.checkpoint.tick = Tick(5);
     let disk = Disk::new();
     let journal = recorded(&disk, 2);
     // The first that applies is the answer: each case also has every later case's fault.
@@ -667,6 +727,7 @@ fn what_a_header_names_and_a_replay_cannot_honour_is_refused_before_a_world() {
         (layout, ErrorKind::InvalidData, "layout"),
         (pinned, ErrorKind::InvalidData, "pins region 9"),
         (service, ErrorKind::Unsupported, "service"),
+        (solver, ErrorKind::InvalidData, "physics::snapshot"),
     ];
     let built = BUILT.load(Ordering::Relaxed);
     for (at, &(edit, kind, says)) in cases.iter().enumerate() {
@@ -692,12 +753,17 @@ fn what_a_header_names_and_a_replay_cannot_honour_is_refused_before_a_world() {
 #[test]
 fn a_replay_builds_its_world_with_the_checkpoints_binds() {
     let disk = Disk::new();
-    let mut journal = recorded(&disk, 2);
+    // From a tick on, so that the checkpoint holds the solver a bind is held beside.
+    let directory = disk.directory("a");
+    let (server, _) = run(&disk, quiet(&disk.executor), 1);
+    let (server, _) = run(&disk, started(&disk, server, &directory), 2);
+    stopped(&disk, server).0.shutdown();
+    let mut journal = read(&disk, &directory).unwrap().0;
     let entity = NetId::from_bits(9).unwrap();
     journal.checkpoint.next_net_id = NonZero::new(10).unwrap();
     let origin = |ordinal| PredictionKey { player: PlayerId(1), input_tick: Tick(1), ordinal };
     journal.checkpoint.binds.insert(origin(0), entity);
-    assert_eq!(replayed(&disk, journal.clone()).unwrap(), equal(0, 2));
+    assert_eq!(replayed(&disk, journal.clone()).unwrap(), equal(1, 2));
     journal.checkpoint.binds.insert(origin(1), entity);
     assert_eq!(replayed(&disk, journal).unwrap_err().kind(), ErrorKind::InvalidData);
     disk.end();

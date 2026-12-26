@@ -15,7 +15,7 @@ use lactose_asset_api::{
     Readiness, UntypedHandle, VersionTable,
 };
 use lactose_bundle::{Baseline, RegionLayout};
-use lactose_core::{Error, ErrorKind, Result};
+use lactose_core::{Error, ErrorKind, Result, Tick};
 use lactose_ecs::{RegionConfig, RegionId, WorldKind};
 use lactose_math::{Scalar, Vec3};
 use lactose_physics_api::{PhysicsConfig, SNAPSHOT_NAME};
@@ -126,6 +126,19 @@ fn honoured(
         return Err(Error::new(
             ErrorKind::Unsupported,
             format!("the checkpoint holds bytes of service {key:016x}, which this build lacks"),
+        ));
+    }
+    // A fresh world starts at tick zero and the start of its journal restores nothing. Every
+    // other checkpoint was taken with the solver's bytes, and without them the replay would
+    // step another solver, to a hash that differs some ticks later.
+    let start = Checkpoint::start(Tick(0), checkpoint.next_net_id);
+    if !checkpoint.services.contains_key(&physics) && *checkpoint != start {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "the checkpoint at tick {} is no session's start and holds no `{SNAPSHOT_NAME}`",
+                checkpoint.tick.0
+            ),
         ));
     }
     Ok(atlas)
@@ -356,4 +369,105 @@ impl<'a> Store<'a> {
 fn baseline_of(load: &JournalLoad) -> (AssetId, Option<AssetVersion>) {
     let id = RegionBaseline::id(load.baseline_hash);
     (id, load.assets.as_ref().and_then(|table| table.get(id)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use lactose_asset::RegionBaselineLoader;
+    use lactose_asset_api::{AssetFailure, AssetSet, Loader};
+    use lactose_bundle::{ComponentData, Overlay};
+    use lactose_core::{ComponentKey, PlayerId};
+    use lactose_ecs::RegionMode;
+    use lactose_sim::{PlayerSample, ReadinessChange, SessionEvent, TimeScale};
+
+    use super::*;
+    use crate::server::tests::Answers;
+
+    /// The baseline of a region that names `assets`, published in `store` at `version`: its
+    /// hash, and the table that names it.
+    fn published(store: &Answers, assets: AssetSet, version: u64) -> (u64, VersionTable) {
+        let baseline = Baseline::from_rows(assets, [], []).unwrap();
+        let (id, cooked) = RegionBaseline::cook(&baseline);
+        let asset = RegionBaselineLoader.load(&cooked.bytes, &[]).unwrap();
+        let version = AssetVersion::from_bits(version).unwrap();
+        store.publish(UntypedHandle::new(id, version, asset));
+        (baseline.content_hash(), VersionTable::from_iter([(id, version)]))
+    }
+
+    /// Every field of a frame reaches the input the replay steps, and every field of that
+    /// input the frame a server records: a frame with each of them set goes round. Every type
+    /// is written or taken apart with no `..`, so a field added to one fails the build here.
+    #[test]
+    fn a_frame_with_every_field_set_is_the_input_a_replay_steps() {
+        let executor = Executor::builder().frame_workers(1).background_workers(1).build().unwrap();
+        let answers = Arc::new(Answers::default());
+        let (baseline, table) = published(&answers, AssetSet::new(), 2);
+        let named = AssetSet::from_iter([RegionBaseline::id(baseline)]);
+        let (_, entering) = published(&answers, named, 3);
+        let load = JournalLoad {
+            seed: 4,
+            mode: RegionMode::Simulated,
+            baseline_hash: baseline,
+            overlay: Some(Arc::new(Overlay::new(baseline, [], []).unwrap())),
+            resources: vec![ComponentData { component: ComponentKey(5), bytes: vec![6, 7] }],
+            transient_resources: vec![ComponentKey(8)],
+            assets: Some(table),
+        };
+        let player = PlayerId(9);
+        let frame = JournalFrame {
+            tick: Tick(10),
+            time_scale: Some(TimeScale { thousandths: 11 }),
+            failures: vec![AssetFailure {
+                id: AssetId::from_name("replay_test/failed"),
+                version: AssetVersion::from_bits(12),
+                kind: ErrorKind::Unsupported,
+            }],
+            unloaded: BTreeSet::from([RegionId(13)]),
+            loaded: BTreeMap::from([(RegionId(14), load)]),
+            assets: BTreeMap::from([(RegionId(15), entering)]),
+            modes: BTreeMap::from([(RegionId(16), RegionMode::Replicated)]),
+            sessions: BTreeMap::from([(player, SessionEvent::Join { region: RegionId(17) })]),
+            readiness: BTreeMap::from([((player, RegionId(18)), ReadinessChange::Ready)]),
+            inputs: BTreeMap::from([(
+                player,
+                PlayerSample { input_tick: Tick(19), substituted: true, sample: vec![20] },
+            )]),
+            hash: None,
+        };
+
+        let mut store = Store::new(&executor, answers);
+        let input = executor.block_on(store.input(frame.clone())).unwrap();
+        assert_eq!(JournalFrame::record(frame.tick, &input), frame);
+        let TickInput {
+            time_scale,
+            failures,
+            unloaded,
+            loaded,
+            assets,
+            modes,
+            sessions,
+            readiness,
+            inputs,
+        } = input;
+        assert!(time_scale.is_some() && !readiness.is_empty() && !inputs.is_empty());
+        assert_eq!([failures.len(), unloaded.len(), assets.len(), modes.len()], [1; 4]);
+        assert_eq!([sessions.len(), loaded.len()], [1; 2]);
+        for bundle in loaded.into_values() {
+            let RegionBundle {
+                seed,
+                mode,
+                baseline: loads,
+                overlay,
+                resources,
+                transient_resources,
+                assets,
+            } = bundle;
+            assert_eq!((seed, mode, loads.content_hash()), (4, RegionMode::Simulated, baseline));
+            assert!(overlay.is_some() && assets.is_some());
+            assert_eq!([resources.len(), transient_resources.len()], [1; 2]);
+        }
+        executor.shutdown();
+    }
 }

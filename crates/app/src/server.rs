@@ -701,6 +701,8 @@ impl Server {
         frames: &mut (dyn FnMut(Tick) -> Option<TickInput> + Send),
     ) -> core::result::Result<(Self, Ticks), Box<Failed>> {
         let mut server = self;
+        // A paused server has no tick due, and its journal's segments go on all the same.
+        server.core.recorder.poll(executor);
         if server.core.time_scale.is_paused() {
             // The pacer stopped with what it owed when the pause was carried, and a paused
             // pacer still pays out what it owes: forgetting it keeps the world paused, and
@@ -1444,14 +1446,14 @@ pub(crate) mod tests {
     /// A store whose holds answer `Ready` once every asset of their set is published here,
     /// and `Pending` until then. Publishing moves the generation.
     #[derive(Default)]
-    struct Answers {
+    pub(crate) struct Answers {
         published: std::sync::Mutex<BTreeMap<AssetId, UntypedHandle>>,
         stalled: Stalled,
         generation: AtomicU64,
     }
 
     impl Answers {
-        fn publish(&self, handle: UntypedHandle) {
+        pub(crate) fn publish(&self, handle: UntypedHandle) {
             let mut published = self.published.lock().unwrap_or_else(PoisonError::into_inner);
             published.insert(handle.id(), handle);
             self.generation.fetch_add(1, Ordering::Relaxed);

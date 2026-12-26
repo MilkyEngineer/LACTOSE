@@ -116,9 +116,9 @@ impl Recorder {
         matches!(self.journal, Journaling::Writing(_)).then(|| JournalFrame::record(tick, input))
     }
 
-    /// Reads whether the segment in flight has ended, and starts the next that waits. Once a
-    /// step, whether or not its tick will run, so that a failure shows from the first step
-    /// after the task reported it.
+    /// Reads whether the segment in flight has ended, and starts the next that waits. At each
+    /// step, whether or not its tick will run, and at each frame, due tick or none, so that a
+    /// failure shows from the first of either after the task reported it.
     pub(crate) fn poll(&mut self, executor: &Executor) {
         self.advance(|writer| writer.poll(executor));
     }
@@ -176,7 +176,7 @@ impl Writer {
     /// `previous`, and the next that waits started.
     fn poll(&mut self, executor: &Executor) -> core::result::Result<(), Failure> {
         let Some(task) = &mut self.in_flight else { return Ok(()) };
-        // Nobody is woken: the next step looks again.
+        // Nobody is woken: the next step or frame looks again.
         let ended = Pin::new(task).poll(&mut Context::from_waker(Waker::noop()));
         match ended {
             Poll::Pending => Ok(()),

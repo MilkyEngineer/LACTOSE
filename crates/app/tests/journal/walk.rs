@@ -129,7 +129,7 @@ fn stack(world: &mut World, region: RegionId) -> Result<()> {
 }
 
 /// The region of `cell`: the terrain's cells are the scene's constant, and its IDs its GUIDs'.
-fn at(content: &Content, cell: [i32; 2]) -> RegionId {
+pub(super) fn at(content: &Content, cell: [i32; 2]) -> RegionId {
     let entry = content.cooked.layout.entries().iter().find(|entry| [entry.x, entry.y] == cell);
     RegionId(entry.expect("a region of the terrain").region)
 }
@@ -286,7 +286,8 @@ fn lie(world: &World) -> bool {
     boxes.iter().filter(held).count() >= 2
 }
 
-/// A header's values are the replay's: each one changed is a world that hashes apart.
+/// A header's values are the replay's, and so are a checkpoint's and a frame's: each one
+/// changed is a world that hashes apart. `restored` has the values this session lacks.
 #[test]
 fn a_replay_builds_its_world_from_the_header_and_the_whole_checkpoint() {
     type Edit = fn(&mut Journal);
@@ -296,7 +297,6 @@ fn a_replay_builds_its_world_from_the_header_and_the_whole_checkpoint() {
     let budget: Edit = |journal| journal.header.region_collision_bytes = 1;
     let policy: Edit = |journal| journal.header.policy.activation_radius = 0;
     let pinned: Edit = |journal| journal.header.pinned.clear();
-    let solver: Edit = |journal| journal.checkpoint.services.clear();
     let anchors: Edit = |journal| journal.checkpoint.session.anchors.clear();
     // The rows a load brings move the counter past themselves, so only a counter that an entity
     // gone by the checkpoint moved shows, as this one does at the traveller's second join.
@@ -305,6 +305,13 @@ fn a_replay_builds_its_world_from_the_header_and_the_whole_checkpoint() {
     };
     let disk = Disk::new();
     let content = content();
+    // The walkers' region is told a table of one entry less than the one it loaded with.
+    let table: Edit = |journal| {
+        let told = journal.frames.iter().find_map(|frame| frame.loaded.get(&region()));
+        let told = told.unwrap().assets.as_ref().unwrap();
+        let fewer = told.iter().skip(1).collect();
+        journal.frames[99].assets.insert(region(), fewer);
+    };
     let journals = [0, CHECKPOINT].map(|checkpoint| {
         let directory = disk.directory(&checkpoint.to_string());
         let mut session = server(&disk.executor, world(&content), &content);
@@ -323,7 +330,7 @@ fn a_replay_builds_its_world_from_the_header_and_the_whole_checkpoint() {
         ("the collision budget", budget, 0),
         ("the policy", policy, 0),
         ("the pinned set", pinned, 0),
-        ("the solver", solver, 1),
+        ("a table that enters", table, 0),
         ("the anchors", anchors, 1),
         ("the counter", counter, 1),
     ];
