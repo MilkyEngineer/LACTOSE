@@ -32,6 +32,9 @@ lactose-input.workspace = true
 # The file IO pool: started by the headless app, which creates the save directory with
 # `Io::create_dir_all` and writes the slot with `Io::replace` (architecture section 15.3).
 lactose-io.workspace = true
+# Gravity as a journal's header holds it: its canonical bits, back into the vector the
+# physics configuration takes (D201).
+lactose-math.workspace = true
 # The staged inbox a client world holds, the gather state the server's frame takes, the
 # relevance message a region becomes.
 lactose-net-api.workspace = true
@@ -82,8 +85,6 @@ game-sim.workspace = true
 # `tests/shown.rs`: the sample the render side latches, which the binary publishes and
 # `lactose-app` never names.
 lactose-input-host.workspace = true
-# The SOUR sketch's body: where it starts, the shape it has, how fast its input steers it.
-lactose-math.workspace = true
 # The compile-only sketches in `tests/` write a game crate the way `game-sim` will: its
 # components through the reflect macros.
 lactose-reflect.workspace = true

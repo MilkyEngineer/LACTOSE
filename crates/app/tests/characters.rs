@@ -131,20 +131,20 @@ fn probe_order(registration: &mut Registration) {
 
 // ---- The session ----
 
-fn region() -> RegionId {
+pub(crate) fn region() -> RegionId {
     RegionId(Walkers::region())
 }
 
 /// The scene cooked, in a store over one pack of its assets and the walker's simulation
 /// assets.
-struct Content {
-    cooked: CookedWorld,
+pub(crate) struct Content {
+    pub(crate) cooked: CookedWorld,
     /// The walkers' region's heights, decoded from the cooked bytes.
     tile: HeightTile,
     /// The walker's assets that the walkers' region's table must hold.
     walker: BTreeSet<AssetId>,
     /// The store's own executor, held while it is used.
-    executor: Executor,
+    pub(crate) executor: Executor,
     _io: Io,
     /// Last, so that what reads the pack is dropped before it is removed.
     _dir: PackDir,
@@ -170,7 +170,7 @@ impl Drop for PackDir {
     }
 }
 
-fn content() -> Content {
+pub(crate) fn content() -> Content {
     let mut assets = Walkers::cook().unwrap();
     assets.extend(Walkers::sim_assets().unwrap());
     let mut pack = PackBuilder::new();
@@ -230,7 +230,10 @@ fn pinning(
 }
 
 /// The world over `content` with `pinned` pinned, which waits for each load it asks for.
-fn pinned_world(content: &Content, pinned: impl IntoIterator<Item = RegionId>) -> WorldConfig {
+pub(crate) fn pinned_world(
+    content: &Content,
+    pinned: impl IntoIterator<Item = RegionId>,
+) -> WorldConfig {
     let atlas = RegionAtlas::from_layout(&content.cooked.layout).unwrap();
     let regions = RegionControl::Anchored { atlas, pinned: pinned.into_iter().collect() };
     let mut world = WorldConfig { regions, ..WorldConfig::headless() };
@@ -250,7 +253,7 @@ fn reported(executor: &Executor, server: Server, input: TickInput) -> (Server, S
 }
 
 /// One step, which refuses nothing and reports no asset failure.
-fn step(executor: &Executor, server: Server, input: TickInput) -> Server {
+pub(crate) fn step(executor: &Executor, server: Server, input: TickInput) -> Server {
     let (server, output) = reported(executor, server, input);
     let clean = output.failures.is_empty() && output.refusals.is_empty();
     assert!(clean, "at {}: {:?} {:?}", server.tick().0, output.failures, output.refusals);

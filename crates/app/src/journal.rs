@@ -2,18 +2,11 @@
 //! reader's file access, the replay driver, and the boundary build ID a journal and the
 //! handshake carry. The journal's shape, its bytes and the rules of reading one are
 //! `lactose_sim::journal`'s; this module is what needs a world, a store, the IO pool or
-//! the build.
-//!
-//! Facade: every signature is final and every body is `todo!()` until lane `journal`
-//! builds it ([`handshake`] is lane `server-net`'s). `README.md`, "The session", states
-//! each rule.
+//! the build. `README.md`, "The session", states each rule. [`handshake`] is a facade
+//! until lane `server-net` builds it.
 
-#![allow(
-    dead_code,
-    unused_variables,
-    reason = "facade: the bodies are todo!() until lanes `journal` and `server-net` build \
-              them; the lane that removes the last removes this"
-)]
+mod replay;
+mod writer;
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -23,13 +16,15 @@ use std::task::{Context, Poll};
 use lactose_core::{ErrorKind, Result, Tick};
 use lactose_io::Io;
 use lactose_net_host::handshake::{BoundaryBuildId, CookedDataHash, Handshake};
-use lactose_sim::journal::{Journal, JournalEnd, SessionId};
+use lactose_sim::journal::{Journal, JournalEnd, JournalReader, SessionId, segment_name};
 use lactose_task::Executor;
 
 use crate::game::Game;
 use crate::server::{Server, ServerError};
 use crate::stream::CookedWorld;
 use crate::world::WorldConfig;
+
+pub(crate) use writer::{Origin, Recorder};
 
 /// The most full segments a journal's writer holds behind the one being written: ten, the
 /// frames of ten seconds of ticks.
@@ -136,7 +131,8 @@ impl Server {
         io: Io,
         config: JournalConfig,
     ) -> JournalStart<'_> {
-        todo!()
+        let run = async move { Ok(self.begin_journal(executor, io, config).await?) };
+        JournalStart { run: Box::pin(run) }
     }
 
     /// Stops the journal cleanly: waits for the segment in flight, writes every full
@@ -157,14 +153,14 @@ impl Server {
     /// whole segment, the last whose replace ended (`JournalEnd::Missing`), since a
     /// replace leaves a whole file or none.
     pub fn stop_journal(self, executor: &Executor) -> JournalStop<'_> {
-        todo!()
+        JournalStop { run: Box::pin(async move { Ok(self.end_journal(executor).await) }) }
     }
 
     /// What the journal is doing, as of the last step: a segment's failure shows here from
     /// the first step after its task reported it.
     #[must_use]
     pub fn journal(&self) -> JournalState {
-        todo!()
+        self.recorder().state()
     }
 }
 
@@ -206,7 +202,19 @@ impl Future for JournalStop<'_> {
 /// reader's refusal, by the one order of checks the reader states. The future owns its
 /// handle to the pool and borrows nothing.
 pub fn read_journal(io: &Io, directory: impl Into<PathBuf>) -> JournalRead {
-    todo!()
+    let (io, directory) = (io.clone(), directory.into());
+    let run = async move {
+        let mut reader = JournalReader::new();
+        while let Some(number) = reader.wants() {
+            match io.read_file(directory.join(segment_name(number))).await {
+                Ok(segment) => reader.give(Some(&segment))?,
+                Err(error) if error.kind() == ErrorKind::NotFound => reader.give(None)?,
+                Err(error) => return Err(error),
+            }
+        }
+        reader.finish()
+    };
+    JournalRead { run: Box::pin(run) }
 }
 
 /// A journal and where it ended, or the reader's refusal.
@@ -286,7 +294,7 @@ pub fn replay<'a>(
     cooked: CookedWorld,
     journal: Journal,
 ) -> Replay<'a> {
-    todo!()
+    Replay { run: Box::pin(replay::run(executor, *game, cooked, journal)) }
 }
 
 /// [`replay`] in flight.
@@ -370,6 +378,7 @@ const BUILD_ID: BoundaryBuildId = match u64::from_str_radix(env!("LACTOSE_BOUNDA
 ///
 /// Fails as the game's registry fails to build. Lane `server-net` builds it and the
 /// server's log line; lane `client-worlds` the client's.
+#[expect(unused_variables, reason = "facade: lane `server-net` builds the body")]
 pub fn handshake(game: &Game, config: &WorldConfig, cooked: CookedDataHash) -> Result<Handshake> {
     todo!()
 }
