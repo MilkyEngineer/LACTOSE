@@ -1,6 +1,7 @@
 //! What lookups read, off the store's lock (`README.md`, "Lookups off the store's lock"):
 //! the published versions with their handles, each asset's current version, the recorded
-//! failures, the live holds' sets and tables, the generation and the residency reading, as one value.
+//! failures, the live holds' sets and tables, the generation and the residency reading, as
+//! one value.
 //!
 //! A step builds the next value under the store's lock and puts it into the first slot and
 //! then the second before it releases that lock; a lookup tries a read of the first slot,

@@ -144,7 +144,7 @@ which says whether the table has a session's rows.
 |---|---|---|
 | Lane `journal` | Every signature it fills in this crate and in `lactose-sim`, the order of a start, what a step records, when a segment is handed over and what a failed write does, what a replay builds from and refuses, the build script it adds and the check that holds a member's build script to its manifest | Module `journal`; "The session", *The journal's writer*, *Reading and replaying*, *The boundary build ID*; `tests/journal.rs`, `tests/build_id.rs` |
 | Lane `server-net` | The frame of a server with clients in order, the seat rules, what a recorded run fixes, the driver's query, the handshake's values and the line it logs of them, and the policy's row for a drop | Module `net_server`, `handshake`; "The session", *A server with clients*, *Seats*, *A request's state*; `tests/session.rs`, section 2 |
-| Lane `client-worlds` | The replicated world and its steps, the pool, the hold and its limit, a region's tries and the holds they take on the store, the four faults and a region's standing, what is acknowledged and what is asked, each as a row of one table, the model of that table it ports over the real client, and the one older signature it changes | Module `hold`, `ClientOutput`; "The session", *A client's two worlds*, *A region's content*; `tests/content.rs`; `crates/asset-api/README.md`, "Residency", *A hold on a table*, which lane `table-hold` builds first; `tests/session.rs`, section 3 |
+| Lane `client-worlds` | The replicated world and its steps, the pool, the hold and its limit, a region's tries and the holds they take on the store, the four faults and a region's standing, what is acknowledged and what is asked, each as a row of one table, the model of that table it ports over the real client, and the one older signature it changes | Module `hold`, `ClientOutput`; "The session", *A client's two worlds*, *A region's content*; `tests/content.rs`; `crates/asset-api/README.md`, "Residency", *A hold on a table*; `tests/session.rs`, section 3 |
 | Lane `hold`; `game-sim`'s mover (`net-scene`) | Readiness as the frame's field and the record a system reads; who puts the entries in | `crates/sim/README.md`, "Readiness"; "The session", *Seats*, *Readiness*; `crates/sim/tests/session.rs` |
 | Lane `save-paths` | A source for a saved section that cannot load | `Source::Section`, `Log`; `ErrorPolicy::MILESTONE_4` |
 | Lane `server-regions` | That a frame of joins with no readiness holds nobody, so its recorded stream stands | `crates/sim/README.md`, "Readiness", *Which worlds hold*; `tests/session.rs`, section 4 |
@@ -5018,10 +5018,6 @@ game's crates, so the first step an engine type needs adds that registration poi
   hold, a region's tries by the table of *A region's content*, what
   `ClientOutput::request`, `ready` and `held` carry, and the port of `tests/content.rs`
   over the real client.
-  Lane `table-hold`, with the two stores it builds `AssetResidency::hold_table` in:
-  the same method of the store `CookedWorld::empty` gives (`stream.rs`), which
-  publishes nothing, so a hold on a table that names a version answers `Failed` with
-  `NotFound` and a hold on an empty table `Ready`.
 - The reset of a kept region to its cooked state, and with it the call `lactose-ecs`
   would gain to remove a bind: no path of milestone 4 discards a kept record, so
   neither is built ("The session", *A kept region's reset*; D201).

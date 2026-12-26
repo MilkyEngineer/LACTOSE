@@ -13,7 +13,7 @@ use common::*;
 use lactose_asset::{RegionBaseline, RegionBaselineLoader, Storage};
 use lactose_asset_api::{
     AssetCatalog, AssetId, AssetResidency, AssetSet, CookedAsset, ErasedLoader, LoadPriority,
-    VersionCheck,
+    Readiness, VersionCheck,
 };
 use lactose_bundle::{Baseline, BaselineRow, ComponentData, ComponentSchema, FieldLayout};
 use lactose_core::{ComponentKey, FieldId, NetId};
@@ -445,6 +445,102 @@ fn a_region_sized_hold_and_release() {
             ms(kept),
             ms(unloading),
         );
+        env.shutdown();
+    }
+}
+
+/// A hold on a table of a region's size, beside the hold on the region's set: the step that
+/// accepts every load, `pinned` while they load and once it is `Ready`, a second hold with
+/// every version resident, its release, and the last release, which unloads them. The two
+/// sizes are the cooked fixtures' largest regions, counted over their layouts and baselines
+/// (`tools/scene-gen`): `walkers`' region at the cell (0, 0) names 6 assets, reaches 10 and
+/// declares 7 dependencies among them; each of `field-500k`'s 144 names its block and 64
+/// meshes, the block declares the meshes and each mesh one material, so its table has 129
+/// entries. The content is a few bytes, since a step reads none.
+#[test]
+#[ignore = "a measurement: `--release --run-ignored only --no-capture`"]
+fn a_table_hold_of_a_regions_size() {
+    const TRIES: usize = 201;
+    let name = |scene: &str, at: usize| id(&format!("{scene} {at}"));
+    let asset = |scene: &str, at: usize, declares: Vec<usize>| {
+        let declares = declares.into_iter().map(|at| name(scene, at));
+        (name(scene, at), text(format!("{scene} {at}").as_bytes(), declares))
+    };
+    let walkers: Vec<_> = (0..10)
+        .map(|at| {
+            let declares = match at {
+                0 => (6..10).collect(),
+                1 => (6..9).collect(),
+                _ => Vec::new(),
+            };
+            asset("walkers", at, declares)
+        })
+        .collect();
+    let field: Vec<_> = (0..129)
+        .map(|at| {
+            let declares = match at {
+                0 => (1..65).collect(),
+                1..65 => vec![at + 64],
+                _ => Vec::new(),
+            };
+            asset("field-500k", at, declares)
+        })
+        .collect();
+    for (scene, set, assets) in [("walkers", 6, walkers), ("field-500k", 65, field)] {
+        let env = Env::long("measure_table_hold");
+        let (loaders, _) = test_loaders();
+        let store = env.store(loaders);
+        env.provide(&store, &assets);
+        let set = set_of(assets[..set].iter().map(|(asset, _)| *asset));
+        let table = table_of(assets.iter().map(|(asset, cooked)| (*asset, cooked.version())));
+        for on_table in [true, false] {
+            let take = || {
+                if on_table { store.hold_table(&table, NOW) } else { store.hold(&set, NOW) }
+            };
+            let mut times: [Vec<Duration>; 6] = Default::default();
+            for _ in 0..TRIES {
+                let start = Instant::now();
+                let first = take();
+                times[0].push(start.elapsed());
+                let start = Instant::now();
+                std::hint::black_box(store.pinned(first));
+                times[1].push(start.elapsed());
+                env.settle(&store);
+                let start = Instant::now();
+                let answer = store.pinned(first).and_then(Readiness::ready);
+                times[2].push(start.elapsed());
+                assert_eq!(answer.expect("resident").table(), &table, "the set reaches the table");
+                let start = Instant::now();
+                let second = take();
+                times[3].push(start.elapsed());
+                let start = Instant::now();
+                store.release(second).unwrap();
+                times[4].push(start.elapsed());
+                let start = Instant::now();
+                store.release(first).unwrap();
+                times[5].push(start.elapsed());
+            }
+            let on = if on_table { "table" } else { "set" };
+            println!("{scene}, {} entries, a hold on its {on}:", table.len());
+            let calls = [
+                "hold accepting every load",
+                "pinned while they load",
+                "pinned, ready",
+                "hold with all resident",
+                "release that keeps all",
+                "release that unloads all",
+            ];
+            for (call, times) in calls.iter().zip(&mut times) {
+                times.sort();
+                let us = |at: usize| times[at].as_secs_f64() * 1e6;
+                println!(
+                    "  {call}: median {:.1} us, p95 {:.1} us, longest {:.1} us",
+                    us(TRIES / 2),
+                    us(TRIES * 95 / 100),
+                    us(TRIES - 1),
+                );
+            }
+        }
         env.shutdown();
     }
 }
