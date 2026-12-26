@@ -10,8 +10,10 @@
 //! joins again. A stack of dynamic boxes falls onto the terrain among the walkers and lies on
 //! it before the checkpoint. Every system is a library's; the applier is this file's.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use game_sim::walk;
 use lactose_app::{
@@ -19,11 +21,11 @@ use lactose_app::{
     build_server, replay,
 };
 use lactose_core::{PlayerId, Result, StableKey, Tick};
-use lactose_ecs::{RegionId, World};
+use lactose_ecs::{RegionId, RegionMode, World};
 use lactose_input::{Axis2, PlayerInput, player_entity};
 use lactose_math::{Scalar, Vec3};
 use lactose_physics_api::{BodyType, Collider, RigidBody, Shape, Transform, Velocity, snapshot};
-use lactose_sim::journal::{Journal, JournalEnd, SEGMENT_TICKS};
+use lactose_sim::journal::{Journal, JournalEnd, SEGMENT_TICKS, segment_name};
 use lactose_sim::{
     PlayerSample, RegionPolicy, SessionApplier, SessionEvent, StreamingTarget, TickInput,
 };
@@ -224,6 +226,7 @@ fn a_streamed_session_replays_from_its_start_and_from_a_checkpoint_with_contacts
     let second = disk.directory("second");
     let mut session = server(&disk.executor, config, &content);
     let mut supported = 0;
+    let mut modes = BTreeMap::new();
     for tick in 1..=TICKS {
         session = step(&disk.executor, session, input(tick, &content));
         assert_eq!(session.hash().unwrap(), hashes[tick as usize - 1], "at {tick}");
@@ -235,12 +238,17 @@ fn a_streamed_session_replays_from_its_start_and_from_a_checkpoint_with_contacts
             assert_eq!(supported, 10, "two boxes have lain for ten ticks");
             let row = player_entity(world, TRAVELLER).expect("the traveller is in");
             assert!(world.get::<StreamingTarget>(row).is_some());
+            modes = world.regions().map(|id| (id, world.region_mode(id).unwrap())).collect();
             session = started(&disk, session, &second);
         }
     }
     let (session, state) = stopped(&disk, session);
     assert!(matches!(state, JournalState::Stopped { .. }), "{state:?}");
     session.shutdown();
+
+    for mode in [RegionMode::Simulated, RegionMode::Frozen] {
+        assert!(modes.values().any(|&other| other == mode), "no region is {mode:?}: {modes:?}");
+    }
 
     // Each over a store that never streamed, from the journal alone.
     let theirs = crate::characters::content();
@@ -249,6 +257,10 @@ fn a_streamed_session_replays_from_its_start_and_from_a_checkpoint_with_contacts
         assert_eq!(end, JournalEnd::Stopped);
         let recorded: Vec<_> = journal.frames.iter().map(|frame| frame.hash.unwrap()).collect();
         assert_eq!(recorded, hashes[checkpoint as usize..]);
+        // The policy sets a mode again at the next sync point, so no hash tells a wrong one.
+        let loads = journal.checkpoint.regions.iter();
+        let recorded: BTreeMap<_, _> = loads.map(|(&region, load)| (region, load.mode)).collect();
+        assert_eq!(recorded, if checkpoint == 0 { BTreeMap::new() } else { modes.clone() });
         let report = replayed(&disk.executor, &theirs, journal).unwrap();
         assert_eq!(report, equal(checkpoint, TICKS - checkpoint));
     }
@@ -286,6 +298,11 @@ fn a_replay_builds_its_world_from_the_header_and_the_whole_checkpoint() {
     let pinned: Edit = |journal| journal.header.pinned.clear();
     let solver: Edit = |journal| journal.checkpoint.services.clear();
     let anchors: Edit = |journal| journal.checkpoint.session.anchors.clear();
+    // The rows a load brings move the counter past themselves, so only a counter that an entity
+    // gone by the checkpoint moved shows, as this one does at the traveller's second join.
+    let counter: Edit = |journal| {
+        journal.checkpoint.next_net_id = journal.checkpoint.next_net_id.saturating_add(1);
+    };
     let disk = Disk::new();
     let content = content();
     let journals = [0, CHECKPOINT].map(|checkpoint| {
@@ -308,6 +325,7 @@ fn a_replay_builds_its_world_from_the_header_and_the_whole_checkpoint() {
         ("the pinned set", pinned, 0),
         ("the solver", solver, 1),
         ("the anchors", anchors, 1),
+        ("the counter", counter, 1),
     ];
     for (what, edit, of) in cases {
         let mut journal = journals[of].clone();
@@ -356,6 +374,100 @@ fn a_server_started_from_a_save_is_journaled_before_its_first_step() {
     assert_eq!((journal.checkpoint.regions.len(), journal.checkpoint.services.len()), (0, 1));
     let report = replayed(&disk.executor, &content, journal).unwrap();
     assert_eq!(report, equal(SAVED, LAST - SAVED));
+    disk.end();
+    content.executor.shutdown();
+}
+
+// ---- What it costs ----
+
+/// The bytes of each segment of `directory`, in number order.
+fn sizes(directory: &Path) -> Vec<u64> {
+    let size = |number| std::fs::metadata(directory.join(segment_name(number))).ok();
+    (0..).map_while(size).map(|file| file.len()).collect()
+}
+
+/// README's figures of the journal: what a step that records costs over one that does not,
+/// with the world hash as its own figure, and the bytes of a segment and of a checkpoint. In
+/// release: `cargo nextest run --release -p lactose-app --run-ignored only --no-capture
+/// journal::walk::measure`.
+#[test]
+#[ignore = "a measurement, run in release on an idle machine"]
+fn measure_a_recording_step() {
+    const WARM: u32 = 60;
+    const STEPS: u32 = 1_200;
+    let disk = Disk::new();
+    let content = content();
+    let milliseconds = |samples: &mut Vec<Duration>| {
+        samples.sort_unstable();
+        let at = |part: usize| samples[(samples.len() - 1) * part / 100].as_secs_f64() * 1e3;
+        format!("p50 {:.3} p95 {:.3} p99 {:.3} max {:.3} ms", at(50), at(95), at(99), at(100))
+    };
+    let mut off = Vec::new();
+    let mut on = Vec::new();
+    let mut hashes = Vec::new();
+    let mut behind = 0;
+    for run in 0..6 {
+        let records = run % 2 == 1;
+        let directory = disk.directory(&format!("steady-{run}"));
+        let mut session = server(&disk.executor, world(&content), &content);
+        if records {
+            session = started(&disk, session, &directory);
+        }
+        let mut rows = 0;
+        for tick in 1..=WARM + STEPS {
+            let mut frame = TickInput::default();
+            if tick == 1 {
+                frame.sessions.insert(WALKER, SessionEvent::Join { region: region() });
+            }
+            let began = Instant::now();
+            session = step(&disk.executor, session, frame);
+            let took = began.elapsed();
+            if tick <= WARM {
+                continue;
+            }
+            if let JournalState::Writing { next } = session.journal() {
+                on.push(took);
+                let written = |number: &u32| directory.join(segment_name(*number)).exists();
+                let landed = (1..next).rev().find(written).unwrap_or(0);
+                behind = behind.max(next - 1 - landed);
+            } else {
+                off.push(took);
+                let began = Instant::now();
+                session.hash().unwrap();
+                hashes.push(began.elapsed());
+            }
+            rows = loaded(session.simulation().world())
+                .into_iter()
+                .map(|region| session.simulation().world().entities_in(region).count())
+                .sum();
+        }
+        let (session, state) = stopped(&disk, session);
+        session.shutdown();
+        println!("run {run}: {rows} rows, {state:?}, segments of {:?} bytes", sizes(&directory));
+    }
+    println!("a step that records nothing: {}", milliseconds(&mut off));
+    println!("a step that records: {}", milliseconds(&mut on));
+    println!("the world hash alone: {}", milliseconds(&mut hashes));
+    println!("full segments not on disk after a step, at most: {behind}");
+
+    for checkpoint in [0, CHECKPOINT] {
+        let directory = disk.directory(&format!("streamed-{checkpoint}"));
+        let mut session = server(&disk.executor, world(&content), &content);
+        for tick in 1..=TICKS {
+            if tick == checkpoint + 1 {
+                session = started(&disk, session, &directory);
+            }
+            session = step(&disk.executor, session, input(tick, &content));
+        }
+        stopped(&disk, session).0.shutdown();
+        println!("streamed, from tick {checkpoint}: segments of {:?} bytes", sizes(&directory));
+        let (journal, _) = read(&disk, &directory).unwrap();
+        let solver: usize = journal.checkpoint.services.values().map(Vec::len).sum();
+        println!("  {} regions, {solver} bytes of the solver", journal.checkpoint.regions.len());
+        let began = Instant::now();
+        let report = replayed(&disk.executor, &content, journal).unwrap();
+        println!("  replayed {} frames in {:?}", report.equal, began.elapsed());
+    }
     disk.end();
     content.executor.shutdown();
 }

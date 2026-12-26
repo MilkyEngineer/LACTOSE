@@ -264,6 +264,8 @@ fn a_tree_the_script_cannot_read_is_refused() {
     tree.write("Cargo.toml", ROOT);
     tree.write("crate-tiers.toml", "[boundary]\ncrates = [1]\n");
     assert_eq!(tree.refused(), "crate-tiers.toml: `[boundary] crates` is no list of names");
+    fs::remove_file(tree.0.join("crate-tiers.toml")).unwrap();
+    assert!(tree.refused().starts_with("crate-tiers.toml: "));
 }
 
 #[cfg(unix)]

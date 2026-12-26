@@ -1,10 +1,11 @@
 //! What the lanes of milestone 4 write against the session surface of `lactose-app`
 //! (D201), one section a lane, and the table of `ErrorPolicy::MILESTONE_4`, which runs.
 //!
-//! Sections 1 to 7 are compile-only: they are type-checked and never run, since every
-//! body they reach is `todo!()` until its lane builds it. They pin the signatures
-//! `README.md`, "The session", promises: a change that breaks one is a signature change to
-//! list. Section 8 runs: the policy's table is implemented.
+//! Section 1 was the journal's, which `journal.rs` runs instead. Sections 2 to 7 are
+//! compile-only: they are type-checked and never run, since a body they reach is `todo!()`
+//! until its lane builds it. They pin the signatures `README.md`, "The session", promises: a
+//! change that breaks one is a signature change to list. Section 8 runs: the policy's table
+//! is implemented.
 //!
 //! Lanes `hold` and `net-scene` write against `lactose-sim` alone (`TickInput::readiness`,
 //! `PlayerReadiness`), and their sketch is `crates/sim/tests/session.rs`.
@@ -18,12 +19,11 @@ use std::time::Instant;
 
 use lactose_app::{
     Client, ClientError, CookedWorld, DOCUMENT_DELAY_TICKS, ErrorPolicy, Game, JournalConfig,
-    JournalState, MAX_WAITING_SEGMENTS, NetPace, NetServerConfig, NetStats, RegionFault, RegionOut,
-    ReplayReport, RequestState, Response, Seat, Server, Source, Start, WorldConfig,
-    boundary_build_id, build_server, handshake, read_journal, replay, serve,
+    NetPace, NetServerConfig, NetStats, RegionFault, RegionOut, RequestState, Response, Seat,
+    Server, Source, Start, WorldConfig, build_server, handshake, read_journal, replay, serve,
 };
 use lactose_asset_api::{AssetResidency, AssetSet, HoldId, LoadPriority, Readiness, VersionTable};
-use lactose_core::{Error, ErrorKind, PlayerId, Result, Tick, xxh64};
+use lactose_core::{Error, ErrorKind, PlayerId, Result, Tick};
 use lactose_ecs::RegionId;
 use lactose_input::PlayerInput;
 use lactose_io::Io;
@@ -36,49 +36,9 @@ use lactose_net::transport::Wait;
 use lactose_net_host::handshake::{CookedDataHash, Handshake};
 use lactose_net_host::interest::{RelevancePolicy, SendBudget};
 use lactose_net_host::transport::{PlayerKey, Transport};
-use lactose_sim::journal::{JournalEnd, SessionId};
+use lactose_sim::journal::JournalEnd;
 use lactose_sim::{SessionEvent, Simulation, TickInput, TimeScale};
 use lactose_task::Executor;
-
-// 1. Lane `journal`: a server records from where it stands, stops cleanly, and what it
-// wrote is read back and replayed to equal hashes.
-
-async fn journal_lane(
-    executor: &Executor,
-    game: &Game,
-    io: Io,
-    server: Server,
-    cooked: CookedWorld,
-    frames: Vec<TickInput>,
-) -> Result<ReplayReport> {
-    let config = JournalConfig { directory: PathBuf::from("journal"), session: SessionId([7; 16]) };
-    let directory = config.directory.clone();
-    let mut server = server.start_journal(executor, io.clone(), config).await?;
-    for frame in frames {
-        let (next, _output) = server.step(executor, frame).await?;
-        server = next;
-        // A segment whose write failed went to the policy, which logs it; the server
-        // runs on, and the state names the first segment that may not be on disk. A disk
-        // that left more than the cap of full segments waiting failed the journal too.
-        if let JournalState::Failed { segment, kind } = server.journal() {
-            let slow = kind == ErrorKind::ResourceExhausted;
-            let waiting: usize = MAX_WAITING_SEGMENTS;
-            break;
-        }
-    }
-    let (server, state) = server.stop_journal(executor).await?;
-    let clean = matches!(state, JournalState::Stopped { .. });
-    server.shutdown();
-
-    let (journal, end) = read_journal(&io, directory).await?;
-    assert_eq!(end, JournalEnd::Stopped);
-    assert_eq!(journal.header.build, boundary_build_id().0);
-    // The header names the game that recorded: a replay handed another refuses.
-    assert_eq!(journal.header.game, xxh64(game.name.as_bytes(), 0));
-    let report = replay(executor, game, cooked, journal).await?;
-    assert!(report.mismatch.is_none());
-    Ok(report)
-}
 
 // 2. Lane `server-net`: a server put over a server end, a recorded run's frames with the
 // network half pumped by hand, the seat a key names, the tables' sizes, and the query of

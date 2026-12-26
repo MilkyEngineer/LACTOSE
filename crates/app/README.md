@@ -54,11 +54,12 @@ hands it, on `crates/render-graph/README.md`, `crates/renderer/README.md` and
 `crates/platform/README.md`, which it may not name (`crate-tiers.toml`,
 `[server_denylist]`; decision 5.11).
 
-**Status of the session: facade (D201).** Modules `journal`, `net_server` and `hold` are
-the final signatures of what milestone 4's session adds: the journal's writer, its reader
-and the replay driver, the boundary build ID and the handshake, a server with clients and
-its seats, a request's state, and what a client with two worlds
-adds to `Client`. Their bodies are `todo!()` and the lanes `journal`, `server-net` and
+**Status of the session (D201): the journal is implemented, and the rest is a facade.**
+Module `journal` holds the journal's writer, its reader, the replay driver and the boundary
+build ID; "Proof for the journal" names what holds them. The handshake and modules
+`net_server` and `hold` are the final signatures of what milestone 4's session adds beside
+them: a server with clients and its seats, a request's state, and what a client with two
+worlds adds to `Client`. Their bodies are `todo!()` and the lanes `server-net` and
 `client-worlds` write them. `ErrorPolicy::MILESTONE_4`, its five sources and
 `Response::Disconnect` are implemented. "The session" below is the contract, and
 `tests/session.rs` the sketch of what each lane writes against it. D201 changes one type
@@ -120,7 +121,7 @@ table it is.
 | `StreamRefusal`, `StreamStats` | Each request the driver could not meet as a value, and the counts beside it (D175, facade) |
 | `RegionScene` | What a shown world's render side is to the driver: a region's arrival and departure at the GPU scene, and whether the scene was made anew (D175; `stream-impl` makes it a supertrait of `RenderSide`) |
 
-| Item (D201, facade) | Purpose |
+| Item (D201; the first four rows are implemented, the others a facade but where a row says so) | Purpose |
 |---|---|
 | `JournalConfig`, `Server::start_journal`, `Server::stop_journal`, `Server::journal`, `JournalState`, `JournalStart`, `JournalStop`, `MAX_WAITING_SEGMENTS` | The journal's writer: where a server's segments go and whose they are, the checkpoint and segment zero at the start, a frame and a hash a step, sixty frames a segment handed to the IO pool one after another, how many may wait for a slow disk, the short last segment of a clean stop, and what the journal is doing |
 | `read_journal`, `JournalRead` | A directory's segments given to `lactose_sim::journal::JournalReader` in number order: the journal and where it ended, or the reader's refusal |
@@ -141,7 +142,7 @@ which says whether the table has a session's rows.
 
 | Consumer | Needs | Where |
 |---|---|---|
-| Lane `journal` | Every signature it fills in this crate and in `lactose-sim`, the order of a start, what a step records, when a segment is handed over and what a failed write does, what a replay builds from and refuses, the build script it adds and the check that holds a member's build script to its manifest | Module `journal`; "The session", *The journal's writer*, *Reading and replaying*, *The boundary build ID*; `tests/session.rs`, section 1 |
+| Lane `journal` | Every signature it fills in this crate and in `lactose-sim`, the order of a start, what a step records, when a segment is handed over and what a failed write does, what a replay builds from and refuses, the build script it adds and the check that holds a member's build script to its manifest | Module `journal`; "The session", *The journal's writer*, *Reading and replaying*, *The boundary build ID*; `tests/journal.rs`, `tests/build_id.rs` |
 | Lane `server-net` | The frame of a server with clients in order, the seat rules, what a recorded run fixes, the driver's query, the handshake's values and the line it logs of them, and the policy's row for a drop | Module `net_server`, `handshake`; "The session", *A server with clients*, *Seats*, *A request's state*; `tests/session.rs`, section 2 |
 | Lane `client-worlds` | The replicated world and its steps, the pool, the hold and its limit, a region's tries and the holds they take on the store, the four faults and a region's standing, what is acknowledged and what is asked, each as a row of one table, the model of that table it ports over the real client, and the one older signature it changes | Module `hold`, `ClientOutput`; "The session", *A client's two worlds*, *A region's content*; `tests/content.rs`; `crates/asset-api/README.md`, "Residency", *A hold on a table*, which lane `table-hold` builds first; `tests/session.rs`, section 3 |
 | Lane `hold`; `game-sim`'s mover (`net-scene`) | Readiness as the frame's field and the record a system reads; who puts the entries in | `crates/sim/README.md`, "Readiness"; "The session", *Seats*, *Readiness*; `crates/sim/tests/session.rs` |
@@ -3761,17 +3762,18 @@ facade changes no manifest.
 **The session** (architecture sections 9.1, 9.3, 9.7, 14, 15.5 and 19; the milestone 4
 plan, decisions 5.2, 5.3, 5.8, 5.9, 5.15, 5.16 and 5.17; D201)
 
-**Status: facade.** Modules `journal`, `net_server` and `hold`, the five sources and the
-response `ErrorPolicy::MILESTONE_4` adds, and three fields of `ClientOutput` are D201's.
-The policy's table is implemented. Every other body is `todo!()`, and no path that stood
-before reaches one. Each rule below is a sentence the lane that builds it names in a test;
-the lane is named at the head of each block. `crates/sim/README.md`, "Readiness" and
-"Journal replay", `crates/net/README.md`, "The server end",
-`crates/net-api/README.md`, "The staged frame", and `crates/asset-api/README.md`,
-"Residency", *A hold on a table*, are the contracts this block builds on and does not
-restate. `tests/session.rs` is the sketch of what each lane writes against it.
+**Status: the journal and the policy's table are implemented, and the rest is a facade.**
+Modules `journal`, `net_server` and `hold`, the five sources and the response
+`ErrorPolicy::MILESTONE_4` adds, and three fields of `ClientOutput` are D201's. Every body
+but the journal's and the table's is `todo!()`, and no path that stood before reaches one.
+Each rule below is a sentence the lane that builds it names in a test; the lane is named at
+the head of each block. `crates/sim/README.md`, "Readiness" and "Journal replay",
+`crates/net/README.md`, "The server end", `crates/net-api/README.md`, "The staged frame",
+and `crates/asset-api/README.md`, "Residency", *A hold on a table*, are the contracts this
+block builds on and does not restate. `tests/session.rs` is the sketch of what each lane
+writes against it.
 
-- **The journal's writer** (lane `journal`).
+- **The journal's writer** (implemented).
   - *Start.* `Server::start_journal(executor, io, config)` runs between two steps. It
     takes the checkpoint, builds the header, encodes segment zero
     (`lactose_sim::journal::encode_start`) and waits for its `Io::replace` into
@@ -3800,11 +3802,12 @@ restate. `tests/session.rs` is the sketch of what each lane writes against it.
     service is the physics snapshot's bytes under `service_key("physics::snapshot")`,
     recorded whether or not a region is loaded, since a solver that has stepped holds
     state beside the rows.
-  - *The snapshot's byte form* is `lactose-physics-api`'s and lane `journal` writes it
-    (`docs/verification.md`, "The journal checkpoint's physics snapshot"): this crate
-    hands the bytes over and back and reads none of them. The service restores them into
-    the driver's world after its regions load, and refuses bytes of another backend,
-    version, configuration or tick.
+  - *The snapshot's byte form* is `lactose-physics-api`'s (`checkpoint` and
+    `restore_checkpoint`; its README, "The checkpoint's bytes"): this crate hands the bytes
+    over and back and reads none of them. The service restores them into the driver's world
+    after its regions load, and refuses bytes of another backend, version, gravity, region
+    collision budget or tick. The bytes are taken before the save point: they are what
+    refuses a world that holds a joint, and a refusal then has changed nothing.
   - *Refused at the start*, with the server handed back and no file written: a journal
     where one was started before, which is to say `Server::journal()` is not `Off`,
     whatever became of that journal (`InvalidData`); a world whose atlas does not hold
@@ -3851,8 +3854,12 @@ restate. `tests/session.rs` is the sketch of what each lane writes against it.
     handed over with none waiting, so that is how long one replace may take before the
     journal fails.
   - *A write that failed.* An encoding or a replace that fails goes to the policy as
-    `Source::Journal`, which answers `Log`. The writer hands over no later segment,
-    drops what waited and records no later frame, and the server runs on.
+    `Source::Journal`, which answers `Log`. The table asked is `ErrorPolicy::MILESTONE_4`
+    whatever the server was built with: a journal is a session's, and an earlier
+    milestone's table would stop a server whose world is whole. A world hash that fails
+    after a tick is a failure of the segment the frame would have gone into. The writer
+    hands over no later segment, drops what waited and records no later frame, and the
+    server runs on.
     `Server::journal()` is `JournalState::Failed { segment, kind }` from the first step
     after the task reported it. Every segment before `segment` is on disk whole, and
     the journal holds no gap. Whether `segment` itself is there is not known: a replace
@@ -3902,7 +3909,7 @@ restate. `tests/session.rs` is the sketch of what each lane writes against it.
     written. The bytes are moved to the IO pool's job, which frees them. The task's
     handle is the server's: `stop_journal` awaits it, and `shutdown` drops it, which
     cancels the task (*Any other end*).
-- **Reading and replaying** (lane `journal`; lane `session-ci` runs it across hosts).
+- **Reading and replaying** (implemented; lane `session-ci` runs it across hosts).
   - `read_journal(io, directory)` gives a `JournalReader` each segment's bytes in number
     order through `Io::read_file`, a file that does not exist as `None`, until the reader
     wants no more. It resolves to the journal and its `JournalEnd`, or to the reader's
@@ -3926,7 +3933,13 @@ restate. `tests/session.rs` is the sketch of what each lane writes against it.
   - *The store step.* Before each frame the driver requests from `cooked`'s store, by
     exact version (`request`), every baseline and every table entry the frame names,
     and waits until each is resident; the checkpoint's regions are asked for the same
-    way before they are restored. The frame is then rebuilt with them and stepped once.
+    way before they are restored. A `JournalLoad` names its baseline by content hash
+    alone, which gives the asset's ID, and the table it carries, which every load of the
+    streaming driver's names the baseline in, gives the version; a load without one asks
+    for the version the store's index has. The frame is then rebuilt with them and stepped
+    once. The store must have a loader for every kind `simulation_loaders` names: an asset
+    of such a kind that it holds by its index alone is refused as one it lacks, since a
+    world would refuse it where the recorder's did not.
     The driver unloads nothing: its requests are standing claims for the store's life,
     which is one replay's. It takes no hold on a table, since it lets nothing go.
   - *Compared.* After each step the world hash is compared with the frame's, where the
@@ -3950,10 +3963,9 @@ restate. `tests/session.rs` is the sketch of what each lane writes against it.
     <journal> <packs>` builds and runs that binary. It links no driver into
     `lactose-xtask`, which would be another binary, with another feature tree and no
     `Game`. The build ID does not cover the binary's own crate (below), so the command
-    replays with the binary of the tree it is run in. Lane `journal` builds `replay`
-    and tests it in process; the binary's argument and the command are lane
-    `server-bin`'s, which is built after it (D201 puts that split to the plan).
-- **The boundary build ID** (lane `journal`; architecture section 9.1).
+    replays with the binary of the tree it is run in. `replay` is built and tested in
+    process here; the binary's argument and the command are lane `server-bin`'s.
+- **The boundary build ID** (implemented, `build.rs`; architecture section 9.1).
   - `boundary_build_id()` is a value embedded when `lactose-app` is built, by a build
     script of this crate. It is the xxh64, seed zero, of a stream made of every input
     file in ascending byte order of its path. The path is relative to the workspace
@@ -4025,23 +4037,28 @@ restate. `tests/session.rs` is the sketch of what each lane writes against it.
     names each single input file and each manifest it read the member set from. And it
     names no path that does not exist: Cargo reruns a script on every build over a path
     that is missing, so a member whose manifest names no build script has none named.
-    So, with the rule below, the ID is never older than the tree, and a build with
-    nothing changed does not rerun the script.
+    So, with the rule below, the ID is never older than an edit of the tree, and a build
+    with nothing changed does not rerun the script. Watched today are the five single
+    files, `vendor/`, the `src/` of each boundary member, the build scripts of
+    `lactose-task` and of this crate, and the `Cargo.toml` of every member of the
+    workspace, a boundary member or not. Cargo judges a file by its modification time: a
+    file put in place with a time before the last build, as a copy that keeps times does,
+    is not seen, by this script as by every crate Cargo compiles.
   - *A build script is named.* A member's build script is an input where its manifest
     names it, `build = "build.rs"` under `[package]`, and the script reads the path from
     there. Cargo's default, a `build.rs` it finds beside a manifest that names none, is
     not read: a member that gained such a file with no edit of its manifest would
     change what is built and rerun nothing, since no missing path may be named, and the
-    ID would stay old until another input moved. So a check of `cargo xtask`, which lane
-    `journal` writes with the script, fails a workspace member that holds a `build.rs`
-    beside a manifest that does not name it. A build script then enters, moves or leaves
-    with an edit of a manifest, which is an input and is named to Cargo. Today
-    `lactose-task` holds the one build script of a member; its manifest gains the line
-    in that lane, as this crate's does.
+    ID would stay old until another input moved. So `cargo xtask boundary` fails a
+    workspace member that holds a `build.rs` beside a manifest that does not name it. A
+    build script then enters, moves or leaves with an edit of a manifest, which is an
+    input and is named to Cargo. Two members have one, `lactose-task` and this crate, and
+    both name it.
   - *What the build script is built from.* It reads the manifests with `toml` and
     hashes with `xxhash-rust`, as `[build-dependencies]` of this crate: a build script
     takes no boundary crate (`crate-tiers.toml`), so it cannot use `lactose_core::xxh64`.
-    Lane `journal` adds both in a commit of their own.
+    Both are also this crate's dev-dependencies: `tests/build_id.rs` compiles the script as
+    a module and runs it over trees of its own.
 - **The handshake, gravity and the collision budget** (lane `server-net`).
   - `handshake(game, config, cooked)` is the three values a binary of `game` presents
     and checks: `ProtocolHash::of` the game's registry, the cooked data hash it is
@@ -4942,10 +4959,8 @@ game's crates, so the first step an engine type needs adds that registration poi
 ## Not in this crate yet
 
 - The bodies of the session's surface (D201): each is `todo!()` until its lane, as "The
-  session" names it. Lane `journal`: the writer, the reader and the replay driver, the
-  build script that embeds the boundary build ID, a manifest change of this crate
-  that lane lists, and the check of `cargo xtask` that holds a member's build script
-  to its manifest. Lane `server-net`: `serve` and the frame of a server with clients,
+  session" names it, but the journal's. Lane `server-net`: `serve` and the frame of a
+  server with clients,
   `handshake` and `Streamer::state`. Lane `client-worlds`: the replicated world, the
   hold, a region's tries by the table of *A region's content*, what
   `ClientOutput::request`, `ready` and `held` carry, and the port of `tests/content.rs`
@@ -4963,6 +4978,8 @@ game's crates, so the first step an engine type needs adds that registration poi
   entry: no caller needs one. And the removal of the bind of an entity that a region
   replaced in one frame under `Directed` held and the replacing bundle lacks: no server
   path replaces a region with another state ("The session", *A kept region's reset*).
+- The replay of a journal by a binary, and the command that runs it: lane `server-bin`
+  ("The session", *Which binary replays*).
 - A journal whose checkpoint is not a session's start, over a world that holds a
   joint, and a journal for a `Directed` world: both refused ("The session", *Refused at
   the start*). The first waits for a restore that steps as the live world does
@@ -5175,6 +5192,37 @@ preconditions: the one mount is before the first request, and the budgets are un
 | `a_join_elsewhere_spawns_a_crowd_that_misses` | A second crowd is its own region's, whatever another region holds, and a ray that hits another region's collision is a miss, which keeps y, takes x and z, and is counted; the region's table lacks the walker's assets, and the step's asset failures name the three |
 | `a_walker_whose_ground_is_unbound_counts_no_miss`, `a_walker_whose_ground_is_refused_counts_no_miss` | `Walker::misses` counts only where the walker's own region's collision is bound: not where that is gone from the table while another region's is bound, and not where it is refused. y is kept, and x and z are taken |
 | `a_second_join_spawns_no_second_crowd` | The region's content is spawned once; the player's row at each join |
+
+## Proof for the journal
+
+What holds "The session"'s blocks *The journal's writer*, *Reading and replaying* and *The
+boundary build ID* (D201). The journal's bytes, the reader's eight checks, a session's state
+and the solver's bytes are proved where they live: `crates/sim/README.md`, "Journal replay",
+and `crates/physics-api/README.md`, "The checkpoint's bytes". The tests of `tests/journal.rs`
+run over a server that loads no region and a pool of one thread, which a test holds back by
+a waker that does not return; `tests/journal/walk.rs` over the scene `walkers`, streamed under
+`Lockstep`.
+
+| Test | The rule it fails without |
+|---|---|
+| `walk::a_streamed_session_replays_from_its_start_and_from_a_checkpoint_with_contacts_live`, recorded under SOUR with its `::physics` stream | The milestone 4 plan's criterion 2 in process. 220 ticks under the activation radius 1, the streaming radius 2 and the release radius 2 with a corner region pinned: all 16 regions load, all but the pinned one unload with their records and load again, two players join, leave and join again, one with a `StreamingTarget`, and a stack of boxes falls on the terrain among 256 walkers. One server journals from its start, and one, whose every hash is the first's, from tick 150, two boxes having lain on the ground and on one another for ten ticks. Each journal, read back, replays over a store that never streamed to the hash of every tick |
+| `walk::a_replay_builds_its_world_from_the_header_and_the_whole_checkpoint` | The replay's world is the header's and the checkpoint's: another gravity, collision budget, policy or pinned set in the header, and a checkpoint without its solver bytes or its anchors or with another `NetId` counter, each hash apart |
+| `walk::a_server_started_from_a_save_is_journaled_before_its_first_step`, not recorded, as no resume in this crate's tests is | A server started from a save has a checkpoint of no region and of its solver, and its frames load the saved regions with their records |
+| `a_journal_holds_every_frame_with_its_hash_in_segments_of_sixty`, `a_stop_on_a_full_segment_writes_an_empty_last_one` | Each frame with its input and its hash, the header's eight values read from the world, a fresh server's checkpoint, the segments' names and number; nothing recorded after a stop |
+| `two_recordings_of_one_run_are_the_same_bytes` | A journal is a function of its run |
+| `a_journal_that_starts_after_a_step_holds_the_solver_as_its_one_service` | The solver's bytes are recorded with no region loaded |
+| `a_failed_replace_fails_the_journal_and_the_server_runs_on`, `a_failed_replace_in_a_stop_fails_the_journal_and_keeps_the_server` | `Failed` with the segment and the replace's own kind, no later segment, no gap before it, and every step after it returns |
+| `a_disk_held_back_waits_for_no_frame_and_fails_the_journal_at_the_cap` | With a disk that answers nothing 719 steps return, ten segments behind the one in flight, and the 720th and those after it return too, the journal `Failed` with `ResourceExhausted` |
+| `a_stop_writes_what_is_in_flight_and_what_waits_in_order` | A stop is pending while the disk answers nothing, and then writes the one in flight, ten that waited and the frames in hand |
+| `a_shutdown_waits_for_no_segment_and_leaves_a_whole_one_last` | `Server::shutdown` returns with a replace that has not ended, and the journal ends at a whole segment |
+| `server::tests::a_step_that_fails_before_its_tick_is_not_journaled` | A step that fails with the server kept records nothing |
+| `a_start_that_failed_is_tried_again`, `a_world_no_header_describes_starts_no_journal`, `a_world_that_holds_a_joint_starts_no_journal_from_a_checkpoint` | Each refusal of a start with its kind, the server handed back, `Off`, and no file written; a fresh server's journal is refused for no row |
+| `a_read_that_fails_is_no_end_of_a_journal` | A file that is not there ends a journal, and any other failure of a read is the read's error |
+| `a_replay_stops_at_the_first_hash_that_differs_and_counts_the_rest` | `ReplayReport`'s five fields, and a frame out of its tick refused |
+| `what_a_header_names_and_a_replay_cannot_honour_is_refused_before_a_world` | The five refusals of a header and a checkpoint, each with its kind, in their order, with no world built and no path in a message |
+| `a_replay_whose_store_lacks_what_a_frame_names_ends_with_the_stores_error` | A baseline that is not there or hashes otherwise, a table's version that is not there, and an asset held by its index alone: `NotFound` |
+| `a_replay_builds_its_world_with_the_checkpoints_binds` | The binds reach the world's builder |
+| `tests/build_id.rs` | The ID over small trees: its inputs and no other file, their order, the members a manifest makes, what Cargo is told, one ID for two checkouts at two paths, no path outside the tree in an ID or an error, and the embedded value the one of this workspace |
 
 ## Proof for the shown frame
 
