@@ -238,7 +238,8 @@ is this crate's (D136), written by `PackBuilder` alone and read by `Store::mount
   would ask for, were it not loading) is not asked for again: if its own steps 3 and 4
   then fail with a failure of the source, it reads again from the pack the version is
   now read from, as the same load, instead of ending, when that pack's entry has the
-  same header (kind and dependency list); when the header differs (damage to the first
+  same header (kind and dependency list) and the budgets have room for what it reads
+  ("Residency", *The window and the pool*); when the header differs (damage to the first
   pack's index that the version's hash caught), the load ends failed and the store at
   once renews it, whatever asked for it: a load of the newer entry, with its own kind
   and dependencies ("Requests and loads", step 5). Between the two, as for any retried
@@ -366,7 +367,8 @@ is this crate's (D136), written by `PackBuilder` alone and read by `Store::mount
      fail for itself with a failure of the source, when a mount since its steps 3 and 4
      began has made another pack the one its version is read from, does not end if that
      pack's entry has the same header: it runs steps 3 and 4 again from that pack, the
-     same load, still waited for by every `Settled` that waited for it. If the header
+     same load, still waited for by every `Settled` that waited for it, unless a budget
+     refuses it there ("Residency", *The window and the pool*). If the header
      differs, it ends failed and is renewed in the same step, whatever asked for it: a
      new load of the newer entry, at the ended load's priority, takes the ended load's
      place, so every `Settled` that waited for the one waits for the other, and what
@@ -565,7 +567,7 @@ is this crate's (D136), written by `PackBuilder` alone and read by `Store::mount
   | `Unsupported` | Never for a kind with no loader, which is published from the index ("Residency"); only as the kind a loader returned or a failed dependency's |
   | `VersionMismatch` | The cooked format version in the index is not the loader's (`ErasedLoader::load`) |
   | `InvalidData` | The content does not hash to its version; the stored range is not one zstd frame of the stated length, or runs past the file (`io`); the loader refused the bytes; a dependency cycle among assets without a current version, for the members step 6 says |
-  | `ResourceExhausted` | A budget refused the load at acceptance (the memory budget, or a load larger than the whole window, also when `set_budgets` narrows the window under a waiting load); a buffer the allocator refused, or zstd unable to allocate, in the read (`io`); a loader that returned it |
+  | `ResourceExhausted` | A budget refused the load at acceptance (the memory budget, or a load larger than the whole window, also when `set_budgets` narrows the window under a waiting load), or a load that would read again; a buffer the allocator refused, or zstd unable to allocate, in the read (`io`); a loader that returned it |
   | `Io` | The read failed in the operating system |
   | `Cancelled` | The pool stopped before the read ran, or the executor shut down before the load ended |
   | any other | Only as the kind a loader returned, or as the kind of a failed dependency |
@@ -810,17 +812,22 @@ same way. Where the renewal is refused at its acceptance, nothing takes the plac
 hold answers `Failed`. A hold whose own the ended load was not, such as one whose own step
 the memory budget refused while a later call's retry is in flight, does not have the
 renewal, which changes nothing of its answer. A load that reads again from a source with
-the same header does not end, so it stays whose it was and records nothing.
+the same header does not end, so it stays whose it was and records nothing, unless a budget
+refuses it there: it then ends with that failure, which the hold answers.
 
 **The window and the pool.** A load's size is its entry's decoded length. The store spawns
 a load's task, and so submits its read, only when the window admits the load, so a load
 that the window holds back has no task, no read and no buffer, and `io`'s queue stays
-first in, first out and carries no priority. A cancelled load leaves the window at the
-cancellation, and its work leaves the pool and the workers later: a read a pool thread is
-running ends there, and a task a worker is polling runs until it next yields. So the
-reads the pool runs are those of the window's loads and at most one more for each IO
-thread, and the loader calls under way are those of the window's loads and at most one
-more for each `Background` worker. A zstd entry's read holds its stored bytes and its
+first in, first out and carries no priority. A load that rule 2 would read again asks for
+its place anew, at the length the newer entry states: it is refused in that step with
+`ResourceExhausted`, as `set_budgets` refuses a waiting load, where the window is smaller,
+or where the entry is longer than the one it read and the memory budget has no room for the
+difference. So no load waits for a window it can never enter. A cancelled load leaves the
+window at the cancellation, and its work leaves the pool and the workers later: a read a
+pool thread is running ends there, and a task a worker is polling runs until it next
+yields. So the reads the pool runs are those of the window's loads and at most one more for
+each IO thread, and the loader calls under way are those of the window's loads and at most
+one more for each `Background` worker. A zstd entry's read holds its stored bytes and its
 decoded bytes while the pool decodes it, so a read's buffers reach less than twice its
 load's size for content that compresses at all, and the bytes the store's work holds are
 less than twice the window, plus twice one load's size for each IO thread, plus one load's
@@ -912,6 +919,7 @@ scratch copy (lane `residency-impl`).
 | A cancelled load that had not started reads nothing | `tests/spans.rs`, `a_cancelled_load_that_had_not_started_reads_nothing`: no `io.read` span and no loader's call for it | A load's task spawned at its acceptance |
 | The window bounds what is submitted | `tests/spans.rs`, `the_window_bounds_the_reads_submitted`: four rounds of a hold of six gated loads and its release, a window of two; each round's reads are the window's two, `in_flight_bytes` and its peak never pass the window, and the round before's cancelled calls, still held, start nothing | A load's task spawned at its acceptance |
 | A larger window starts waiting loads in its step | `tests/spans.rs`, `a_larger_window_starts_waiting_loads_in_its_step`: `in_flight_bytes` is the wider window's on the `set_budgets` call's return, with no load ended | Waiting loads started only when a load ends |
+| A load that would read again asks the budgets | `tests/mounts.rs`: `a_load_read_again_under_a_narrowed_window_is_refused` (a damaged load that waits for its dependency, the window narrowed below its size and an intact copy mounted, under a hold on a set and one on a table: the refusal answers in the step, a small load behind it runs, and a wider window loads it) and `a_load_read_again_is_charged_what_the_newer_entry_states` (a damaged entry of one byte and an intact one of ten: the reading is of ten, and a window of five or a memory budget of nine refuses it) | A load queued again whatever its size (the check, and the wait); one queued at the size it was accepted with |
 | A kind with no loader is published and costs no read | `tests/failures.rs`, `a_kind_without_a_loader_is_published_and_costs_no_read` | A load of such a kind read and loaded as any other |
 | The hash yields between pieces | `tests/spans.rs`, `the_version_check_yields_between_pieces`: content of six pieces, and the load's span entered more than six times; the piece length and the baseline's load against the slice are row 136's, measured by `tests/measure.rs` | A check fed in one piece |
 | A retirement renames, reloads and closes | `tests/retire.rs`: `a_retirement_renames_by_the_mount_order_and_reloads_what_it_renamed` (the mount order and the named versions after it, the reload, `NotFound` by exact request once a version only a retired pack held is unloaded, a path mounted again, and `NotFound` with no change for a path not mounted); `an_exact_version_is_read_from_the_latest_pack_that_holds_it` (packs that hold one version intact or damaged beside one of another version, mounted and retired: which pack answers, with the version named and not); `a_retired_packs_descriptor_closes_after_its_last_read` (Linux and macOS: the descriptors open on the pack's file, counted by `/proc/self/fd` or `lsof`, stay at one while a read is queued behind a held pool thread, and fall to none after it) | A retired pack left in the mount order; a retired pack left in the search of an exact request; a search from the earliest place; the named entry taken whatever its version |

@@ -108,7 +108,8 @@ pub(crate) enum Cause {
     Source,
     /// A declared dependency failed: this one, the lowest that did.
     Dependency(AssetId),
-    /// A budget refused the load when it was accepted.
+    /// A budget refused the load, when it was accepted, while it waited for the window or
+    /// when it would have read again.
     Refused,
 }
 
@@ -1570,9 +1571,31 @@ impl<'a> Step<'a> {
 
     /// Rule 2 onto an entry with the same header: the load waits for the window again, as
     /// the same load, to read from `source`. Its dependencies, and so its waits, stay as
-    /// they are.
-    fn read_again(&mut self, key: Key, source: Source) {
+    /// they are. Returns false, with the load refused in place of its own failure, where
+    /// the budgets have no room for what it would read: they may have narrowed since it was
+    /// accepted, while it waited for a dependency outside the queue `set_budgets` looks
+    /// through, and a load larger than the window would wait at the head of the queue for
+    /// ever.
+    fn read_again(&mut self, key: Key, source: Source) -> bool {
+        let Limits(budgets) = self.state.limits;
+        // The entry may state another length than the one that failed, under one version.
+        let (old, size) = (self.state.loads[&key].size, source.entry().decoded_len);
+        let stats = &mut self.out().stats;
+        let charged = (stats.charged_bytes - old).saturating_add(size);
+        if size > old && charged > budgets.memory.resident_bytes {
+            stats.refused_resident += 1;
+            self.refuse(key, "the memory budget refused the load");
+            return false;
+        }
+        if size > budgets.io.in_flight_bytes {
+            stats.refused_in_flight += 1;
+            self.refuse(key, "the load is larger than the whole window");
+            return false;
+        }
+        stats.charged_bytes = charged;
+        stats.charged_peak = stats.charged_peak.max(charged);
         let load = self.state.loads.get_mut(&key).expect("a load reading again is in flight");
+        load.size = size;
         let own = std::mem::replace(&mut load.own, Own::Waiting);
         load.entry = source.entry().clone();
         load.place = source.place;
@@ -1581,6 +1604,16 @@ impl<'a> Step<'a> {
         self.effects.tasks.extend(load.task.take());
         self.effects.dropped.push(Box::new(own));
         self.state.waiting.insert(queued);
+        true
+    }
+
+    /// A budget refuses the accepted load `key`, which is not in the window: its steps 3
+    /// and 4 end with that failure.
+    fn refuse(&mut self, key: Key, message: &'static str) {
+        let error = Error::new(ErrorKind::ResourceExhausted, message);
+        let load = self.state.loads.get_mut(&key).expect("a refused load is in flight");
+        let own = std::mem::replace(&mut load.own, Own::Done(Err((error, Cause::Refused))));
+        self.effects.dropped.push(Box::new(own));
     }
 
     fn dep_state(&self, dependency: AssetId) -> DepState {
@@ -1916,7 +1949,7 @@ impl<'a> Step<'a> {
 
     /// Ends the load `key`: publishes it or records its failure, in one step with the move
     /// of the generation, and queues what waited for it. A load that reads again from a
-    /// newer source with the same header does not end. One whose newer source has another
+    /// newer source with the same header does not end, unless a budget refuses it there. One whose newer source has another
     /// header (another kind or dependency list: damage the version's hash caught) ends,
     /// and is renewed at once, as rule 2 asks: a load of the newer entry at the ended
     /// load's priority, keeping its place for `Settled`, accepted before what waited for
@@ -1925,8 +1958,10 @@ impl<'a> Step<'a> {
         let renewed = match self.newer_source(key, &ending) {
             None => None,
             Some(source) if source.entry().header == self.state.loads[&key].entry.header => {
-                self.read_again(key, source);
-                return;
+                if self.read_again(key, source) {
+                    return;
+                }
+                None
             }
             Some(source) => Some((source, self.state.loads[&key].priority)),
         };
@@ -2545,6 +2580,12 @@ impl<'a> Step<'a> {
             if matches!(load.own, Own::Waiting) {
                 assert!(state.waiting.contains(&(Reverse(load.priority), load.seq, key)));
             }
+            let loaded = self.loaders.contains_key(&load.entry.header.kind());
+            assert_eq!(load.size, if loaded { load.entry.decoded_len } else { 0 }, "{key:?}");
+            if matches!(load.own, Own::Waiting) {
+                let window = state.limits.0.io.in_flight_bytes;
+                assert!(load.size <= window, "{key:?} waits for a window it can never enter");
+            }
             let place = |found: Option<Source>| found.map(|found| (found.place, found.index));
             let (id, version) = (load.id, load.version);
             let (found, searched) = (state.source(id, version), state.search(id, version));
@@ -2782,13 +2823,9 @@ impl<'a> Step<'a> {
             .collect();
         for key in too_large {
             self.out().stats.refused_in_flight += 1;
-            let load = self.state.loads.get_mut(&key).expect("a waiting load is in flight");
+            let load = &self.state.loads[&key];
             self.state.waiting.remove(&(Reverse(load.priority), load.seq, key));
-            let error = Error::new(
-                ErrorKind::ResourceExhausted,
-                "the load is larger than the whole window",
-            );
-            load.own = Own::Done(Err((error, Cause::Refused)));
+            self.refuse(key, "the load is larger than the whole window");
             self.end(key, Ending::Own);
         }
     }
