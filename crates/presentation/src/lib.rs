@@ -26,6 +26,8 @@
 //! - [`Poses::pose`] poses a frame's characters from a [`RenderRigs`] table, and
 //!   [`Poses::hand_over`] gives each palette to the caller's closure; [`RenderSkeleton`] and
 //!   [`RenderClip`] are the kinds it reads, each with its loader.
+//! - [`Presentation::phases`] lends the phase of each remote sample, and [`RemotePhases`]
+//!   carries them to the pose of a client's replicated world.
 //!
 //! # Nothing of it is read by the simulation
 //!
@@ -64,8 +66,8 @@ mod skeleton;
 pub use boom::{BoomCollision, BoomView};
 pub use camera::{CameraPose, Orbit, interpolate};
 pub use clip::{RenderClip, RenderClipLoader};
-pub use pose::{HandOver, PoseCounts, Poses, RenderRig, RenderRigs};
-pub use remote::upload;
+pub use pose::{HandOver, PoseCounts, Poses, RemotePhases, RenderRig, RenderRigs};
+pub use remote::{RemotePhase, upload};
 pub use schedule::{EventSink, PresentView, Presentation, RemoteView, ScheduleOutput};
 pub use skeleton::{JointPose, RenderJoint, RenderSkeleton, RenderSkeletonLoader};
 
@@ -82,4 +84,5 @@ const _: () = {
     plain::<Orbit>();
     plain::<ScheduleOutput>();
     plain::<BoomView<'static>>();
+    plain::<RemotePhases<'static>>();
 };

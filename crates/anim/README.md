@@ -712,7 +712,7 @@ never leaves loops forever.
   Until then a ragdoll on a client, the local player's included, is presentation's.
 - A `Joint::contacts` flag in physics-api (proposed with D128), which would let jointed
   bones share groups with other colliders; the collider rule above stands until then.
-- The interpolation of a remote character's phase (`lactose-net-host`, milestone 4) and the
+- The interpolation of a remote character's phase (`lactose-presentation`, D204) and the
   visual blend of a correction (presentation, milestone 2).
 - The cooker's processors for a clip and a state machine, which would read them from an
   authored source (a glTF animation, the machine's source): RICOTTA's, with `tools/cook`. The

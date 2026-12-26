@@ -6,13 +6,28 @@
 use lactose_core::StableKey;
 use lactose_net_api::{InterpolationSlot, RemoteSlot};
 use lactose_net_host::InterpolationReader;
-use lactose_net_host::interpolation::{PresentationTime, RemoteSample, SampleStatus};
+use lactose_net_host::interpolation::{
+    PresentationTime, ReceivedPhase, RemoteSample, SampleStatus,
+};
 use lactose_physics_api::Transform;
 use lactose_present_api::{InstanceRow, MeshInstance, PresentSnapshot, RenderTransform};
 use lactose_task::JobContext;
 
 /// The rows one forked write takes: as `lactose-renderer`'s consumer sketch forks them.
 const WRITE_ROWS: usize = 256;
+
+/// What a frame's sample says of one remote row beside its placement: how the sample was made,
+/// and the phase it carries. [`Presentation::phases`](crate::Presentation::phases) lends one
+/// for each row it sampled, for [`Poses::pose`](crate::Poses::pose).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RemotePhase {
+    /// The row.
+    pub key: StableKey,
+    /// How the row's slot was sampled.
+    pub status: SampleStatus,
+    /// The sample's phase, and what it is of; [`ReceivedPhase::NONE`] where it has none.
+    pub phase: ReceivedPhase,
+}
 
 /// What the remote sample keeps between frames, so that a steady frame allocates nothing: the
 /// slots and the samples of the batch call, and the rows of this frame and the last.
@@ -25,6 +40,9 @@ pub(crate) struct RemoteRows {
     /// The last frame's, ascending by key: a slot that samples as missing is shown where it
     /// was.
     last: Vec<InstanceRow>,
+    /// What each sample of this frame says beside the placement, ascending by key: one for
+    /// every row sampled, those left out of `rows` among them.
+    phases: Vec<RemotePhase>,
     /// This frame's rows whose slot held no state and that had no placement to keep.
     missing: usize,
 }
@@ -43,6 +61,7 @@ impl RemoteRows {
         core::mem::swap(&mut self.rows, &mut self.last);
         self.rows.clear();
         self.slots.clear();
+        self.phases.clear();
         // Both iterators are in ascending key order: a merge, in one pass.
         let mut meshes = snapshot.rows::<MeshInstance>().peekable();
         for (key, remote) in snapshot.rows::<RemoteSlot>() {
@@ -66,6 +85,8 @@ impl RemoteRows {
         self.rows.retain_mut(|row| {
             let sample = self.samples[index];
             index += 1;
+            let RemoteSample { status, phase, .. } = sample;
+            self.phases.push(RemotePhase { key: row.key, status, phase });
             if sample.status != SampleStatus::Missing {
                 let placed = Transform::new(sample.position, sample.rotation);
                 row.transform = RenderTransform::from_sim(&placed);
@@ -87,6 +108,11 @@ impl RemoteRows {
         &self.rows
     }
 
+    /// What each sample of this frame says beside the placement.
+    pub(crate) fn phases(&self) -> &[RemotePhase] {
+        &self.phases
+    }
+
     /// How many of this frame's remote rows were left out: their slot held no state, and they
     /// were not shown last frame.
     pub(crate) const fn missing(&self) -> usize {
@@ -97,6 +123,7 @@ impl RemoteRows {
     pub(crate) fn clear(&mut self) {
         self.rows.clear();
         self.last.clear();
+        self.phases.clear();
         self.missing = 0;
     }
 }

@@ -69,7 +69,7 @@ impl Characters {
         frame: &PresentFrame<'_>,
         fraction: f32,
     ) {
-        self.stats.posed = self.poses.pose(ctx, frame, fraction, &self.rigs);
+        self.stats.posed = self.poses.pose(ctx, frame, fraction, &self.rigs, None);
         if let Some(kept) = &mut self.kept {
             let rows = frame.newer().rows::<MeshInstance>();
             kept.meshes = rows.map(|(key, row)| (key, row.mesh.id())).collect();

@@ -1,7 +1,7 @@
 //! The worlds the pose is tested on: the walker cooked by `lactose-scene-gen` and decoded,
-//! and a `Server` world of one region with anim's systems and extract placed, whose
-//! characters advance through state machines over sim clips of one bone, as `app` runs
-//! them, published to a snapshot channel whose pairs the pose reads.
+//! and a world of one region, `Server` unless a test asks for a `Client` one, with anim's
+//! systems and extract placed, whose characters advance through state machines over sim clips
+//! of one bone, as `app` runs them, published to a snapshot channel whose pairs the pose reads.
 
 use std::sync::{Arc, Mutex};
 
@@ -235,11 +235,17 @@ pub struct Characters {
 }
 
 impl Characters {
-    /// A world on `workers` frame workers whose region pins `library`.
+    /// A `Server` world on `workers` frame workers whose region pins `library`.
     pub fn new(workers: u32, library: Library) -> Self {
+        Self::of(WorldKind::Server, workers, library)
+    }
+
+    /// A world of `kind`, as [`new`](Self::new) makes a `Server` one. A `Client` world's
+    /// region is replicated: no system of anim's runs there and its rows are the test's.
+    pub fn of(kind: WorldKind, workers: u32, library: Library) -> Self {
         let mut types = types();
         lactose_anim::register_types(&mut types).expect("anim registers");
-        let mut simulation = SimulationBuilder::new(WorldKind::Server, types)
+        let mut simulation = SimulationBuilder::new(kind, types)
             .layout(LayoutConfig::default())
             .tick(Tick(1))
             .setup(lactose_present_api::setup)
@@ -247,7 +253,9 @@ impl Characters {
             .systems(lactose_anim::register_systems)
             .build()
             .expect("the world builds");
-        let config = RegionConfig { id: REGION, seed: 3, mode: RegionMode::Simulated };
+        let mode =
+            if kind == WorldKind::Client { RegionMode::Replicated } else { RegionMode::Simulated };
+        let config = RegionConfig { id: REGION, seed: 3, mode };
         simulation.world_mut().create_region(config).expect("a region");
         let (writer, reader) = snapshot_channel();
         let state = extract_state(&mut simulation).expect("setup ran");
@@ -364,7 +372,7 @@ impl Characters {
     /// Poses the frame's pair at `fraction` from [`rigs`](Self::rigs), in a job of the
     /// executor, as the frame's schedule does.
     pub fn pose(&mut self, fraction: f32) -> PoseCounts {
-        self.in_frame(move |ctx, frame, poses, rigs| poses.pose(ctx, frame, fraction, rigs))
+        self.in_frame(move |ctx, frame, poses, rigs| poses.pose(ctx, frame, fraction, rigs, None))
     }
 
     /// Runs `body` on the frame's pair, the poses and a copy of the rigs in a job of the

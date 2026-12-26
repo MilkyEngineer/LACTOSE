@@ -9,6 +9,9 @@ license.workspace = true
 autotests = false
 
 [dependencies]
+# A remote character's `AnimState` with its sample's two words in place of its own, at the
+# offsets the wire's form gives.
+bytemuck.workspace = true
 # `AnimState`, `AnimRig`, `Blend`, `Phase` and `StateIndex`, what a character is posed from,
 # and `StateMachine`, the type of a rig's key alone.
 lactose-anim.workspace = true
@@ -43,6 +46,8 @@ lactose-task.workspace = true
 [dev-dependencies]
 # `PlayerInput::aim` and `Yaw::rotation`, which the camera rig's orbit is held to.
 lactose-input.workspace = true
+# `AnimState`'s two offsets by field, as `lactose-app` reads the wire's form.
+lactose-reflect.workspace = true
 # The walker, the generated character the pose is held to a reference on; its cook reaches
 # this crate back through `lactose-cook`, a cycle of dev-dependencies cargo permits, as
 # `tools/scene-gen/README.md` says of the renderer's.
