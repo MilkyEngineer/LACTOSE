@@ -561,12 +561,16 @@ impl ChannelReceiver {
     /// [`take`](Self::take) alone are their reader's delay and never expire.
     #[must_use]
     pub fn expired(&self, now: Instant) -> bool {
+        self.expires().is_some_and(|at| now >= at)
+    }
+
+    /// The instant it [expires](Self::expired) at if no fragment it lacks arrives before.
+    pub(crate) fn expires(&self) -> Option<Instant> {
         // What follows the last message held is not lacked: nobody has said it exists.
         let held = self.window.iter().rposition(Option::is_some).map_or(0, |last| last + 1);
         let whole = |held: &Option<Incoming>| held.as_ref().is_some_and(|held| held.lacks == 0);
         let lacks = !self.window.iter().take(held).all(whole);
-        let limit = Duration::from_secs(PARTIAL_MESSAGE_SECONDS);
-        lacks && self.filled.is_some_and(|at| now.saturating_duration_since(at) >= limit)
+        self.filled.filter(|_| lacks).map(|at| at + Duration::from_secs(PARTIAL_MESSAGE_SECONDS))
     }
 
     /// What it has counted.
