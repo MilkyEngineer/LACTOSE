@@ -676,12 +676,12 @@ declare, so no mount and no retirement asks for a version on its account
 (`crates/asset-api/README.md`, "Residency", *What it does not follow*). The mount rule is
 this store's own, which the conformance suite does not run, so the test of that sentence
 is this crate's ("What holds these rules"). The mount rule of "Hot reload" asks again for
-what is followed in either way; it asks at `LoadPriority::default()`, and the load it accepts is wanted at the highest
-priority among the claims and holds that reach it, through a current version's dependencies
-as through a load's. A load in flight when a mount or a retirement
-renames its asset is, by `asset-api`'s rule, wanted only if a request claimed its version:
-one a hold alone wanted is cancelled in the step that renames it, and the load of the
-newly named version is accepted in that step.
+what is followed in either way; it asks at `LoadPriority::default()`, and the load it
+accepts is wanted at the highest priority among the claims and holds that reach it, through
+a current version's dependencies as through a load's. A load in flight when a mount or a
+retirement renames its asset is, by `asset-api`'s rule, wanted only if a request claimed its
+version or a live table names it: one a hold on a set alone wanted is cancelled in the step
+that renames it, and the load of the newly named version is accepted in that step.
 
 **A hold on a table.** `hold_table` copies the table before the store's lock is taken, and is
 then one step, as a hold on a set is: every entry is put among what the store keeps, and
@@ -861,9 +861,9 @@ store asks again, as at a mount, for every followed asset the retirement left na
 another version, unless that version is current or loading. What a live hold, a wanted load
 or a kept version wanted of a renamed asset is asked for again in that step, as
 `crates/asset-api/README.md`, "Renaming", states, and that renaming rule wins over the rest:
-its load is cancelled unless a claim also wants it, and the store asks again as
-`request_newest` does, which for an asset the retirement left named by no pack and that has
-no current version records that failure, `NotFound` (the residency check
+its load is cancelled unless a claim or a hold on a table also wants it, and the store asks
+again as `request_newest` does, which for an asset the retirement left named by no pack and
+that has no current version records that failure, `NotFound` (the residency check
 `a_withdrawn_load_a_hold_wanted_is_asked_for_again`). An asset whose load only a claim
 wanted, left named by no pack and with no current version, answers `NotFound` from that step
 too, as `request_newest` would record, and that load is not cancelled: it runs to its end,

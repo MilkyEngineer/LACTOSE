@@ -23,8 +23,8 @@ fn work(env: &Env, store: &Store, act: impl FnOnce()) -> u64 {
 
 /// The work of seven small steps in a store that holds `held` assets, each with one
 /// dependency, under one hold: a hold of one more asset with a dependency, its release, a
-/// hold on a table of that asset's version, its release, a `request_newest` of one asset, an `unload` of that version, and a mount that renames
-/// one held asset, which is reloaded.
+/// hold on a table of that asset's version, its release, a `request_newest` of one asset,
+/// an `unload` of that version, and a mount that renames one held asset, which is reloaded.
 fn small_steps(held: usize) -> [u64; 7] {
     let env = Env::new(&format!("keeping_{held}")).unchecked();
     let (loaders, _) = test_loaders();
