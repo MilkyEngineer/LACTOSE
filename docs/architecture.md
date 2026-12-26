@@ -971,7 +971,7 @@ leaves the owner's machines.
   document, distinct from the row replication stream.
 - On the client, `net` owns an interpolation buffer per remote entity holding received states,
   each with the cyclic phase the wire's form names, if it names one. The presentation schedule
-  samples it each frame, about two send intervals in the past, through a `net-host` resource.
+  samples it each frame, about three send intervals in the past, through a `net-host` resource.
   It never feeds simulation rows. `Replicated` rows hold the latest received state for
   simulation-side queries.
 - Late join and resync use the same path: a full relevance-set snapshot from the server. A full

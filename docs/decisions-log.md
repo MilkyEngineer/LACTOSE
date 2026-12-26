@@ -18463,3 +18463,181 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
     and 25.14 ms for 2,000; the first step, which begins most of the pairs, 6.2 and 6.3, 12.0 and
     12.2, 59.8 and 60.2 ms. Load averages 3.65 9.67 15.12 before and 3.00 6.47 12.67 after, with
     another lane's stray test on one core: a steering figure and no result file.
+
+**D204. How often a client is told of a remote entity, and how far behind it is drawn: an unclaimed entity's updates leave out the components no client reads of it, the packer weighs distance in metres from the player's own entity, the buffer is sampled three send intervals behind the mean transit of the client's datagrams, and a remote character is posed in the state and at the phase its sample names; the wire, the default budget and relevance stand** (§9.3, §9.4, §9.5, `lactose-net`, `lactose-net-host`, `lactose-presentation`, `docs/plans/milestone-4.md`)
+- Why: `net-pack` read its packer over `walkers` with thirty-two players, 305 entities and the
+  default `SendBudget`. Every state datagram was full, and a client was told a walker's transform
+  once in 1.9 seconds. No criterion of section 22 words an interval, so the reading fails none.
+  It fails the design. Section 9.3 samples a remote entity a few send intervals in the past, and
+  `lactose-net-host`'s buffer interpolates only between two states that bracket that time. An
+  entity told less often stands and then jumps: two metres for a walker at 1.9 seconds, and about
+  nine for a character at its run.
+  - *What was read, and on what.* The decision's two reviews built the rule roughly over the
+    packer at `22ae25b5` on 26 December 2026 and read it: 256 walkers on a grid of 6 m in one
+    region, a character of 630 bytes whole for the player's own, thirty-one other characters
+    placed as each figure says, 3,600 ticks after 600. The first read the waits over a steady
+    link. The second read the shares of frames over a link of 50 ms each way, with 0 to 1 tick
+    more on each datagram and one in a hundred lost, at sixty frames a second. That build is no
+    merged code, and lane `net-rate` reads its figures again. A wait below is the ticks between
+    two transforms of one entity at one client, as a mean. A character is interpolated in a frame
+    when the buffer has a state on either side of the sampling time. A step is uneven when it is
+    drawn at under half or over one and a half of its true length, and its share is in brackets.
+  - *The interval is the budget's arithmetic among entities of one weight, and the order of
+    sending decides the rest.* The packer weighs an entity by its region's distance from the
+    player's, and by nothing inside a region. `walkers` holds its crowd in one region, so 256
+    walkers share one weight and one round, and no order among them shortens it. The order still
+    decides who is weighed above whom, that every changed row of an entity goes together, and
+    that a claimed entity goes whole at sixteen times the crowd's weight. The lane's scene held
+    no claimed entity, since its players are rows of the sketch. With characters in it the first
+    review read 141 ticks between two transforms of a character as built, and a character near
+    the player interpolated in 3% of frames.
+  - *Three fifths of a full datagram are two components no client reads of an entity it has not
+    claimed.* With their rows' heads `AnimParams` is 345 of the 1,092 bytes and `Velocity` 300. A
+    proxy's velocity is its sweep's, and a write to it is ignored
+    (`crates/physics-api/README.md`, "Bodies"). A `Client` world runs no simulation system, and a
+    prediction world runs `anim::advance` over claimed rows alone (`crates/anim/README.md`).
+    Neither component is extracted.
+  - *An unclaimed entity's updates leave those components out.* `PackerConfig` names them, and
+    `lactose-net` names no component of its own. A whole send carries every component as before:
+    a spawn, a full frame, and the send that follows a move between regions or a change of claim.
+    A claimed entity is sent whole as before. For an unclaimed entity with an acknowledged tick,
+    a row of a named component is sent only if the entity gained the component since that tick,
+    and a change of its value makes no entity due. A removal is sent as before. So a client's
+    entity has every component the server's has, and a named one holds what the last staged
+    datagram that carried it held. No byte of the wire changes and the protocol hash does not
+    move. The session names `physics::velocity` and `anim::params`.
+  - *The packer weighs distance in metres.* Within 8 m of the player's own entity an unclaimed
+    entity weighs 128, within 32 m 12, and beyond that what its region weighs today: 4, 2 or 1.
+    The claimed weight stays 64 and a tombstone's 16. The distance is between the two
+    translations the mirror holds, compared squared and with no library call, since `session`
+    records a hash of every datagram and architecture mode compares it. A player whose entity is
+    gone is weighed from its last translation, as its home region is kept, and one whose entity
+    never had a transform by region alone. With no component named and no such transform the
+    packer sends byte for byte what `net-pack` built.
+  - *What the two give, read.* With three characters within 8 m, eight more within 32 m and
+    twenty beyond, an entity within 8 m waits 4.0 ticks, one within 32 m 37 ticks, one beyond
+    110, and the player's own 8.0. A datagram names thirteen entities where it named 4.6. With
+    the components left out and no weight by metres every entity waits 56 ticks. With the weights
+    alone a near one waits 9.5 and a far one 262. Neither alone has a near character interpolated
+    in half the frames. A near entity waits four ticks and not two because it is in every second
+    datagram: between two it gains 256, and what has waited longer further off outranks it. The
+    first review tried four other sets of weights and none served the scenes better. With more
+    near, each waits longer: 4.7 ticks with eight within 8 m, 6.0 with sixteen, 8.0 with
+    thirty-one, and the crowd beyond 32 m then 129, 153 and 224.
+  - *The buffer is sampled three send intervals in the past, six ticks, where section 9.3 said
+    about two.* Two intervals are the near wait itself and leave nothing for a datagram that
+    comes late. Read on the second review's link, a near character interpolated at a delay of
+    four, six and eight ticks: with three near 95% (1), 99% (1) and 100%; with eight 83% (18),
+    98% (1) and 100%; with sixteen 66% (42), 97% (1) and 99% (1); with twenty 63% (44), 93% (6)
+    and 99% (1); with thirty-one 49% (56), 74% (32) and 97% (1). Six ticks is the least delay
+    with an interval to spare. It draws a remote character 33 ms older than four would, a running
+    one 0.40 m behind its newest state where 0.27 m. The proxy a player's character meets in its
+    prediction world stands at the newest state and is not delayed, and the player's own entity
+    is predicted. Eight ticks would serve the gathering beyond sixteen alone.
+  - *Six ticks behind the mean transit, which the client's clock lends.* The shares hold where
+    the frame samples six ticks behind the server time of the states then arriving, as a mean
+    over the datagrams' transits, a transit being an arrival less its datagram's tick. Behind the
+    least transit sixteen near are 75% (33). That time is the server's tick as estimated less
+    half the round trip. `ClockEstimate` cannot give it to a frame: its lead holds the margin,
+    the session half lends no round trip, its tick is whole, and nothing said which transit
+    anchors it, the spike's estimator following the newest datagram's own. So `ClockEstimator`
+    and `ClientSession` gain `received_time(now)`, a `PresentationTime`: `now` in ticks less the
+    smoothed mean of the transits of the datagrams observed in tick order, with its fraction,
+    stepping only at a snap. Lane `net-input`, which was not started, builds it and promises two
+    meanings. `server_tick` is that time plus half `round_trip()`, rounded. `round_trip()` is the
+    smoothed mean of the measured round trips with the server's `held` taken off, and the value
+    the estimate adds half of. A frame samples at `received_time` less six ticks, and never at
+    the newest staged tick less a constant, which stalls at a loss.
+  - *Section 9.5's cap then covers a round trip of 150 ms.* D36 says the cap of 250 ms "covers a
+    200 ms round trip plus one send interval". A client sees a remote entity its round trip and
+    the sampling delay ago. So the cap covers a round trip of 150 ms at six ticks, 183 at the
+    four ticks of section 9.3 as it stood, and 117 at eight. Each is 33 ms less if the rewind is
+    counted from the tick that consumes the input, which waits two ticks in the server's queue by
+    default. The milestone's link is a round trip of 100 ms. Nothing rewinds yet, and the row on
+    lag compensation's history, which will read the cap, is told.
+  - *A remote character is posed in the state its sample names, at the sample's phase.*
+    `lactose-presentation` posed a remote row at its newest received `AnimState`, since its rule
+    blends two snapshots only where the state's ticks advanced by the ticks between them. So the
+    pose stepped at the rate the entity is told, fifteen times a second at best, on a root that
+    moves at every frame, and led that root by two to six ticks at a delay of six. The schedule
+    lends each remote row's sample. For a row sampled as interpolated the pose is made from the
+    row with its phase and what the phase is of replaced by the sample's, wherever the newest row
+    stands. A blend is drawn only where the two are of one thing, and is then the row's. Every
+    other row keeps the rule. Posing from the newest row where the two differ was read on a model
+    of a walker: what a phase is of changes at a transition and at its blend's end, and after
+    each the two differ for the whole delay, so 17% of a near walker's frames led by up to six
+    ticks and the phase skipped back 85 times a minute. `lactose-app` builds the wire's form with
+    `anim::state`'s phase and state, read from the registry by field, from the first build of the
+    form, since the protocol hash covers it. The receiver pushes a state too for a phase row that
+    arrives with no transform, with the transform as last received, so that a character that
+    stands is interpolated: the packer leaves a transform out only when it has not changed since
+    the acknowledged tick.
+  - *Another player's character carries two rows that change every tick, and no third.* Every
+    share above is of an update of a transform and an animation state, 78 bytes with their heads.
+    With a row of 16 bytes more on each other character, sixteen near are 85% (17) at six ticks
+    and thirty-one 59% (45). So `net-scene`'s character carries no third such row, or the lane
+    names it for the packer's list where no client reads it of an unclaimed entity. A lane that
+    adds one later reads, before it merges, the update's bytes by component, `net-rate`'s bound
+    for sixteen near with the row added, and the share interpolated at six ticks.
+  - *What it leaves.* Everything beyond 8 m still moves in steps, about every 0.6 to 1.3 seconds
+    within 32 m and every 1.8 to 3.7 beyond, the longer the more stand near. Of a gathering of
+    thirty-one within 8 m a character is interpolated in 74% of frames, and a third of its steps
+    are uneven. A sample taken behind each slot's own gap would cure the steps and is not built.
+    A remote character's phase stands for the gap that holds a change of what is playing, a
+    transition or its blend's end, and a transition's blend is cut to its tail.
+  - *The budget stands.* Thirty-two clients at the default are 8.4 Mbit/s of a host's upstream.
+    Twice that is 16.9 and needs section 9.3's send rate of 20 to 30 Hz changed, since a
+    connection is sent one state datagram a send interval. Read at 60 Hz, a near entity waits 2.0
+    ticks and thirty-one near 4.0, which are then interpolated in 99% of frames at six ticks, and
+    the crowd further off waits half of what it waits at the default. That is the gathering
+    beyond sixteen and half the step, for twice every host's upstream. Four times is 33.8 Mbit/s
+    and needs more than one state datagram a tick, which the receiver's rule on ticks refuses.
+  - *Relevance stands.* The crowd's region is within two cells of every cell of `walkers`, so
+    every client holds the crowd wherever it stands. That is the session's shape, chosen to load
+    a server, and no game's. The weights by metres answer it, and relevance stays region
+    membership (D200).
+  - *Two small lanes build it,* five runs each. `net-rate` builds the packer's two rules after
+    `net-pack` merges and before `server-net`. `remote-pose` builds the pose in
+    `lactose-presentation`, and `client-bin` needs it. `net-client`'s contract gains the one
+    sentence on a phase row, and `net-input`'s the function and its two meanings. Over two build
+    slots, with `table-hold` on the one `journal` left, criterion 1's timing is read no later for
+    them, and the milestone's last lane ends five runs later.
+- Rules out: a quantiser for `Velocity`, which shrinks a row nobody reads; a field-level diff,
+  since after this decision an update is a transform of 20 bytes and an animation state of 24
+  (D129 and D194 stand); a row head of 7 bytes for 17, and one record for a pose and its phase,
+  in milestone 4, though the first review read them and this is the last moment at which they
+  change nothing built on the receiving side: over a steady link, with sixteen near at a delay of
+  four ticks, they interpolate 94% and 100% of frames where this decision has 67%, the delay of
+  six gives that group for nothing, and the second is a design not done; a transform sent more
+  often than its entity's other rows, since the other row is the phase its pose is drawn from; a
+  weight by the player's view, since a turn is faster than any interval the budget gives beyond
+  8 m; a deadline for near entities in place of a weight, since many near entities would then
+  starve the rest and a weight cannot; a frame's time taken from the newest staged tick, or from
+  `ClockEstimate`'s whole tick and its lead; a pose taken from the newest row where it differs
+  from its sample; a delay of eight ticks, against section 9.5's cap; a larger default budget;
+  relevance by metres.
+- What would change it: a client that reads an unclaimed entity's `Velocity` or `AnimParams`, as
+  a sound's pitch, a sampler that extrapolates, `anim::advance` run for remote rows or a
+  predicted claim that starts from the replicated row would, which takes the component off the
+  list and brings the smaller record due; a character whose update carries a third row that
+  changes every tick and that a client reads, which has the count called smooth and the delay
+  read again; `net-rate`'s tests reading otherwise than the first review's build, which comes
+  back to a planner with the reading and moves no weight, since the review found none better; an
+  estimator that cannot hold the mean transit within half a tick over the real link, which takes
+  the delay to eight ticks; `net-32` reading more than one wait in twenty over six ticks within
+  8 m where at most sixteen stand there, or `client-bin` holding such a group in more than one
+  frame in twenty under the real link, which takes the delay to eight ticks once the cause is
+  read; a server that rewinds for players whose round trip is over 150 ms, which reopens the cap
+  or the delay; a game that gathers more than sixteen within 8 m as a rule, which brings the
+  smaller head or the doubled rate; a near entity told every two ticks, as one record reads,
+  which returns the delay to two send intervals; criterion 3's count rising with the claimed
+  entity told more often, whose lever is the claimed weight; a host at home as the target for
+  thirty-two, which reopens the budget.
+- Driven by: D36, D121, D129, D194, D199, D200, D201; lane `net-pack`'s reading and this
+  decision's two reviews, all of 26 December 2026. The owner chose it that day over
+  the doubled send rate, a delay of 67 ms, and leaving the question to milestone 5.
+- Replaced: section 9.3's "about two send intervals in the past"; D36's "a 200 ms round trip plus
+  one send interval", by a round trip of 150 ms and three send intervals; decision 5.2's "a new
+  row carries it, decided from `net-pack`'s figures" of the plan (D199), by no quantiser; the
+  open ends of the rows "An unclaimed entity's `Velocity` travels whole (D199)" and "A host's
+  upstream at thirty-two players (D199)" as far as they ask how a crowd is shown.
