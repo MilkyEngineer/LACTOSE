@@ -382,7 +382,9 @@ mod tests {
     use lactose_core::{ComponentKey, PlayerId};
     use lactose_ecs::RegionMode;
     use lactose_sim::journal::SessionId;
-    use lactose_sim::{PlayerSample, ReadinessChange, RegionPolicy, SessionEvent, TimeScale};
+    use lactose_sim::{
+        PlayerSample, ReadinessChange, RegionCell, RegionPolicy, SessionEvent, TimeScale,
+    };
 
     use super::*;
     use crate::server::tests::{Answers, EMPTY};
@@ -403,8 +405,10 @@ mod tests {
             gravity: [0; 3],
             region_collision_bytes: 0,
         };
+        let mut atlas = RegionAtlas::new();
+        atlas.insert(RegionId(1), RegionCell { x: 0, y: 0 }).unwrap();
         let start = Checkpoint::start(Tick(0), NonZeroU64::MIN);
-        let simulation = build(&executor, &EMPTY, header, RegionAtlas::new(), &start).unwrap();
+        let simulation = build(&executor, &EMPTY, header, atlas, &start).unwrap();
         assert_eq!(simulation.world().resource::<RegionPolicy>(), Some(&policy));
         drop(simulation);
         executor.shutdown();
