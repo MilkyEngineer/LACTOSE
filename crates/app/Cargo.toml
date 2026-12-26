@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
+# Named, and not only found by Cargo: the boundary build ID covers a build script its
+# manifest names (`cargo xtask boundary`, D201).
+build = "build.rs"
 autotests = false
 
 [dependencies]

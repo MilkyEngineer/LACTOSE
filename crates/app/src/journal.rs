@@ -320,10 +320,10 @@ impl Future for Replay<'_> {
 /// Each file adds its path's length as a little-endian `u32`, the path's bytes, the file's
 /// length as a little-endian `u64` and the file's bytes, exactly as they are on disk. The
 /// inputs are: `Cargo.lock`, the root `Cargo.toml`, `crate-tiers.toml`,
-/// `rust-toolchain.toml` and `.cargo/config.toml`; of every member, its `Cargo.toml`, its
-/// `build.rs` if it has one and every file under its `src/`; and every file under
-/// `vendor/`. A file or directory whose name begins with a dot is skipped below those
-/// roots.
+/// `rust-toolchain.toml` and `.cargo/config.toml`; of every member, its `Cargo.toml`, the
+/// build script that manifest names if it names one and every file under its `src/`; and
+/// every file under `vendor/`. A file or directory whose name begins with a dot is skipped
+/// below those roots.
 ///
 /// A member is a crate of the workspace that `crate-tiers.toml`'s `[boundary]` list
 /// names; `lactose-app` itself, whose source orders a world's setup, registrations and
@@ -339,8 +339,14 @@ impl Future for Replay<'_> {
 /// `README.md`, "The session", states what follows from each choice.
 #[must_use]
 pub fn boundary_build_id() -> BoundaryBuildId {
-    todo!()
+    BUILD_ID
 }
+
+/// What the build script of this crate computed (`build.rs`).
+const BUILD_ID: BoundaryBuildId = match u64::from_str_radix(env!("LACTOSE_BOUNDARY_BUILD_ID"), 16) {
+    Ok(id) => BoundaryBuildId(id),
+    Err(_) => panic!("the build script writes sixteen hexadecimal digits"),
+};
 
 /// The handshake a binary of `game` presents and checks: the protocol hash of the game's
 /// registry, the cooked data hash it was given, and for the build value
