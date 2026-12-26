@@ -902,9 +902,11 @@ request, a gather that starts over and a table replaced after a cut
     there, 3.4% of the waits over six. At 160 bytes a datagram, a tenth of what sixty entities
     need, none waits longer than 254 ticks.
   - *A pass of the packer* for those 32 clients takes 0.74 ms at the median by region and 0.85
-    from a walker's place, 0.86 and 1.00 at the 95th percentile, where the packer before D204
-    takes 0.65 and 0.76 in the same minutes: release, on the Apple M1, at load averages of 7 to
-    12. The 0.54 ms read before D204 was at 2.4 to 2.7. Steering and no gate.
+    from a walker's place, 0.87 and 1.00 at the 95th percentile, where the packer before D204
+    takes 0.65 and 0.77: release, on the Apple M1, two readings of each by turns at load
+    averages of 7 to 12. Beside other builds, at 17 to 34, each takes 1.0 to 2.1 ms at the
+    median and they are not told apart. The 0.54 ms read before D204 was at 2.4 to 2.7.
+    Steering and no gate.
 
   That content has no character and no capsule, and nobody crosses a border.
 - `pack` serves connections in ascending `ConnectionId` order and keeps every map by key,
