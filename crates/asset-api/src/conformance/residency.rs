@@ -1101,13 +1101,14 @@ fn the_resident_budget_refuses_a_load<H: ResidencyHarness>(harness: &H, gate: &G
 ///    size, and declares nothing. A has one version, which declares C and G, and B one,
 ///    which declares F and G; both are of the kind the suite registers no loader for, so
 ///    one step, the one that publishes G, publishes both. The memory budget is given room
-///    for two loads of that size and not for three. A hold is taken on A, and then one on
-///    B. In the step that publishes G the first hold's set comes to lack D and the second's
-///    E, and the store asks for E first, as the lower, whichever hold lacks it: E's load is
-///    accepted and D's is refused. After `settle` the first hold is `Failed` with D's
-///    refusal and the second is `Ready`. A store that asks hold by hold, in the order the
-///    holds were taken, accepts D's load and refuses E's, so that the first hold is `Ready`
-///    and the second fails: it breaks the case.
+///    for two loads of that size and not for three. With the gate closed, so that G is not
+///    published between the two, a hold is taken on A, and then one on B. In the step that
+///    publishes G the first hold's set comes to lack D and the second's E, and the store
+///    asks for E first, as the lower, whichever hold lacks it: E's load is accepted and D's
+///    is refused. After `settle` the first hold is `Failed` with D's refusal and the second
+///    is `Ready`. A store that asks hold by hold, in the order the holds were taken, accepts
+///    D's load and refuses E's, so that the first hold is `Ready` and the second fails: it
+///    breaks the case.
 /// 8. *A second hold.* The fifth case's retry as far as its refusal, with the hold that
 ///    answers `Failed` kept and not released. The budget is lifted. B has one version,
 ///    which declares C and is not resident, and a second hold is taken on B. The step that
@@ -1576,7 +1577,7 @@ fn room_for_one<H: ResidencyHarness>(harness: &H, _gate: &Gate) {
 }
 
 /// Case 7.
-fn one_order_over_the_holds<H: ResidencyHarness>(harness: &H, _gate: &Gate) {
+fn one_order_over_the_holds<H: ResidencyHarness>(harness: &H, gate: &Gate) {
     let [a, b, c, e, d, f, g] = assets("own/7");
     let (_, delta) = named_again(harness, c, &[(d, text("dd"))]);
     let (f_one, epsilon) = named_again(harness, f, &[(e, text("ee"))]);
@@ -1589,8 +1590,12 @@ fn one_order_over_the_holds<H: ResidencyHarness>(harness: &H, _gate: &Gate) {
     let beta = offer(harness, b, art(2, [f, g]));
     room(harness, 4);
     let refused = stats(harness).refused_resident;
-    let first = hold(harness, [a], 0);
-    let second = hold(harness, [b], 0);
+    let (first, second);
+    {
+        let _closed = gate.close();
+        first = hold(harness, [a], 0);
+        second = hold(harness, [b], 0);
+    }
     settle_whole(harness);
     assert_eq!(stats(harness).refused_resident, refused + 1, "room for two of the three");
     let message = "the step's end takes the lowest first, whichever hold lacks it";
