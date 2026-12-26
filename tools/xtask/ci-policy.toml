@@ -99,6 +99,7 @@ tests = [
   "lactose_present_api::sour::a_prediction_scene_with_extract_and_a_rollback",
   "lactose_present_api::sour::a_server_scene_with_extract",
   "lactose_sim::cost::scene",
+  "lactose_sim::persist::a_checkpoint_with_a_target_claims_and_readiness_live_replays_equal",
   "lactose_sim::sour::anchored_world",
 ]
 
@@ -140,6 +141,7 @@ separate = [
   "lactose-net-host::interpolation_alloc",
   "lactose-persist::container",
   "lactose-physics-rapier::memory",
+  "lactose-sim::hostile",
   "lactose-task::job_alloc",
   # Tests of one binary share a process under `cargo test` and `cargo miri test`, and each
   # of these installs the process's one tracing subscriber and reads back what it saw.

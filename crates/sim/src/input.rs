@@ -145,10 +145,9 @@ pub enum SessionEvent {
         region: RegionId,
     },
     /// The player leaves. Applied at once; a `Leave` for a `Join` not yet applied cancels
-    /// it. From lane `journal` on, a `Leave` that cancels a held join also reaches the
-    /// [`SessionApplier`], which finds no claimed row and does nothing for a player it
-    /// never spawned (D201; `README.md`, "The input sync point"); until then the applier
-    /// is not called for it.
+    /// it and reaches the [`SessionApplier`] all the same, since a second join is held
+    /// while the row of the first is still claimed (D201). For a player it never spawned
+    /// the applier finds no claimed row and does nothing.
     Leave,
 }
 

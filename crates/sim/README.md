@@ -27,20 +27,14 @@ snapshots, exports and change tracking holds here unchanged.
 under "Streaming" below are held by `tests/stream.rs`, every test of which runs. Nothing
 that ran before D175 behaves differently.
 
-**The session surface (D201) is a facade.** `TickInput::readiness`, `PlayerReadiness`,
-`ReadinessChange`, the journal's header, checkpoint and byte form, `JournalReader`,
-`Simulation::session_state` and `Simulation::restore_session` are final as signatures and
-as rules ("Readiness" and "Journal replay" below). What runs today: the types, the
-builder's empty `PlayerReadiness` in every world, `PlayerReadiness::{admits, of, records}`,
-`JournalFrame::record`, `JournalLoad::record`, `Checkpoint::start`, `journal::segment_name`,
-`journal::segment_checksum` and `journal::service_key`. What is `todo!()` or not applied,
-and whose it is: the sync
-point's application of `TickInput::readiness` (lane `hold`); `journal::encode_start`,
-`journal::encode_frames`, `JournalReader`, `Simulation::session_state`,
-`Simulation::restore_session` and the rule that a `Leave` which cancels a held join reaches
-the applier (lane `journal`). Until those lanes land, a frame's `readiness` is left in the
-frame unread and no world holds a player at a border, so nothing that ran before D201
-behaves differently. `tests/session.rs` holds the sketches of what each lane writes.
+**The session surface (D201) is built but for one part.** The journal's encoders and
+reader, `Simulation::session_state`, `Simulation::restore_session` and the rule that a
+`Leave` which cancels a held join reaches the applier run, by the rules of "Journal
+replay" and "The input sync point" below. What is not built is the sync point's application
+of `TickInput::readiness` (lane `hold`, "Readiness"): until it lands a frame's `readiness`
+is left in the frame unread, a world's `PlayerReadiness` holds what a restore gave it and
+nothing else, and no world whose journal is not replayed holds a player at a border.
+`tests/session.rs` holds the sketches of what `net-scene` and `hold` write.
 
 Amending a signature is allowed in the change that needs it. Say so in the change description
 and list what changed, because `app`, `predict`, `net`, `persist`, `physics-api`, `anim`,
@@ -63,7 +57,7 @@ breaks one is a signature change to list.
 | `Stage`, `Pass`, `Registration`, `StageBuilder`, `sets::INPUT` | The four stages of the tick schedule, the two passes, how a registration function adds to them and how `app` orders other crates' sets, and the one set a consumer orders itself after at the sync point |
 | `PlayerSample`, `InputApplier` | A player's quantised input for a tick, and the hook that writes the typed component |
 | `SessionEvent`, `SessionApplier` | A player joining or leaving, and the hook that spawns, re-claims or despawns the player's entity |
-| `TickInput::readiness`, `ReadinessChange`, `PlayerReadiness` | What each player's client has acknowledged, as a journaled input, and the record a `Server` world keeps of it for the game's mover (D201, facade) |
+| `TickInput::readiness`, `ReadinessChange`, `PlayerReadiness` | What each player's client has acknowledged, as a journaled input, and the record a `Server` world keeps of it for the game's mover (D201; applied from lane `hold` on) |
 | `StagedState` | The hook `net` and `predict` fill at the sync point |
 | `RegionBundle` | What a frame carries for a region that loads |
 | `RegionControl`, `RegionAtlas`, `RegionCell`, `Within`, `RegionPolicy`, `StreamingAnchor` | Activation, streaming, release and pinned regions: the server's policy and its inputs |
@@ -77,9 +71,9 @@ breaks one is a signature change to list.
 | `TickDelta`, `CurrentTick`, `TimeScale`, `TICK_RATE_HZ` | Time as the simulation sees it |
 | `harness::{ChunkCapacity, layout_mode, layout_mode_of, run_recorded}` | What a simulation test under SOUR uses |
 | `journal::{Journal, JournalHeader, Checkpoint, SessionState, JournalFrame, JournalLoad, SessionId}` | A journal in memory: what its world was built with, the state it starts from, and a frame a tick with its hash (D201) |
-| `journal::{encode_start, encode_frames, segment_name, segment_checksum, JournalReader, JournalEnd, SEGMENT_TICKS, MAX_SEGMENT_BYTES, PRELUDE_BYTES, FORMAT_VERSION}` | A journal on disk: numbered segment files, their bytes and bounds, the checksum that chains each to the one before, and the reader that says where a journal ends (D201, facade) |
+| `journal::{encode_start, encode_frames, segment_name, segment_checksum, JournalReader, JournalEnd, SEGMENT_TICKS, MAX_SEGMENT_BYTES, PRELUDE_BYTES, READ_FACTOR, FORMAT_VERSION}` | A journal on disk: numbered segment files, their bytes and bounds, the checksum that chains each to the one before, and the reader that says where a journal ends (D201) |
 | `journal::service_key`, `Checkpoint::services` | The bytes of the services that hold state beside the rows, by the hash of a declared name (D124, D201) |
-| `Simulation::session_state`, `Simulation::restore_session` | Every row a session wrote, the readiness record and the lifecycle's held joins and requests, taken for a checkpoint and restored by a replay (D201, facade) |
+| `Simulation::session_state`, `Simulation::restore_session` | Every row a session wrote, the readiness record and the lifecycle's held joins and requests, taken for a checkpoint and restored by a replay (D201) |
 
 Hidden plumbing, which the implementation may reshape: the input sync point's systems, in a
 private module (`sim::begin_tick`, `sim::apply_frame_regions`, `sim::apply_sessions`,
@@ -110,7 +104,7 @@ slot, the lifecycle slot, the save slot). No consumer can name a system or the l
 | `game-sim` (teleport and respawn, row 84) | A region loaded before the entity moves there, with no anchor near it; a way to tell when it is | A `StreamingTarget` on any row of a loaded region; `World::region_mode(region)` is `Some` once it loaded; the move and the removal of the target are the game's second phase ([sketch](#streaming)) |
 | The world hash | `world_hash(region) -> u64`, per-type hashers from the erased registry, a diff on mismatch | `Simulation::world_hash`, `Hashers` filled by `TypeTable::register`, `RegionDigest::diff` |
 | SOUR | Build from the session, run ticks, record a hash per tick, write the chaos log | `harness::layout_mode`, `harness::layout_mode_of`, `harness::run_recorded`, `Simulation::hash`; the glue is `tests/sour_glue.rs` |
-| Journal replay (`app`, lane `journal`) | One shape in memory and in bytes; a segment's bytes from the frames of sixty ticks, with no file access here; a reader it can drive from a task that awaits each file; the session state in one call each way; a key for a service's bytes; the checksum of the segment it just encoded, for the next one's `previous` | `journal::{Journal, encode_start, encode_frames, segment_name, segment_checksum}`; `JournalReader::{wants, give, finish}`; `Simulation::{session_state, restore_session}`; `journal::service_key` |
+| Journal replay (`app`) | One shape in memory and in bytes; a segment's bytes from the frames of sixty ticks, with no file access here; a reader it can drive from a task that awaits each file; the session state in one call each way; a key for a service's bytes; the checksum of the segment it just encoded, for the next one's `previous` | `journal::{Journal, encode_start, encode_frames, segment_name, segment_checksum}`; `JournalReader::{wants, give, finish}`; `Simulation::{session_state, restore_session}`; `journal::service_key` |
 | The server with clients (`app`, lanes `server-net` and `hold`) | A journaled input for what a client acknowledged, several regions a tick for one player, that cannot displace a `Leave` | `TickInput::readiness`, keyed by player and region, applied after the sessions |
 | `game-sim`'s mover (lane `net-scene`) | Whether a player's character may enter a region, read in a system, with one answer in a world with no client | `Res<PlayerReadiness>`, `PlayerReadiness::admits`; the builder inserts an empty record in every world |
 
@@ -356,12 +350,10 @@ the lifecycle holds it and its region counts as the player's position for activa
 `Join` for a region the atlas lacks, under `Anchored`, is refused and reported as a
 `SessionFailure` of kind `NotFound` (`take_session_failures`), neither held nor applied. An
 event the applier fails is skipped and reported the same way, with the applier's error. A
-`Leave` is applied at once, and a `Leave` for a held `Join` cancels it and is all of the
-leave: the join never reached the world, so the applier is not called. **From lane
-`journal` on (D201) that clause is replaced:** a `Leave` that finds a held join cancels it
-and also reaches the applier, as every `Leave` does. A player may hold a row from an
-earlier join and a second join held for another region, and stopping at the held join
-left that row claimed and anchored with no one behind it. So an applier's `Leave` for a
+`Leave` is applied at once, and one that finds a held join cancels it and reaches the
+applier as every `Leave` does (D201). A player may hold a row from an earlier join and a
+second join held for another region, and a leave that stopped at the held join would leave
+that row claimed and anchored with no one behind it. So an applier's `Leave` for a
 player with no claimed row does nothing and returns `Ok`, which is part of what
 `SessionApplier::apply` must do. A newer `Join` replaces a held one. Held joins are
 journaled, since they came through a frame, and not snapshotted, which is fine on the
@@ -1091,10 +1083,17 @@ access: `wants` names a number, `give` takes that file's bytes or `None` for no 
   version. The remedy is a directory with no file of an earlier run
   (`crates/app/README.md`, "The session", *The files it finds*).
 
+- **What it costs to be wrong.** No bytes make the reader panic. For a segment of *n* bytes
+  it asks the allocator for at most `READ_FACTOR` (16) times *n* in all, what it gives
+  back among them, beside the journal's list of frames, which doubles as it grows. The
+  copy the checksum is taken of is one *n* of it; the dearest records are maps of the
+  smallest entries, at 11 times their bytes. So the longest segment there may be, which
+  only a recorder that loaded 256 MiB in a second writes, is read in at most 4 GiB.
+
 A journal replays on the build that wrote it: the checkpoint records no schema, the
 header's build ID is the guard, and the byte form reserves nothing for a later version.
-`tests/persist.rs` replays journals from checkpoints across a run with a small driver of
-its own, in memory.
+`tests/persist.rs` replays journals from checkpoints across a run, through their bytes,
+with a small driver of its own.
 
 ## Not in this crate yet
 
@@ -1121,14 +1120,29 @@ its own, in memory.
 - A fold of `physics-api::snapshot` bytes into the world hash: not built, by decision. A
   recording test records `PhysicsSnapshot::hash` beside this crate's hash (architecture
   section 8.3, D145).
-- The journal's encoders, its reader and the two session-state calls: `todo!()`, lane
-  `journal`'s, with the rule that a `Leave` which cancels a held join reaches the applier.
-  The writer, the reader's files and the replay driver are `lactose-app`'s. The digest
-  tool that compares two digests across machines is not built.
+- The journal's writer, the reader's files and the replay driver: `lactose-app`'s. The
+  digest tool that compares two digests across machines is not built.
 - A streaming budget: the driver's, outside the boundary (`crates/app/README.md`,
   "Streaming"). The lifecycle requests every region the policy wants and never holds one
   back; `StreamingAnchor::priority` and `RegionLifecycle::urgency` are what the driver
   orders by.
+
+## Proof for D201
+
+| Test | What it holds | File |
+|---|---|---|
+| `a_journal_with_every_record_has_these_bytes` | Two segments written out by hand from "The byte form", every record of it in them once: the encoders write them and both readers read them | `journal.rs` |
+| `every_directory_of_these_segments_ends_or_is_refused_as_the_text_says` | The eight checks and their order: every directory of up to four files drawn from good, foreign, unchained, damaged, short, other-version and missing segments, read alike by `JournalReader` and by a second reader written from this file (`tests/segments`) | `journal.rs` |
+| `a_journal_ends_before_a_gap_or_a_foreign_segment_and_is_refused_at_a_damaged_one` | Every frame before a missing segment, another session's and one whose chain names another; a refusal for a segment cut short and for a change of any one byte | `journal.rs` |
+| `a_whole_segment_that_breaks_a_rule_is_refused` | The seventh check, a clause at a time | `journal.rs` |
+| `an_encoder_refuses_what_no_reader_would_take`, `a_segment_over_the_bound_is_refused_on_both_sides` | The encoders' refusals, and the bound at its last byte | `journal.rs` |
+| `no_first_segment_breaks_the_reader`, `no_later_segment_breaks_the_reader`, `the_dearest_segments_stay_under_the_cap` | 100,000 changed segments of each kind from a seed, after `hostile_corpus.txt`: no panic, no more memory than `READ_FACTOR` says, the second reader's answer, and what is read encodes to the bytes it was read from | `hostile.rs` |
+| `a_checkpoint_with_a_target_claims_and_readiness_live_replays_equal` | A checkpoint in mid-session replays, through its bytes, every hash and every lifecycle output of sixty ticks; without its readiness, claims, targets or anchors it does not. Records under SOUR | `persist.rs` |
+| `session_state_that_names_no_row_restores_nothing` | `restore_session` is all or nothing, and `Unsupported` off a server | `persist.rs` |
+| `a_leave_cancels_a_held_join`, `a_leave_under_a_held_second_join_leaves_no_claimed_row` | The `Leave` rule | `sync_point.rs` |
+
+`LACTOSE_HOSTILE_SEGMENTS` gives the harness of `hostile.rs` another number of segments
+and `LACTOSE_HOSTILE_SEED` others than those every run has.
 
 ## Proof for D175
 
@@ -1164,7 +1178,7 @@ commit that adds it.
 ## Proof for milestone 1
 
 The tests in `tests/`, each a nextest test that asserts on counts, orders and hashes and
-never on timing. `tests/sour.rs` and `tests/cost.rs` record under SOUR, which runs the
+never on timing. `tests/sour.rs`, `tests/cost.rs` and one test of `tests/persist.rs` record under SOUR, which runs the
 package in workers, repeat, layout and chaos modes; `tests/common/mod.rs` is a small game
 written as a game
 crate writes it, the hooks `app`, `input` and `net` write, and a driver that answers the

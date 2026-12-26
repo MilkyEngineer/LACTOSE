@@ -1,21 +1,19 @@
 //! The session surface (README, "Readiness" and "Journal replay"; D201): what lanes
-//! `net-scene`, `hold` and `journal` write against it, type-checked, and the few rules of
-//! it that are built already, run. The sketches pin the surface the README promises: a
-//! change that breaks one is a signature change to list.
+//! `net-scene` and `hold` write against it, type-checked, and the few rules of it that are
+//! built already, run. The sketches pin the surface the README promises: a change that
+//! breaks one is a signature change to list. The journal's bytes and its session state are
+//! `journal.rs`'s and `persist.rs`'s.
 
 #![forbid(unsafe_code)]
 
 use crate::common;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use common::*;
-use lactose_core::{ComponentKey, ErrorKind, PlayerId, Result, StableKey, Tick};
+use lactose_core::{ComponentKey, ErrorKind, PlayerId, Tick};
 use lactose_ecs::{ClaimedBy, Commands, InRegion, RegionId, Res, StableKeyOf, WorldKind, system};
-use lactose_sim::journal::{
-    self, Checkpoint, Journal, JournalEnd, JournalFrame, JournalHeader, JournalReader, SessionId,
-    SessionState,
-};
+use lactose_sim::journal::{self, JournalFrame};
 use lactose_sim::{PlayerReadiness, ReadinessChange, SessionEvent, Simulation, TickInput};
 
 // ---- 1. `net-scene`: the mover's border rule reads the record ----
@@ -88,7 +86,7 @@ fn acknowledged(simulation: &Simulation, player: PlayerId) -> Option<&BTreeSet<R
     simulation.world().service::<PlayerReadiness>()?.of(player)
 }
 
-// ---- 3. `journal`: the bytes, the reader and the session state ----
+// ---- 3. A segment's name, its services' keys and its checksum ----
 
 #[test]
 fn segment_names_sort_in_number_order() {
@@ -121,70 +119,4 @@ fn a_segment_s_checksum_is_the_last_field_of_its_prelude() {
     let short = journal::segment_checksum(&segment[..journal::PRELUDE_BYTES - 1]);
     assert_eq!(short.unwrap_err().kind(), ErrorKind::InvalidData);
     assert_eq!(journal::segment_checksum(&[]).unwrap_err().kind(), ErrorKind::InvalidData);
-}
-
-/// The recorder's start, as `lactose-app` writes it: the session state from the world, the
-/// regions and the service bytes from what `app` built, segment zero's bytes.
-#[allow(dead_code, reason = "a sketch: the bodies it calls are lane `journal`'s")]
-fn start_of_a_journal(
-    simulation: &mut Simulation,
-    header: &JournalHeader,
-    regions: BTreeMap<RegionId, journal::JournalLoad>,
-    solver: Vec<u8>,
-) -> Result<(Checkpoint, Vec<u8>)> {
-    let mut checkpoint = Checkpoint::start(simulation.tick(), simulation.world().next_net_id());
-    checkpoint.regions = regions;
-    checkpoint.session = simulation.session_state();
-    checkpoint.services.insert(journal::service_key("physics::snapshot"), solver);
-    let bytes = journal::encode_start(header, &checkpoint)?;
-    Ok((checkpoint, bytes))
-}
-
-/// The recorder's segment: the frames of sixty ticks, or the short last one, chained to
-/// the segment before by that segment's checksum. So a journal's segments are encoded one
-/// after another: `before` is the bytes of segment `number - 1`, segment zero's for the
-/// first.
-#[allow(dead_code, reason = "a sketch: the bodies it calls are lane `journal`'s")]
-fn segment_of(
-    session: SessionId,
-    checkpoint: Tick,
-    number: u32,
-    before: &[u8],
-    frames: &[JournalFrame],
-    stop: bool,
-) -> Result<(String, Vec<u8>)> {
-    let first = Tick(checkpoint.0 + (number - 1) * journal::SEGMENT_TICKS + 1);
-    let previous = journal::segment_checksum(before)?;
-    let bytes = journal::encode_frames(session, number, previous, first, frames, stop)?;
-    assert!(bytes.len() <= journal::MAX_SEGMENT_BYTES);
-    Ok((journal::segment_name(number), bytes))
-}
-
-/// The reader over a directory held as a map: every file it asks for, in number order,
-/// until the journal ends or is refused.
-#[allow(dead_code, reason = "a sketch: the bodies it calls are lane `journal`'s")]
-fn read(files: &BTreeMap<String, Vec<u8>>) -> Result<(Journal, JournalEnd)> {
-    let mut reader = JournalReader::new();
-    while let Some(number) = reader.wants() {
-        reader.give(files.get(&journal::segment_name(number)).map(Vec::as_slice))?;
-    }
-    let (journal, end) = reader.finish()?;
-    match end {
-        JournalEnd::Stopped => {}
-        JournalEnd::Missing { number } | JournalEnd::Foreign { number } => {
-            let read = (number - 1) * journal::SEGMENT_TICKS;
-            assert_eq!(journal.frames.len(), read as usize);
-        }
-    }
-    Ok((journal, end))
-}
-
-/// A replay driver's restore: every row a session wrote, the record and the lifecycle's
-/// state, in one call after the regions load.
-#[allow(dead_code, reason = "a sketch: the bodies it calls are lane `journal`'s")]
-fn restore(simulation: &mut Simulation, state: &SessionState) -> Result<()> {
-    let claimed: Vec<StableKey> = state.claims.keys().copied().collect();
-    simulation.restore_session(state)?;
-    assert_eq!(simulation.session_state().claims.len(), claimed.len());
-    Ok(())
 }
