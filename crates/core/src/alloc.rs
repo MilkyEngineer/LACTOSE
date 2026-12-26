@@ -129,6 +129,10 @@ pub struct TagStats {
     pub live_allocations: usize,
     /// Allocations ever made.
     pub total_allocations: u64,
+    /// Bytes ever asked for, as requested by callers: each allocation's size and each
+    /// `realloc`'s growth. A free and a shrink take nothing off it, so the difference of two
+    /// readings bounds the room taken between them, what was freed again included.
+    pub total_bytes: u64,
 }
 
 // Aligned so two tags never share a cache line.
@@ -137,6 +141,7 @@ struct Counters {
     live_bytes: AtomicUsize,
     live_allocations: AtomicUsize,
     total_allocations: AtomicU64,
+    total_bytes: AtomicU64,
 }
 
 impl Counters {
@@ -145,13 +150,15 @@ impl Counters {
             live_bytes: AtomicUsize::new(0),
             live_allocations: AtomicUsize::new(0),
             total_allocations: AtomicU64::new(0),
+            total_bytes: AtomicU64::new(0),
         }
     }
 }
 
 /// A [`GlobalAlloc`] wrapper that accounts live memory per [`AllocTag`].
 ///
-/// Costs one byte per allocation and three relaxed atomic updates per call. Hot paths allocate from arenas and chunks, not from here.
+/// Costs one byte per allocation and at most four relaxed atomic updates per call. Hot paths
+/// allocate from arenas and chunks, not from here.
 pub struct TaggedAlloc<A = System> {
     inner: A,
     counters: [Counters; AllocTag::COUNT],
@@ -181,6 +188,7 @@ impl<A> TaggedAlloc<A> {
             live_bytes: counters.live_bytes.load(Ordering::Relaxed),
             live_allocations: counters.live_allocations.load(Ordering::Relaxed),
             total_allocations: counters.total_allocations.load(Ordering::Relaxed),
+            total_bytes: counters.total_bytes.load(Ordering::Relaxed),
         }
     }
 
@@ -198,6 +206,7 @@ impl<A> TaggedAlloc<A> {
         counters.live_bytes.fetch_add(size, Ordering::Relaxed);
         counters.live_allocations.fetch_add(1, Ordering::Relaxed);
         counters.total_allocations.fetch_add(1, Ordering::Relaxed);
+        counters.total_bytes.fetch_add(size as u64, Ordering::Relaxed);
         // SAFETY: the allocation is one byte longer than the caller asked for, so the byte
         // at `base + size` is in bounds and ours.
         unsafe { base.add(size).write(tag as u8) };
@@ -266,11 +275,13 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TaggedAlloc<A> {
                 return base;
             }
             base.add(new_size).write(tag as u8);
-            let live_bytes = &self.counters[tag as usize].live_bytes;
+            let counters = &self.counters[tag as usize];
             if new_size >= layout.size() {
-                live_bytes.fetch_add(new_size - layout.size(), Ordering::Relaxed);
+                let growth = new_size - layout.size();
+                counters.live_bytes.fetch_add(growth, Ordering::Relaxed);
+                counters.total_bytes.fetch_add(growth as u64, Ordering::Relaxed);
             } else {
-                live_bytes.fetch_sub(layout.size() - new_size, Ordering::Relaxed);
+                counters.live_bytes.fetch_sub(layout.size() - new_size, Ordering::Relaxed);
             }
             base
         }
@@ -362,6 +373,38 @@ mod tests {
             assert_eq!(alloc.stats(AllocTag::Asset).live_bytes, 0);
             assert_eq!(alloc.stats(AllocTag::Asset).live_allocations, 0);
         }
+    }
+
+    #[test]
+    fn the_total_counts_what_was_asked_for_and_never_falls() {
+        let alloc = TaggedAlloc::system();
+        let total = || alloc.stats(AllocTag::Persist).total_bytes;
+        let layout = |size| Layout::from_size_align(size, 8).unwrap();
+        let _scope = AllocTag::Persist.scope();
+        // SAFETY: the layouts have non-zero sizes; each pointer is used with the layout it
+        // currently has and freed once.
+        unsafe {
+            let ptr = alloc.alloc(layout(100));
+            assert_eq!(total(), 100);
+            let ptr = alloc.realloc(ptr, layout(100), 1000);
+            assert_eq!(total(), 1000, "a growth is counted by what it adds");
+            let ptr = alloc.realloc(ptr, layout(1000), 10);
+            assert_eq!(total(), 1000, "a shrink asks for nothing");
+            let ptr = {
+                let _other = AllocTag::Ui.scope();
+                alloc.realloc(ptr, layout(10), 30)
+            };
+            assert_eq!(total(), 1020, "a growth is the allocating tag's");
+            assert!(alloc.realloc(ptr, layout(30), isize::MAX as usize - 7).is_null());
+            assert_eq!(total(), 1020, "a growth refused was not given");
+            alloc.dealloc(ptr, layout(30));
+            assert_eq!(total(), 1020, "a free takes nothing off");
+            let ptr = alloc.alloc_zeroed(layout(7));
+            alloc.dealloc(ptr, layout(7));
+        }
+        assert_eq!(total(), 1027);
+        assert_eq!(alloc.stats(AllocTag::Ui).total_bytes, 0);
+        assert_eq!(alloc.stats(AllocTag::Persist).live_bytes, 0);
     }
 
     #[test]
