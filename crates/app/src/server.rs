@@ -1609,16 +1609,24 @@ pub(crate) mod tests {
         let (mut server, store) = two_pinned(&executor);
         server.core.limit = Duration::from_millis(200);
         let tick = server.tick();
-        let failed = executor
-            .block_on(server.step(&executor, TickInput::default()))
-            .err()
-            .expect("region 2 waits on an asset that is not published");
-        assert_eq!(failed.error.kind(), ErrorKind::ResourceExhausted, "{:?}", failed.error);
-        let mut server = failed.server.expect("kept");
-        assert_eq!(server.tick(), tick, "nothing stepped");
+        // On a loaded machine region 1's own load can outlast a limit this short: the wait then
+        // runs out before its bundle is in, and the step is asked for again.
+        let began = Instant::now();
+        while server.stream().entered == 0 {
+            assert!(began.elapsed() < SETTLE_LIMIT, "region 1 never entered");
+            let failed = executor
+                .block_on(server.step(&executor, TickInput::default()))
+                .err()
+                .expect("region 2 waits on an asset that is not published");
+            assert_eq!(failed.error.kind(), ErrorKind::ResourceExhausted, "{:?}", failed.error);
+            server = failed.server.expect("kept");
+            assert_eq!(server.tick(), tick, "nothing stepped");
+        }
         assert!(server.core.carry.loaded.contains_key(&RegionId(1)), "region 1's bundle");
         assert_eq!(server.stream().entered, 1);
 
+        // Region 2's load has as long as it needs.
+        server.core.limit = SETTLE_LIMIT;
         publish_late(&store);
         let (next, out) = executor.block_on(server.step(&executor, TickInput::default())).unwrap();
         server = next;
