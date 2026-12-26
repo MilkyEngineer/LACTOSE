@@ -72,8 +72,9 @@ jobs:
             args: '-p lactose-net-host --test integration -- interpolation::'
           # The network thread of lactose-net: its stop flag and the slot its half comes back
           # through, the half's mailbox and the loopback's queues, under four seeds; and beside
-          # them its handshake, caps, impaired link and parser, on one thread each. A test that
-          # opens a socket is ignored under Miri, which has none.
+          # them its handshake, caps, impaired link, parsers and reliable channel, on one thread
+          # each. A test that opens a socket is ignored under Miri, which has none, and so is one
+          # that calls zstd, which is C.
           - name: net
             key: net
             args: -p lactose-net
@@ -183,6 +184,25 @@ jobs:
       - run: cargo test -p lactose-input-host --features loom --release --locked
       - run: cargo test -p lactose-net-host --features loom --release --locked
       - run: cargo test -p lactose-renderer --features loom --release --locked
+
+  # The mutation harness over lactose-net's parsers and the two ends of its reliable channel
+  # (crates/net/tests/hostile.rs), with a hundred times the changed inputs of a pull request,
+  # which runs 400,000 for each parser in the test profile and in release, and with the run's
+  # number as the seed, so that no two nights draw the same inputs. One test at a time,
+  # since each reads its process's allocator, and not under nextest, whose limit on a test
+  # (.config/nextest.toml) is for a pull request's count.
+  hostile:
+    name: hostile datagrams
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p lactose-net --test hostile --release --locked -- --test-threads=1
+        env:
+          LACTOSE_HOSTILE_DATAGRAMS: '40000000'
+          LACTOSE_HOSTILE_SEED: ${{ github.run_number }}
 
   # SOUR, the determinism harness (architecture section 8.3): every mode, on every platform
   # of architecture mode. Each platform also emits its baseline hashes, which the next job
