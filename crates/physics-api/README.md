@@ -766,8 +766,14 @@ docs restate them per method)
   by CPU feature and is allowlisted as an explicit second exception beside `libm` because
   it is unreachable from the step: only multibody inverse kinematics reaches it, and the
   boundary lint file bans that entry point.
-- Its `identity` differs wherever its bytes mean something else or the world they restore
-  would step otherwise, and says nothing of the host.
+- Its `identity` names the solver behind it, the solver's version and what the solver was
+  patched with, and says nothing of the host. Two backends of one identity are of one solver
+  source, and no more is said: not that the solver's own dependencies are the same versions,
+  nor the backend's code around it. In a journal the boundary build ID of its header covers
+  those, `Cargo.lock` and the backend's crate being among its inputs
+  (`crates/app/README.md`, "The session"), and a replay compares it first. A caller that
+  hands `restore_checkpoint` bytes from anywhere else has the identity alone, and holds
+  itself that the build that wrote them is its own.
 - It validates every value it is given by this crate's predicates and adds no rule of its
   own on them, applies the same-body, step-input and query-parameter rules ("Validity"
   above), and never aborts on a row's bytes: a refused value is logged and the call does

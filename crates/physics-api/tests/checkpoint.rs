@@ -3,7 +3,8 @@
 //! exactly what the recorded one was told next, pending work, a frozen region, a bound
 //! predicted body and a region's collision among it; the bytes are a function of the state;
 //! and every mismatch, a joint and a table that moved on are refused, leaving a solver that
-//! still takes the right bytes. The bytes themselves are pinned in `src/checkpoint.rs`.
+//! still takes the right bytes. The bytes before the bookkeeping's are pinned here, and the
+//! bookkeeping's in `src/checkpoint.rs`.
 
 #![forbid(unsafe_code)]
 
@@ -16,8 +17,8 @@ use lactose_core::{ErrorKind, NetId, PredictionKey, Result, StableKey, Tick};
 use lactose_ecs::{RegionConfig, RegionMode, WorldKind};
 use lactose_math::Scalar;
 use lactose_physics_api::{
-    BodyHandle, Joint, JointKind, PhysicsCommand, PhysicsConfig, RigidBody, SNAPSHOT_NAME,
-    Velocity, checkpoint, collision_key, restore_checkpoint,
+    BodyHandle, Joint, JointKind, PhysicsBackend, PhysicsCommand, PhysicsConfig, RigidBody,
+    SNAPSHOT_NAME, Velocity, checkpoint, collision_key, restore_checkpoint,
 };
 use lactose_sim::{SimulationBuilder, TypeTable};
 
@@ -128,6 +129,29 @@ fn a_fresh_process_tells_its_backend_what_the_recorded_one_was_told_next() {
     assert_ne!(cold.0, calls, "without the bytes the sync builds the solver anew");
 }
 
+/// A refusal and the count of them come back with the bytes: the mesh is not tried again,
+/// and is not counted again.
+#[test]
+fn a_refused_collision_is_restored_as_refused_and_counted() {
+    let options = || {
+        let mut options = options();
+        options.config.region_collision_bytes = 1;
+        options
+    };
+    let ground = mesh(REGION, 1, &square(30, 0));
+    let h = options().build().run_with(tables([(REGION, table(&[ground]))])).run(1);
+    let (refusal, stats) = (h.physics().collision_refusal(REGION), h.physics().collision_stats());
+    assert!(refusal.is_some() && stats.refusals == 1);
+
+    let bytes = checkpoint(h.world()).unwrap();
+    let mut again = fresh(&h, options());
+    restore_checkpoint(again.world_mut(), &bytes).unwrap();
+    assert_eq!(checkpoint(again.world()).unwrap(), bytes);
+    let again = again.run(1);
+    assert_eq!(again.physics().collision_refusal(REGION), refusal);
+    assert_eq!(again.physics().collision_stats(), stats);
+}
+
 #[test]
 fn a_checkpoint_before_the_first_step_restores_to_a_first_step() {
     let mut h = options().build();
@@ -136,6 +160,40 @@ fn a_checkpoint_before_the_first_step_restores_to_a_first_step() {
     let bytes = checkpoint(h.world()).unwrap();
     let again = restored(&h, &bytes);
     assert_eq!(onwards(again), onwards(h));
+}
+
+/// What stands before the bookkeeping, written out by hand from `README.md`, "The
+/// checkpoint's bytes": hexadecimal, a field a line. Every number is unlike the others.
+#[test]
+fn a_checkpoint_begins_with_these_bytes_to_the_backends() {
+    const BY_HAND: &str = "
+        4c504331
+        10000000 7468652074657374206261636b656e64
+        000000000000f03f 00000000000000c0 0000000000000840
+        0807060504030201
+        4d000000";
+    let options = || {
+        let mut options = options();
+        options.config.gravity = v(1, -2, 3);
+        options.config.region_collision_bytes = 0x0102_0304_0506_0708;
+        options.tick = Tick(77);
+        options
+    };
+    let mut backend = Vec::new();
+    Fake::new(CallLog::default()).snapshot(&mut backend).unwrap();
+
+    let digits: String = BY_HAND.split_whitespace().collect();
+    let mut expected: Vec<u8> = (0..digits.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&digits[at..at + 2], 16).unwrap())
+        .collect();
+    expected.extend_from_slice(&u32::try_from(backend.len()).unwrap().to_le_bytes());
+    expected.extend_from_slice(&backend);
+
+    let bytes = checkpoint(options().build().world()).unwrap();
+    assert_eq!(bytes[..expected.len()], expected);
+    // And they are read in that order: another is refused as another gravity, budget or tick.
+    restore_checkpoint(options().build().world_mut(), &bytes).unwrap();
 }
 
 #[test]

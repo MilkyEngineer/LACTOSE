@@ -89,6 +89,10 @@ pub fn checkpoint(world: &World) -> Result<Vec<u8>> {
 /// A backend may step on its solver pool here and wait for it, as it does in a step, so the
 /// caller stands where blocking is allowed.
 ///
+/// That the build which wrote the bytes is this one is the caller's to hold, as a journal's
+/// replay does by the build ID: the identity names the solver, its version and its patch, and
+/// not the rest of the build ([`identity`](crate::PhysicsBackend::identity)).
+///
 /// Fails with `NotFound` if the world holds no [`Physics`] or a region's table does not read
 /// the version of its collision the bytes name; with `InvalidData` for bytes [`checkpoint`]
 /// did not write, for a backend of another identity, another gravity or budget, another tick,
@@ -630,15 +634,18 @@ mod tests {
         }
     }
 
-    /// A bookkeeping with every record of the form in it.
+    /// A bookkeeping with every record of the form in it, the numbers of a record unlike each
+    /// other, so that two of them exchanged are other bytes. The form reads no rotation, so
+    /// this one need not be of unit length.
     fn every_record() -> SyncState {
+        let n = Scalar::from_i32;
         let transform = Transform {
-            translation: Vec3::new(Scalar::ONE, Scalar::ZERO, Scalar::ZERO),
-            rotation: Quat::IDENTITY,
+            translation: Vec3::new(n(1), n(2), n(3)),
+            rotation: Quat::new(n(4), n(5), n(6), n(7)),
         };
         let velocity = Velocity {
-            linear: Vec3::ZERO,
-            angular: Vec3::new(Scalar::ZERO, Scalar::ZERO, Scalar::HALF),
+            linear: Vec3::new(n(8), n(9), n(10)),
+            angular: Vec3::new(n(11), n(12), n(13)),
         };
         let refused = |refusal, version| RegionCollision::Refused(refusal, version);
         let bound = BoundCollision {
@@ -717,10 +724,10 @@ mod tests {
           0100000000000000 00  0200000000000000 01  0300000000000000 02
         01000000
           00 0500000000000000
-          000000000000f03f 0000000000000000 0000000000000000
-          0000000000000000 0000000000000000 0000000000000000 000000000000f03f
-          0000000000000000 0000000000000000 0000000000000000
-          0000000000000000 0000000000000000 000000000000e03f
+          000000000000f03f 0000000000000040 0000000000000840
+          0000000000001040 0000000000001440 0000000000001840 0000000000001c40
+          0000000000002040 0000000000002240 0000000000002440
+          0000000000002640 0000000000002840 0000000000002a40
         01
         05000000
           28000000 00 00 1400000000000000 0100000000000000

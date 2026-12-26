@@ -330,12 +330,18 @@ pub trait PhysicsBackend: Send + Sync + 'static {
     /// executor's workers beyond the reservation are parked meanwhile.
     fn step(&mut self, input: &StepInput<'_>, output: &mut StepOutput);
 
-    /// What wrote this backend's bytes: a text that differs wherever the bytes mean
-    /// something else or the world they restore would step otherwise. Its name, the version
-    /// of the solver behind it and whatever that solver was patched with; nothing of the
-    /// machine or of how the backend was built, such as its pool's size. A checkpoint
-    /// carries it, and restores only into a backend that gives the same
-    /// ([`checkpoint`](crate::checkpoint)). A backend that wraps another forwards it.
+    /// What wrote this backend's bytes: its name, the version of the solver behind it and
+    /// whatever that solver was patched with; nothing of the machine or of how the backend
+    /// was built, such as its pool's size. A checkpoint carries it, and restores only into a
+    /// backend that gives the same ([`checkpoint`](crate::checkpoint)). A backend that wraps
+    /// another forwards it.
+    ///
+    /// It is the identity of the solver's source and of nothing around it: two builds that
+    /// give one text can hold other versions of what the solver is built from, or other code
+    /// of the backend's own, and read the bytes or step what they restore otherwise. A
+    /// journal's build ID covers those. A caller of
+    /// [`restore_checkpoint`](crate::restore_checkpoint) with bytes from anywhere else has no
+    /// such cover, and answers for their build itself.
     fn identity(&self) -> String;
 
     /// Appends the physics world to `out`. The bytes are the backend's whole world, with
