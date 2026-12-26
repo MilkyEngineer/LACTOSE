@@ -2254,6 +2254,9 @@ impl PhysicsBackend for Watched {
             }
         }
     }
+    fn identity(&self) -> String {
+        self.backend.identity()
+    }
     fn snapshot(&self, out: &mut Vec<u8>) -> Result<()> {
         self.backend.snapshot(out)
     }

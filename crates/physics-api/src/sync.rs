@@ -40,6 +40,16 @@ impl Changes {
     /// Every column: a key [`corrected`](crate::corrected) names.
     pub(crate) const ALL: Self = Self(0b1_1111);
 
+    /// The columns as a checkpoint's bytes carry them.
+    pub(crate) const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// The columns of `bits`, or `None` for a bit of none.
+    pub(crate) const fn from_bits(bits: u8) -> Option<Self> {
+        if bits & !Self::ALL.0 == 0 { Some(Self(bits)) } else { None }
+    }
+
     const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
@@ -320,7 +330,7 @@ fn despawns_every_body(
 
 /// What a region's table makes due at a sync.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Due {
+pub(crate) enum Due {
     /// No collision: the region is not loaded, or its table does not name it.
     Nothing,
     /// The table names it and it cannot be bound for this.
@@ -331,7 +341,7 @@ enum Due {
 
 /// `region`'s collision as its table and the budget make it due: read from the region's
 /// pinned table by [`collision_asset`], and by nothing else.
-fn due(world: &World, region: RegionId, budget: u64) -> Due {
+pub(crate) fn due(world: &World, region: RegionId, budget: u64) -> Due {
     let asset = collision_asset(region);
     let Some(table) = world.region_assets(region) else { return Due::Nothing };
     let Some(version) = table.table().get(asset.id()) else { return Due::Nothing };
@@ -344,9 +354,9 @@ fn due(world: &World, region: RegionId, budget: u64) -> Due {
     }
 }
 
-/// Writes a component the sync or the write-back maintains; the row exists, so a failure
+/// Writes a component the sync, the write-back or a restored checkpoint maintains; the row exists, so a failure
 /// is a broken invariant of the world's, logged rather than raised inside a system.
-fn insert<T: lactose_reflect::Component>(world: &mut World, key: StableKey, value: T) {
+pub(crate) fn insert<T: lactose_reflect::Component>(world: &mut World, key: StableKey, value: T) {
     if let Err(error) = world.insert(key, value) {
         tracing::warn!(target: "physics", ?key, %error, "a physics row was not written");
     }

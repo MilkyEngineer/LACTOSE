@@ -62,6 +62,7 @@ build run for every world kind: a change that breaks it is a signature change to
 | `BackendCopy` | A copy of a backend's world, which `PhysicsBackend::copy` takes and `restore_copy` puts back, and which encodes to the backend's snapshot bytes: what a prediction slot holds (D143) |
 | `setup`, `register_types`, `register_systems`, `sets::{SYNC, STEP, WRITE_BACK}` | What `app` adds to a `SimulationBuilder`, and the three sets this crate declares |
 | `snapshot`, `restore`, `corrected`, `PhysicsSnapshot` | The physics world beside a `WorldSnapshot`, and how `predict` names what it corrected |
+| `checkpoint`, `restore_checkpoint`, `SNAPSHOT_NAME`; `PhysicsBackend::identity` | The physics world as the bytes a journal checkpoint carries, restored into a fresh process; the name they stand under; and what a backend says of what wrote its bytes (D124, D201) |
 | `conformance::{snapshot_restore, ConformanceReport, TICKS, SNAPSHOT_TICK, BODIES}` | The run a backend passes before this surface is frozen |
 | `conformance::empty_restore` | The run that shows a backend emptied and restored to its empty world's bytes steps as a new one does (D124) |
 | `Transform::validate`, `Velocity::validate`, `RigidBody::validate`, `Shape::validate`, `Collider::validate`, `Joint::validate`, `BodyDesc::validate`, `PhysicsCommand::validate` | Whether every backend accepts the value: the one implementation of the validity rules ("Validity" below), `Ok(())` or the first field that breaks a rule, applied by every backend and called by every crate that authors a body (D135) |
@@ -661,13 +662,7 @@ gather compare it with the last tick they covered, and zero means never.
   roll back and its rollback writes every fact (D124). A corrected `Transform` is pushed as
   a placement, so the re-simulated step reports the body `teleported` and the write-back
   sets the client's `Teleported`, which `lactose-predict` therefore never compares. A
-  journal checkpoint carries this snapshot as bytes: a format version, the backend's
-  identity (its name, the Rapier version and the hash of the D123 patch set under
-  `vendor/`), the `PhysicsConfig`, the tick, the backend's bytes and the bookkeeping; a
-  fresh process restores them into a `Physics` of a world at the checkpoint's tick,
-  refusing a mismatch of any of those with `InvalidData` and rebuilding the handle rows
-  from the bookkeeping, since loaded rows carry none. The byte form and the restore are the
-  journal tooling lane's.
+  journal checkpoint carries this snapshot as bytes ("The checkpoint's bytes" below).
 - `PhysicsSnapshot::size_in_bytes` is the backend's part. A prediction world holds at most 64
   fixed colliders and proxies together as rows (D139, architecture section 10); a region's
   cooked scenery is not among them: bound, it is one fixed collider in the bytes, with
@@ -688,6 +683,54 @@ gather compare it with the last tick they covered, and zero means never.
   the backend's serialisation was shown order-stable in nightly 43703297881
   (`docs/verification.md`). `ConformanceReport::physics_hash` reports it,
   `lactose-physics-rapier`'s SOUR test `the_conformance_run` records its first value.
+
+**The checkpoint's bytes** (architecture section 15.5; D124, D201)
+
+- `checkpoint(world)` writes what `snapshot(world)` holds in a form another process reads,
+  and `restore_checkpoint(world, &bytes)` puts it into the `Physics` that process has just
+  built, whose world holds the checkpoint's regions, rows and tables at the checkpoint's
+  tick and has run no step. The next sync then makes the calls the recorded world's made and
+  every step after it is that world's, on a solver pool of any size. `SNAPSHOT_NAME`,
+  `physics::snapshot`, is the name the bytes stand under in a journal checkpoint's services
+  (`journal::service_key` of it).
+- Little-endian, with every count a `u32` and every map and set in ascending key order, so
+  one state has one encoding and bytes that hold another order, a second NaN or an
+  undefined flag are refused:
+
+  | Part | Bytes |
+  |---|---|
+  | The form and its version | `LPC1` |
+  | The backend's identity | a count and UTF-8, `PhysicsBackend::identity`: Rapier's is its crate, its version and the xxh64 of its patch under `vendor/` |
+  | What the world steps under | gravity as three scalars, `region_collision_bytes` as a `u64` |
+  | The tick | `u32` |
+  | The backend's bytes | a count and `PhysicsBackend::snapshot`'s |
+  | The bodies | a count; each its key, its handle's index and generation as two `u32`s, and flags: 1 frozen, 2 predicted and not bound yet |
+  | The aliases | a count; each a `NetId` and the key it names |
+  | The region modes | a count; each a region and 0 simulated, 1 frozen, 2 replicated |
+  | What the last write-back wrote | a count; each a key, then translation, rotation, linear and angular velocity |
+  | Whether the next sync diffs every row | 0 or 1 |
+  | The log entries the next sync reads | a count; each a tick, 0 spawned, 1 despawned, 2 added, 3 removed or 4 moved, a key, and the region, the component or both regions |
+  | The rows it reads as changed | a count; each a key and the columns: 1 `Transform`, 2 `Velocity`, 4 `RigidBody`, 8 `Collider`, 16 `Joint` |
+  | The regions' collisions | a count; each a region, then 0 bound with the `MeshVersion` and the cooked length; 1 unreadable with the error kind's code; 2 over the budget with the length and the budget; 3 refused by the backend with the code and, behind a 1, the version it was refused at |
+  | `CollisionStats::refusals` | `u64` |
+
+  A key is 0 and a `NetId`, or 1 and a prediction key's player, input tick and ordinal.
+- A restore refuses, with `InvalidData`, another identity, another gravity or budget, another
+  tick and a `Physics` that has stepped. `PhysicsConfig::reserved_workers` is neither carried
+  nor compared: it is the host's, and decides nothing a world holds. A restore binds each
+  collision the bytes name from its region's table before it hands the backend its bytes,
+  which name a mesh and hold none ("A region's collision"), and answers `NotFound` where
+  the table does not read that version. It writes the `BodyHandle` rows, which loaded rows do
+  not carry. After any refusal the solver is empty, as it was, and takes the right bytes.
+- `checkpoint` refuses, with `Unsupported`, a world that holds a `Joint` row or whose solver
+  holds a joint: such a world does not restore to step alike (`docs/verification.md`, "A
+  world restored on the tick after a jointed body is frozen"), so the form has no joint in
+  it, and the lane that lifts the refusal adds one under a new version. It also refuses a
+  region's table changed since the physics sync that bound its collision, which an edit
+  through `world_mut` between steps alone can make.
+- The bookkeeping's parser neither panics nor asks for more than a small multiple of the
+  bytes it is given, whatever they are. The backend's part is the backend's to read; what
+  bytes no backend wrote do to Rapier is its README's ("Known gaps").
 
 **The backend's obligations** (architecture sections 1, 2 and 8.2; the `PhysicsBackend`
 docs restate them per method)
@@ -723,6 +766,8 @@ docs restate them per method)
   by CPU feature and is allowlisted as an explicit second exception beside `libm` because
   it is unreachable from the step: only multibody inverse kinematics reaches it, and the
   boundary lint file bans that entry point.
+- Its `identity` differs wherever its bytes mean something else or the world they restore
+  would step otherwise, and says nothing of the host.
 - It validates every value it is given by this crate's predicates and adds no rule of its
   own on them, applies the same-body, step-input and query-parameter rules ("Validity"
   above), and never aborts on a row's bytes: a refused value is logged and the call does
@@ -1084,9 +1129,8 @@ rule" below names the test that holds each sentence)
   must be bound there under the same key with an equal `MeshVersion`, else `NotFound`
   and the world unchanged; a collision bound there that the bytes do not name is
   unbound). The one byte restore this crate makes is of the setup bytes, which name
-  none. A journal checkpoint's bytes (milestone 4) restore only into a backend that
-  holds each collision they name, bound under the same key with an equal `MeshVersion`;
-  how that lane meets the constraint is its own, and nothing here builds it.
+  none. A journal checkpoint's bytes meet the constraint by `restore_checkpoint`, which
+  binds each collision they name from its region's table first.
   `lactose-predict` changes no signature: a ring slot holds the two snapshots as before.
 - **The asset's own queries.** `CollisionMesh::cast_ray` and `cast_sphere` ask one mesh
   with no world: what the boom calls in the presentation schedule and again at the late
@@ -1306,5 +1350,6 @@ Rapier, and the size and time of Rapier's snapshot bytes.
 | The scalar | The size assertions in `lib.rs`; `types.rs`: no component's layout holds a raw float, every hashed one registers with the world hasher, the handles are `derived` |
 | Validity | `src/validity.rs` unit tests: each rule of each predicate refused and its edges accepted (a rotation half the tolerance off unit, the negated identity, `-0.0` as zero, a negative gravity scale, every axis locked, a zero capsule half height, a restitution above one, a zero axis on a fixed or spherical joint, equal limits, the smallest direction an axis may be), the finite-before-bound order, the `BodyDesc` order, every `Rule` and `Invalid` text and the `InvalidData` conversion; `tests/validity.rs`: `conformance::validity` with the test backend under two pool sizes, and 25 backends that each break one rule (a skipped check, a rule of their own, a reordered check, the value before the same-body rule, any step input or query reach, a whole step dropped for one refused command) each failing it; `lactose-physics-rapier`'s `conformance.rs`: the same with Rapier; `lactose-anim`'s `bones.rs` and `format.rs`: `Skeleton::validate` and `Clip::validate` name the predicates' field and rule |
 | SOUR | `sour.rs`: a server scene and a prediction scene with a rollback, 150 ticks each, the re-simulated ticks recorded again (the runner requires them equal); and the rolled-back scene ending with the straight run's hashes; the rollback tick holds a post-stage spawn, a despawn and `cmd.set` writes of a transform and a velocity, the tick after it records a command, and a claimed row records `Physics::body_count` and whether that despawned sphere is a body every tick, so a restore that dropped any part of the carried work changes a hash, a lost removal included although the test backend never moves a row for the ghost body |
+| The checkpoint's bytes | `checkpoint.rs`: a fresh process that restores them makes the recorded world's next calls and leaves its rows and hashes, with a despawn, a write, a move, a removal and a spawn pending, a frozen region, a body named by its bound key and a region's collision, where one that loads the same rows alone does not; the same of a world no step has run in; each mismatch refused, a table that does not read the version found before the backend is told anything, a backend's own refusal leaving the solver empty, and the right bytes taken after each; a joint and a table that moved on refused at the taking; unit tests of `src/checkpoint.rs`: every record's bytes written out by hand, and every one-byte change of them refused or read as the state they encode. `physics-rapier`'s `checkpoint.rs`: taken falling, piling up on a mesh and settling, and stepped on for ninety ticks on pools of one and four, the world's hash, the physics hash and the rows equal every tick |
 | Reload | `reload.rs`: a same-frame reload of every region removes every body, restores the empty world and then makes a fresh process's calls; a one-region reload keeps the solver and the handle rows; a two-frame reload restores at the unload and creates in key order at the load; removals that empty the solver restore it and make the next sync a full diff; a reload across a restore sees the carried despawns; `set_tick` then the full frame makes a fresh client's calls, a one-region reload across `set_tick` keeps the solver and its handle rows, and a rollback to a slot taken after `set_tick` repeats the fresh rebuild; an impulse recorded in `Stage::Simulation` of the reload tick is in that tick's step in the reloaded world and in a fresh process (D126); a post-stage reaction carried by a persistent row and turned into an impulse by the next tick's simulation stage lands at the same step, with equal steps and world hashes, on the straight, one-frame, fresh-process, restore and two-frame paths (D126); `snapshot.rs`: `conformance::empty_restore` with the test backend under two layouts; `lactose-physics-rapier`'s `reload.rs` and `conformance.rs`: the same with Rapier, world hashes equal to a fresh process, and a kinematic body swept through a touching crate by a `Transform` written in `Stage::Post` where a carried `Teleport` places it (D126) |
 | The snapshot size | `cost.rs` prints `size_in_bytes` and `snapshot` time for 50 claimed bodies plus 0 to 10,000 statics; the test backend's bytes say nothing of Rapier's, which the backend lane measures against the 100 µs budget |

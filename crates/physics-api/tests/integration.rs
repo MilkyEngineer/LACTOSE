@@ -9,6 +9,7 @@
 mod common;
 
 mod bodies;
+mod checkpoint;
 mod collision;
 mod commands;
 mod consumers;

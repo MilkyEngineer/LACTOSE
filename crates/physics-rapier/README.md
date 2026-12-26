@@ -211,6 +211,10 @@ order. Where a region's collision was unbound since the last step, its key and t
 parted from it follow, for the next step to report. The tag was `LPR1` before a collider's
 `user_data` said whether it stands (D203); bytes under it are refused.
 
+- **Its identity.** `PhysicsBackend::identity` is `rapier3d-f64 0.36.0, patch set ` and the
+  xxh64 of `vendor/rapier3d-f64-0.36.0.patch` as sixteen hexadecimal digits. A bump renames
+  the patch, so the build fails until the constant beside it is read again. A journal
+  checkpoint carries it (`crates/physics-api/README.md`, "The checkpoint's bytes").
 - **Shapes as values.** Rapier serialises a collider's shape through parry's
   `SharedShape`. The collider set is encoded with Rapier's own derive, decoded into an image
   of its layout whose shape type is a parameter, and each shape replaced by the `Shape` value

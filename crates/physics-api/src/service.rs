@@ -472,6 +472,17 @@ pub(crate) fn copy_and_backend_bytes(
 pub fn snapshot(world: &World) -> Result<PhysicsSnapshot> {
     let physics = physics(world)?;
     let copy = physics.backend.copy()?;
+    Ok(PhysicsSnapshot {
+        identity: Arc::clone(&physics.identity),
+        tick: world.tick(),
+        copy,
+        encoded: OnceLock::new(),
+        sync: pending(world, physics),
+    })
+}
+
+/// The bookkeeping of `physics`, `world`'s, with what the next sync would see added to it.
+pub(crate) fn pending(world: &World, physics: &Physics) -> SyncState {
     let mut sync = physics.sync.clone();
     let current = match (physics.cursor, physics.mark) {
         (Some(mut cursor), Some(mark)) if world.is_current(mark) => {
@@ -497,13 +508,7 @@ pub fn snapshot(world: &World) -> Result<PhysicsSnapshot> {
             }
         }
     }
-    Ok(PhysicsSnapshot {
-        identity: Arc::clone(&physics.identity),
-        tick: world.tick(),
-        copy,
-        encoded: OnceLock::new(),
-        sync,
-    })
+    sync
 }
 
 /// Replaces the physics world of `world`'s [`Physics`] resource with `snapshot`, after
@@ -585,7 +590,8 @@ pub fn corrected(world: &mut World, keys: &[StableKey]) -> Result<()> {
     Ok(())
 }
 
-fn physics(world: &World) -> Result<&Physics> {
+/// `world`'s [`Physics`], or `NotFound`.
+pub(crate) fn physics(world: &World) -> Result<&Physics> {
     world
         .service::<Physics>()
         .ok_or_else(|| Error::new(ErrorKind::NotFound, "the world holds no `Physics`"))
@@ -629,6 +635,9 @@ mod tests {
         fn create_body(&mut self, _: StableKey, _: &BodyDesc<'_>) -> Result<BodyHandle> {
             self.handles += 1;
             Ok(BodyHandle::new(self.handles, 1))
+        }
+        fn identity(&self) -> String {
+            String::from("null")
         }
         fn copy(&self) -> Result<Box<dyn BackendCopy>> {
             Ok(Box::new(Counted(Arc::clone(&self.encodes))))

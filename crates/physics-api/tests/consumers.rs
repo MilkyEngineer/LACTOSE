@@ -353,6 +353,10 @@ impl PhysicsBackend for Fake {
         output.bodies.clear();
     }
 
+    fn identity(&self) -> String {
+        String::from("fake")
+    }
+
     fn snapshot(&self, out: &mut Vec<u8>) -> Result<()> {
         Ok(())
     }

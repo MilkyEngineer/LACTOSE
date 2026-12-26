@@ -12,6 +12,7 @@ mod common;
 mod support;
 
 mod backend;
+mod checkpoint;
 mod collision;
 mod conformance;
 mod copy;
