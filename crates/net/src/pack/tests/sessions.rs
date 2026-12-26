@@ -806,9 +806,11 @@ fn run(seed: u64) {
     }
 }
 
+/// The last two are the first that have a client ask between two packs of one tick, behind the
+/// datagram of that tick, for a frame that nothing else has it take.
 #[test]
 fn every_client_comes_to_hold_what_the_server_has() {
-    (1..=12).for_each(run);
+    (1..=12).chain([31, 51]).for_each(run);
 }
 
 #[test]
