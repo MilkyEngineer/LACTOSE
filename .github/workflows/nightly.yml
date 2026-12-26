@@ -70,14 +70,25 @@ jobs:
           - name: net-host
             key: net-host
             args: '-p lactose-net-host --test integration -- interpolation::'
-          # The network thread of lactose-net: its stop flag and the slot its half comes back
-          # through, the half's mailbox and the loopback's queues, under four seeds; and beside
-          # them its handshake, caps, impaired link and parser, on one thread each. A test that
-          # opens a socket is ignored under Miri, which has none.
+          # `lactose-net` in three, by target. Its unit tests hold what its threads share: the
+          # network thread's stop flag and the slot its half comes back through, the loopback's
+          # queues, and the server end's three mailboxes, with the network half, the session half
+          # and the packer's task each on a thread of its own. Its integration tests hold its
+          # handshake, caps, impaired link, parsers and reliable channel, on one thread each. Both
+          # run under four seeds. A test that opens a socket is ignored under Miri, which has
+          # none, and so is one that calls zstd, which is C: the packer's tests are compiled out
+          # for it. As one job the two took 15 minutes on a loaded M1, 4 and 7 of them running.
+          - name: net, the threads
+            key: net-lib
+            args: -p lactose-net --lib
+            miriflags: -Zmiri-many-seeds=0..4
           - name: net
             key: net
-            args: -p lactose-net
+            args: -p lactose-net --test integration --test hostile
             miriflags: -Zmiri-many-seeds=0..4
+          - name: net, doc
+            key: net-doc
+            args: -p lactose-net --doc
           # The null RHI backend's threads: its races, its drops that wait for a pending submit
           # and its wakes. As one job it took 24 minutes on a loaded M1, too near the timeout on
           # a runner of unknown speed, so it runs in four: the suite's cases, which take most
@@ -183,6 +194,25 @@ jobs:
       - run: cargo test -p lactose-input-host --features loom --release --locked
       - run: cargo test -p lactose-net-host --features loom --release --locked
       - run: cargo test -p lactose-renderer --features loom --release --locked
+
+  # The mutation harness over lactose-net's parsers and the two ends of its reliable channel
+  # (crates/net/tests/hostile.rs), with a hundred times the changed inputs of a pull request,
+  # which runs 400,000 for each parser in the test profile and in release, and with the run's
+  # number as the seed, so that no two nights draw the same inputs. One test at a time,
+  # since each reads its process's allocator, and not under nextest, whose limit on a test
+  # (.config/nextest.toml) is for a pull request's count.
+  hostile:
+    name: hostile datagrams
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p lactose-net --test hostile --release --locked -- --test-threads=1
+        env:
+          LACTOSE_HOSTILE_DATAGRAMS: '40000000'
+          LACTOSE_HOSTILE_SEED: ${{ github.run_number }}
 
   # SOUR, the determinism harness (architecture section 8.3): every mode, on every platform
   # of architecture mode. Each platform also emits its baseline hashes, which the next job
