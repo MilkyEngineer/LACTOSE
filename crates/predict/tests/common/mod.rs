@@ -737,6 +737,10 @@ impl PhysicsBackend for Flaky {
         self.inner.step(input, output);
     }
 
+    fn identity(&self) -> String {
+        self.inner.identity()
+    }
+
     fn snapshot(&self, out: &mut Vec<u8>) -> Result<()> {
         self.inner.snapshot(out)
     }

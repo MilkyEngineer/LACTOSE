@@ -6,8 +6,8 @@
 //!
 //! Facade (D201): the types and their rules are final (`README.md`, "Readiness"). The
 //! builder inserts an empty record in every world, so a system may read it today; lane
-//! `hold` builds the sync point's application, and until then no record is ever made and
-//! [`PlayerReadiness::admits`] answers `true`.
+//! `hold` builds the sync point's application, and until then only a restore
+//! ([`Simulation::restore_session`](crate::Simulation::restore_session)) makes a record.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -70,5 +70,10 @@ impl PlayerReadiness {
     #[must_use]
     pub fn records(&self) -> &BTreeMap<PlayerId, BTreeSet<RegionId>> {
         &self.records
+    }
+
+    /// Replaces every record with those a checkpoint recorded.
+    pub(crate) fn restore(&mut self, records: BTreeMap<PlayerId, BTreeSet<RegionId>>) {
+        self.records = records;
     }
 }

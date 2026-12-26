@@ -8,13 +8,15 @@
 
 pub mod fake;
 
+use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use lactose_asset_api::{
     AssetHandle, AssetSet, AssetVersion, Loader, PinnedTable, UntypedHandle, VersionTable,
 };
 use lactose_bundle::{Baseline, ComponentSchema, Overlay, Record};
-use lactose_core::{NetId, PlayerId, StableKey, Tick};
+use lactose_core::{NetId, PlayerId, PredictionKey, StableKey, Tick};
 use lactose_ecs::{
     ChannelWriter, ClaimedBy, Commands, Events, Executor, LayoutConfig, Mut, RegionConfig,
     RegionId, RegionMode, Res, ResMut, StableKeyOf, SystemSet, World, WorldKind, system,
@@ -326,6 +328,8 @@ pub struct Options {
     pub contacts: bool,
     pub config: PhysicsConfig,
     pub tick: Tick,
+    pub next_net_id: NonZeroU64,
+    pub binds: BTreeMap<PredictionKey, NetId>,
     pub game: Option<Game>,
 }
 
@@ -339,6 +343,8 @@ impl Options {
             contacts: true,
             config: PhysicsConfig::default(),
             tick: Tick(0),
+            next_net_id: NonZeroU64::MIN,
+            binds: BTreeMap::new(),
             game: None,
         }
     }
@@ -364,6 +370,8 @@ impl Options {
         let mut builder = SimulationBuilder::new(self.kind, types)
             .layout(self.layout)
             .tick(self.tick)
+            .next_net_id(self.next_net_id)
+            .binds(self.binds)
             .setup(move |world| setup(world, backend, config))
             .setup(|world| {
                 world.insert_service::<Script>(Box::new(Script::default()));
@@ -475,7 +483,7 @@ pub fn rows(world: &World) -> Vec<Row> {
 /// The bundle that loads `region` back as a save would, with the table the region holds:
 /// its export as an overlay of whole rows over an empty baseline, which `lactose-sim`'s
 /// frame hands to `World::load_region` (rows stamped at the current point and logged as
-/// spawned, no epoch). The rows' keys are cooked, so each is a `SpawnFromBaseline`.
+/// spawned, no epoch).
 pub fn bundle(world: &World, region: RegionId) -> RegionBundle {
     let export = world.export_region(region).unwrap();
     let schemas: Vec<ComponentSchema> =
@@ -484,7 +492,12 @@ pub fn bundle(world: &World, region: RegionId) -> RegionBundle {
     let mut records = Vec::new();
     for row in &export.rows {
         assert!(row.transient.is_empty(), "the physics scenes hold no transient component");
-        records.push(Record::SpawnFromBaseline { id: row.id, components: row.components.clone() });
+        let (id, components) = (row.id, row.components.clone());
+        records.push(if id.is_cooked() {
+            Record::SpawnFromBaseline { id, components }
+        } else {
+            Record::Spawn { id, components }
+        });
         if row.owner.is_some() {
             records.push(Record::OwnershipChange { id: row.id, owner: row.owner });
         }
@@ -499,6 +512,32 @@ pub fn bundle(world: &World, region: RegionId) -> RegionBundle {
         transient_resources: export.transient_resources,
         assets: world.region_assets(region).cloned(),
     }
+}
+
+/// What a fresh process holds before it takes a checkpoint of `h`'s physics: a world built
+/// by `options` with `backend` at `h`'s tick, with its counter and with `binds`, holding each
+/// region of `h` as a save would bring it, its table and its mode, and no step run.
+pub fn reloaded(
+    h: &Harness,
+    mut options: Options,
+    binds: BTreeMap<PredictionKey, NetId>,
+    backend: Box<dyn PhysicsBackend>,
+    calls: CallLog,
+) -> Harness {
+    (options.tick, options.next_net_id) = (h.simulation.tick(), h.world().next_net_id());
+    options.binds = binds;
+    let mut fresh = options.build_with(backend, calls);
+    fresh.world_mut().unload_region(REGION).unwrap();
+    for region in h.world().regions().collect::<Vec<_>>() {
+        let RegionBundle { seed, mode, baseline, overlay, assets, .. } = bundle(h.world(), region);
+        let world = fresh.world_mut();
+        world.create_region(RegionConfig { id: region, seed, mode }).unwrap();
+        world.load_region(region, &baseline, overlay.as_deref()).unwrap();
+        if let Some(table) = assets {
+            world.set_region_assets(region, table).unwrap();
+        }
+    }
+    fresh
 }
 
 /// A frame that unloads `regions` and loads `bundles`: `lactose-sim`'s in-place reload

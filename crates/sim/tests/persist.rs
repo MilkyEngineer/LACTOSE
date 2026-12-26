@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 use crate::common;
+use crate::glue::Harness;
+use crate::segments::{read, segments};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
@@ -15,18 +17,20 @@ use std::sync::{Arc, Mutex};
 use common::*;
 use lactose_asset_api::PinnedTable;
 use lactose_bundle::Baseline;
-use lactose_core::{EntityRef, NetId, PlayerId, PredictionKey, StableKey, Tick};
+use lactose_core::{EntityRef, ErrorKind, NetId, PlayerId, PredictionKey, StableKey, Tick};
 use lactose_ecs::{
-    ClaimedBy, Executor, OwnedBy, PredictedOrigin, RegionConfig, RegionId, RegionMode, WorldKind,
+    ClaimedBy, Executor, InRegion, Mut, OwnedBy, PredictedOrigin, RegionConfig, RegionId,
+    RegionMode, Res, WorldKind, system,
 };
 use lactose_math::Scalar;
 use lactose_reflect::{Reflect, bytemuck};
 use lactose_sim::journal::{
-    Checkpoint, Journal, JournalFrame, JournalHeader, JournalLoad, SessionId, SessionState,
+    Checkpoint, Journal, JournalEnd, JournalFrame, JournalHeader, JournalLoad, SessionId,
+    SessionState,
 };
 use lactose_sim::{
-    RegionBundle, RegionExport, RegionPolicy, SavePoint, SessionEvent, Simulation,
-    SimulationBuilder, TickInput,
+    PlayerReadiness, RegionBundle, RegionExport, RegionPolicy, SavePoint, SessionEvent, Simulation,
+    SimulationBuilder, Stage, StreamingTarget, TickInput,
 };
 
 /// The regions of the directed world: the centre and its eight neighbours.
@@ -49,6 +53,10 @@ fn directed_world(executor: &Executor, ticks: u32) -> Simulation {
         simulation = step(executor, simulation, frame);
     }
     simulation
+}
+
+fn net(bits: u64) -> NetId {
+    NetId::from_bits(bits).unwrap()
 }
 
 fn save_of(executor: &Executor, simulation: Simulation) -> (Simulation, SavePoint) {
@@ -337,26 +345,12 @@ fn journal_at(
         load.assets = world.region_assets(region).map(|table| table.table().clone());
         regions.insert(region, load);
     }
-    let mut session = SessionState::default();
-    for player in [PlayerId(1), PlayerId(2)] {
-        if let Some(key) = player_entity(simulation.world_mut(), player) {
-            session.claims.insert(key, player);
-            session.anchors.insert(key, 0);
-        }
-        if let Some(region) = simulation.lifecycle().held_join(player) {
-            session.held_joins.insert(player, region);
-        }
-    }
-    session.requested = atlas()
-        .within(cell_of(region_at(2, 2)), 100)
-        .filter(|&region| simulation.lifecycle().is_requested(region))
-        .collect();
     let checkpoint = Checkpoint {
         tick: checkpoint.tick,
         next_net_id: checkpoint.next_net_id,
         binds,
         regions,
-        session,
+        session: simulation.session_state(),
         services: BTreeMap::new(),
     };
     Journal { header: header(), checkpoint, frames: Vec::new() }
@@ -385,17 +379,19 @@ fn record_after(
         }
         let rest = outputs(&mut simulation);
         seen.push(format!("{tick}: {requests:?} {rest}"));
-        hashes.push(simulation.hash().unwrap());
+        let hash = simulation.hash().unwrap();
+        journal.frames.last_mut().unwrap().hash = Some(hash);
+        hashes.push(hash);
     }
     (journal, hashes, seen)
 }
 
-/// The replay driver's start: builds with the journal's binds and restores what the journal
-/// holds before its first step (the regions, an unjournaled edit the tool makes; the
-/// players' claims; the held joins and requested regions through `restore_session_state`).
-fn restored(journal: &Journal) -> Simulation {
+/// The replay driver's start: builds `game` with the journal's binds and restores what the
+/// journal holds before its first step (the regions, an unjournaled edit the tool makes; the
+/// session state).
+fn restored(journal: &Journal, game: SimulationBuilder) -> Simulation {
     let save = &journal.checkpoint;
-    let mut simulation = game(WorldKind::Server)
+    let mut simulation = game
         .regions(anchored(true))
         .tick(save.tick)
         .next_net_id(save.next_net_id)
@@ -421,26 +417,30 @@ fn restored(journal: &Journal) -> Simulation {
             world.set_region_assets(region, pin(table)).unwrap();
         }
     }
-    // What `Simulation::restore_session` will do once lane `journal` builds it; the rows
-    // in player order, as this driver has always written them.
-    let session = &save.session;
-    let players: BTreeMap<PlayerId, StableKey> =
-        session.claims.iter().map(|(&key, &player)| (player, key)).collect();
-    for (&player, &key) in &players {
-        let world = simulation.world_mut();
-        world.insert(key, ClaimedBy { player }).unwrap();
-        let priority = session.anchors[&key];
-        world.insert(key, lactose_sim::StreamingAnchor { priority }).unwrap();
-    }
-    simulation
-        .lifecycle_mut()
-        .restore_session_state(session.held_joins.clone(), session.requested.clone());
+    simulation.restore_session(&save.session).unwrap();
     simulation
 }
 
-/// The replay driver: [`restored`], then the journal's frames.
+/// `journal` as its segments give it back.
+fn through_its_bytes(journal: &Journal) -> Journal {
+    let files: Vec<_> = segments(journal).into_iter().map(Some).collect();
+    let (read, end) = read(&files).unwrap();
+    assert_eq!(end, JournalEnd::Stopped);
+    assert!(read == *journal, "the bytes hold the whole journal");
+    read
+}
+
+/// The replay driver: [`restored`] from the journal's bytes, then its frames.
 fn replay_from(executor: &Executor, journal: &Journal) -> (Vec<u64>, Vec<String>) {
-    let mut simulation = restored(journal);
+    replay_with(executor, &through_its_bytes(journal), game(WorldKind::Server))
+}
+
+fn replay_with(
+    executor: &Executor,
+    journal: &Journal,
+    game: SimulationBuilder,
+) -> (Vec<u64>, Vec<String>) {
+    let mut simulation = restored(journal, game);
     let baselines = baselines();
     let mut hashes = Vec::new();
     let mut seen = Vec::new();
@@ -468,6 +468,120 @@ fn a_journal_from_a_mid_run_checkpoint_replays_with_its_session_state() {
             assert_eq!(first, None, "delay {delay}, checkpoint {at}: first differing step");
             assert_eq!(replayed, original, "delay {delay}, checkpoint {at}: lifecycle outputs");
         }
+    }
+}
+
+/// Every tick, a claimed walker in a region its player's client has not acknowledged takes a
+/// point of damage, so what the record holds is in the hash from the first tick on.
+#[system(name = "persist::tire_unready", worlds = [server])]
+fn tire_unready(
+    claim: &ClaimedBy,
+    at: &InRegion,
+    ready: Res<PlayerReadiness>,
+    health: Mut<Health>,
+) {
+    if !ready.admits(claim.player, at.region) {
+        health.0 -= 1;
+    }
+}
+
+/// The program with a system that reads the readiness record, and rings so narrow that no
+/// player's covers the far corner.
+fn acknowledging() -> SimulationBuilder {
+    let policy = RegionPolicy { activation_radius: 0, streaming_radius: 1, release_radius: 1 };
+    game(WorldKind::Server).policy(policy).systems(|registration| {
+        registration.stage(Stage::Post).add(&TIRE_UNREADY);
+    })
+}
+
+/// Criterion 2's checkpoint: a streaming target, claims and readiness live in the world it is
+/// taken of. Each part of the session state is what makes the replay equal: without it the
+/// same journal replays apart. Records its sixty ticks under SOUR, so that the checkpoint and
+/// its replay are the same under every layout and any number of workers.
+#[test]
+fn a_checkpoint_with_a_target_claims_and_readiness_live_replays_equal() {
+    const AT: u32 = 80;
+    let test =
+        "lactose_sim::persist::a_checkpoint_with_a_target_claims_and_readiness_live_replays_equal";
+    let harness = Harness::from_env().unwrap();
+    let executor = &harness.executor;
+    let program = || acknowledging().layout(harness.layout);
+    let mut simulation = program().regions(anchored(true)).build().unwrap();
+    let mut driver = Driver::default();
+    for tick in 1..=AT {
+        if tick == 60 {
+            // The game's teleport, whose first phase wants a far corner loaded ahead.
+            let marker = StableKey::Net(net(0x7000_0001));
+            let target = StreamingTarget::new(region_at(4, 4), 3);
+            simulation.world_mut().spawn(marker, PINNED, (Marker, target)).unwrap();
+        }
+        simulation = step(executor, simulation, program_frame(tick, &mut driver));
+        driver.observe(&mut simulation);
+    }
+    // The record as `hold`'s application would have made it: player 1's client has not
+    // acknowledged where it stands, and player 2's has.
+    let mut session = simulation.session_state();
+    assert!(session.readiness.is_empty(), "no frame made a record");
+    let stands = |player| {
+        let (&key, _) = session.claims.iter().find(|&(_, &claim)| claim == player).unwrap();
+        simulation.world().region_of(key).unwrap()
+    };
+    let readiness = BTreeMap::from([
+        (PlayerId(1), BTreeSet::from([PINNED])),
+        (PlayerId(2), BTreeSet::from([stands(PlayerId(2))])),
+    ]);
+    session.readiness = readiness;
+    simulation.restore_session(&session).unwrap();
+
+    let (mut simulation, checkpoint) = save_of(executor, simulation);
+    let journal = journal_at(&mut simulation, checkpoint, BTreeMap::new());
+    let state = &journal.checkpoint.session;
+    assert_eq!(*state, session, "what was restored is what the recorder reads");
+    assert_eq!((state.claims.len(), state.anchors.len(), state.targets.len()), (2, 2, 1));
+    let mut recorder = harness.recorder(test, &simulation).unwrap();
+    let (journal, recorded, original) =
+        record_after(executor, simulation, &mut driver, journal, 60);
+    for frame in &journal.frames {
+        recorder.record(frame.tick.0, frame.hash.unwrap()).unwrap();
+    }
+    let journal = through_its_bytes(&journal);
+    let replayed = replay_with(executor, &journal, program());
+    assert_eq!(replayed, (recorded.clone(), original.clone()));
+
+    let without = |forget: &dyn Fn(&mut SessionState)| {
+        let mut journal = journal.clone();
+        forget(&mut journal.checkpoint.session);
+        replay_with(executor, &journal, program())
+    };
+    assert_ne!(without(&|state| state.readiness.clear()).0, recorded, "readiness");
+    assert_ne!(without(&|state| state.claims.clear()).0, recorded, "claims");
+    // With no target the far ring unloads, and with no anchor the players' rings.
+    assert_ne!(without(&|state| state.targets.clear()).1, original, "targets");
+    assert_ne!(without(&|state| state.anchors.clear()).1, original, "anchors");
+    harness.finish(test).unwrap();
+}
+
+/// A restore writes all of it or, refused, none of it.
+#[test]
+fn session_state_that_names_no_row_restores_nothing() {
+    let executor = executor();
+    let mut simulation = directed_world(&executor, 5);
+    let before = simulation.session_state();
+    let mut state = before.clone();
+    state.claims.insert(StableKey::Net(cooked(region_at(2, 2), 2)), PlayerId(9));
+    state.held_joins.insert(PlayerId(9), region_at(0, 0));
+    state.readiness.insert(PlayerId(9), BTreeSet::new());
+    state.targets.insert(StableKey::Net(net(0x7777)), (region_at(0, 0), 1));
+    assert_eq!(simulation.restore_session(&state).unwrap_err().kind(), ErrorKind::NotFound);
+    assert_eq!(simulation.session_state(), before);
+    state.targets.clear();
+    simulation.restore_session(&state).unwrap();
+    assert_eq!(simulation.session_state(), state);
+
+    for kind in [WorldKind::Prediction, WorldKind::Client] {
+        let mut other = game(kind).build().unwrap();
+        let refused = other.restore_session(&SessionState::default()).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Unsupported, "{kind:?}");
     }
 }
 
@@ -766,7 +880,7 @@ fn a_journal_from_a_checkpoint_with_a_predicted_owner_unloaded_replays_the_hashe
 
     // The binds are held before the first region loads: the restored world, before its
     // first step, stores the unloaded owner under its origin key.
-    let start = restored(&journal);
+    let start = restored(&journal, game(WorldKind::Server));
     let stored = start.world().get::<OwnedBy>(owned).and_then(|row| row.owner.get());
     assert_eq!(stored, Some(StableKey::Predicted(origin)), "the owner before the first step");
     drop(start);

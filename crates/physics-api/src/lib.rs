@@ -66,6 +66,7 @@
 #![deny(clippy::modulo_arithmetic)]
 
 mod backend;
+mod checkpoint;
 mod collision;
 mod command;
 mod components;
@@ -79,6 +80,7 @@ mod systems;
 mod validity;
 
 pub use backend::{BackendCopy, BodyDesc, BodyState, PhysicsBackend, StepInput, StepOutput};
+pub use checkpoint::{SNAPSHOT_NAME, checkpoint, restore_checkpoint};
 pub use collision::{
     BoundCollision, BuiltMesh, CollisionMesh, CollisionMeshLoader, CollisionRefusal,
     CollisionStats, MeshBuilder, MeshHit, MeshSource, MeshSurface, MeshVersion, collision_asset,

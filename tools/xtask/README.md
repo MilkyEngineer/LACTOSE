@@ -18,7 +18,7 @@ of a manifest it writes under the target directory.
 | Command | Enforces |
 |---|---|
 | `tiers` | `crate-tiers.toml` against the workspace (architecture section 3) |
-| `boundary` | the file facts of the determinism boundary and the unsafe policy, the nightly Miri job's split of a package, one test binary per package, and one check group per package, run by the workflow's check job (sections 8.2, 8.3, 20, 21; D150) |
+| `boundary` | the file facts of the determinism boundary and the unsafe policy, the nightly Miri job's split of a package, one test binary per package, a build script named by its manifest, and one check group per package, run by the workflow's check job (sections 8.2, 8.3, 20, 21; D150, D201) |
 | `group` | nothing: it prints the packages of a CI check job's groups as cargo arguments, once the groups divide the workspace (under `boundary`) |
 | `features` | identical boundary feature trees across shipped binaries, and the same features for every package two roots share where one is a harness package (section 8.3) |
 | `vendor` | each crate built from `vendor/` is its patch applied to its record, the patch is within the rule, the record is the crates.io archive's, and the advisory check covers the upstream versions (sections 8.2, 8.3) |
@@ -286,6 +286,11 @@ already shows after its first step is not reported twice.
   file needs a process of its own is not checked: the list holds what review found. A test
   that runs its own binary again names itself by its path in the binary, `module_path!()`
   below the crate root, not by its bare name.
+- Build scripts (`src/build_scripts.rs`, D201): a member that holds a `build.rs` names it in
+  its manifest, `build = "build.rs"` under `[package]`, since the boundary build ID covers a
+  member's build script where the manifest names one (`crates/app/README.md`, "The session",
+  *A build script is named*). Findings: a member with the file whose manifest leaves the key
+  out, turns it off or names another file, and one whose manifest does not parse.
 - Check groups (`src/check_groups.rs`, milestone 2 plan decision 5.15): each workspace package
   is in exactly one group of `[check_groups]`, which CI's check jobs build, lint and test
   between them on each platform. Findings: a package in no group, which no check job would

@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod boundary;
+pub mod build_scripts;
 pub mod check_groups;
 pub mod client;
 pub mod condition;

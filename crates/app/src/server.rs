@@ -25,6 +25,7 @@ use tracing::{debug, error, warn};
 
 use crate::assemble;
 use crate::game::Game;
+use crate::journal::{Origin, Recorder};
 use crate::policy::{ErrorPolicy, LOG_TARGET, Source, run_source};
 use crate::runtime::{CATCH_UP_CAP, SolverExit, TICK_PERIOD};
 use crate::save::{SaveEncode, SavedWorld, saved_binds};
@@ -75,6 +76,8 @@ struct Core {
     /// [`CATCH_UP_CAP`] as its build computed it, which `show_again` reads again; `None` for
     /// a world [`build_server`] built.
     shown: Option<u32>,
+    /// The journal, and what a header says of this build.
+    recorder: Recorder,
 }
 
 /// The driver's part of a frame whose step failed before the simulation ran: its bundles,
@@ -167,6 +170,7 @@ pub(crate) fn build_world(
     let mut stored = BTreeMap::new();
     let mut wanted = Vec::new();
     let mut resumed = None;
+    let fresh = matches!(start, Start::Fresh);
     if let Start::Loaded(saved) = start {
         match &config.regions {
             RegionControl::Directed => wanted.extend(saved.regions.keys().copied()),
@@ -217,8 +221,10 @@ pub(crate) fn build_world(
     }
     let simulation = builder.build()?;
     let schemas = Arc::new(schemas);
+    let migrations = Arc::new(migrations);
+    let origin = Origin::new(game, cooked.layout.clone(), Arc::clone(&migrations), fresh);
     let mut driver =
-        Streamer::new(executor, cooked, Arc::clone(&schemas), Arc::new(migrations), stream, stored);
+        Streamer::new(executor, cooked, Arc::clone(&schemas), migrations, stream, stored);
     driver.set_load_mode(mode);
     for region in wanted {
         driver.request(region, RegionUrgency::PINNED);
@@ -238,6 +244,7 @@ pub(crate) fn build_world(
         solver,
         policy: if shown { ErrorPolicy::MILESTONE_2 } else { ErrorPolicy::MILESTONE_1 },
         shown: shown.then(|| config.log_retention.saturating_sub(CATCH_UP_CAP)),
+        recorder: Recorder::new(origin),
     };
     Ok(Server { simulation, core })
 }
@@ -547,6 +554,14 @@ impl Server {
         core.solver.wait();
     }
 
+    pub(crate) fn recorder(&self) -> &Recorder {
+        &self.core.recorder
+    }
+
+    pub(crate) fn recorder_mut(&mut self) -> &mut Recorder {
+        &mut self.core.recorder
+    }
+
     /// A shown world's bound on deferring, or `None` for a world `build_server` built.
     pub(crate) fn shown_bound(&self) -> Option<u32> {
         self.core.shown
@@ -576,6 +591,7 @@ impl Server {
         }
         let carried = frame.time_scale;
         let stepping = Tick(tick.0.wrapping_add(1));
+        core.recorder.poll(executor);
         let (refusals, marks) = match core.wait(executor, &mut frame, stepping).await {
             Ok(waited) => waited,
             Err(Waited::Kept(error)) => {
@@ -595,6 +611,7 @@ impl Server {
             .collect();
         // A step that fails before anything ran hands the driver's part of its frame back.
         let carry = Carry::of(&frame, &marks);
+        let recorded = core.recorder.frame(stepping, &frame);
         let mut simulation = match simulation.step(executor, frame).await {
             Ok(simulation) => simulation,
             Err(RunError { error, simulation }) => {
@@ -606,6 +623,7 @@ impl Server {
             }
         };
         drop(carry);
+        core.recorder.stepped(executor, recorded, &simulation);
         let lifecycle = simulation.lifecycle_mut();
         let requests = lifecycle.take_requests();
         let exports = lifecycle.take_exports();
@@ -683,6 +701,8 @@ impl Server {
         frames: &mut (dyn FnMut(Tick) -> Option<TickInput> + Send),
     ) -> core::result::Result<(Self, Ticks), Box<Failed>> {
         let mut server = self;
+        // A paused server has no tick due, and its journal's segments go on all the same.
+        server.core.recorder.poll(executor);
         if server.core.time_scale.is_paused() {
             // The pacer stopped with what it owed when the pause was carried, and a paused
             // pacer still pays out what it owes: forgetting it keeps the world paused, and
@@ -751,17 +771,27 @@ impl Server {
         self,
         executor: &Executor,
     ) -> core::result::Result<(Self, SavedWorld), Box<Failed>> {
+        let policy = self.core.policy;
+        self.saved(executor).await.inspect_err(|failed| {
+            let source = run_source(&failed.error, failed.server.is_some(), server_source);
+            policy.decide(source, &failed.error);
+        })
+    }
+
+    /// The save copy, which the policy hears nothing of: a save's or a journal's start,
+    /// whose failures are answered apart.
+    pub(crate) async fn saved(
+        self,
+        executor: &Executor,
+    ) -> core::result::Result<(Self, SavedWorld), Box<Failed>> {
         let Self { simulation, mut core } = self;
         let tick = simulation.tick();
         if let Err(error) = core.stream.finish_diffs().await {
-            core.policy.decide(run_source(&error, false, server_source), &error);
             return Err(Box::new(Failed { error, server: None, tick }));
         }
         let (simulation, point) = match simulation.save_point(executor).await {
             Ok(done) => done,
             Err(RunError { error, simulation }) => {
-                let kept = simulation.is_some();
-                core.policy.decide(run_source(&error, kept, server_source), &error);
                 let server = simulation.map(|simulation| Self { simulation, core });
                 return Err(Box::new(Failed { error, server, tick }));
             }
@@ -776,10 +806,7 @@ impl Server {
         });
         match saved {
             Ok(saved) => Ok((server, saved)),
-            Err(error) => {
-                server.core.policy.decide(run_source(&error, true, server_source), &error);
-                Err(Box::new(Failed { error, server: Some(server), tick }))
-            }
+            Err(error) => Err(Box::new(Failed { error, server: Some(server), tick })),
         }
     }
 
@@ -1229,11 +1256,13 @@ pub(crate) mod tests {
         PublishedAssets, Readiness, ResidencyStats, UntypedHandle, VersionTable,
     };
     use lactose_bundle::{LayoutEntry, RegionLayout};
+    use lactose_io::{Io, IoConfig};
     use lactose_sim::RegionAtlas;
+    use lactose_sim::journal::{JournalEnd, SessionId};
 
     use super::*;
-    use crate::HostProbe;
     use crate::runtime::tests::SLOW_EXIT;
+    use crate::{HostProbe, JournalConfig, JournalState, read_journal};
 
     /// A game with no crate.
     pub(crate) static EMPTY: Game =
@@ -1324,13 +1353,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// The wait's bound with a short limit: a `Lockstep` server whose pinned region's load
-    /// never ends fails a step with `ResourceExhausted` once the limit has passed, the
-    /// server kept, and the error names the region and what it waits on. No test waits
-    /// [`SETTLE_LIMIT`].
-    #[test]
-    fn a_wait_that_never_settles_fails_after_its_limit_and_keeps_the_server() {
-        const LIMIT: Duration = Duration::from_millis(200);
+    /// A `Lockstep` server whose pinned region's load never ends.
+    fn stalled(executor: &Executor) -> Server {
         let entry = LayoutEntry { region: 1, x: 0, y: 0, seed: 1, baseline: 0x5eed };
         let layout = RegionLayout::from_entries([entry]).unwrap();
         let version = AssetVersion::from_bits(1).unwrap();
@@ -1344,8 +1368,18 @@ pub(crate) mod tests {
             pinned: BTreeSet::from([RegionId(1)]),
         };
         let cooked = CookedWorld { store: Arc::new(Stalled::default()), layout };
+        build_server(executor, &EMPTY, config, Start::Fresh, cooked).unwrap()
+    }
+
+    /// The wait's bound with a short limit: a `Lockstep` server whose pinned region's load
+    /// never ends fails a step with `ResourceExhausted` once the limit has passed, the
+    /// server kept, and the error names the region and what it waits on. No test waits
+    /// [`SETTLE_LIMIT`].
+    #[test]
+    fn a_wait_that_never_settles_fails_after_its_limit_and_keeps_the_server() {
+        const LIMIT: Duration = Duration::from_millis(200);
         let executor = Executor::builder().frame_workers(2).background_workers(1).build().unwrap();
-        let mut server = build_server(&executor, &EMPTY, config, Start::Fresh, cooked).unwrap();
+        let mut server = stalled(&executor);
         server.core.limit = LIMIT;
         let mut failed = None;
         for _ in 0..3 {
@@ -1368,17 +1402,58 @@ pub(crate) mod tests {
         executor.shutdown();
     }
 
+    /// A step that fails with the server kept records nothing: a journal holds the ticks that
+    /// were, and goes on with the next.
+    #[test]
+    fn a_step_that_fails_before_its_tick_is_not_journaled() {
+        let executor = Executor::builder().frame_workers(2).background_workers(1).build().unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("lactose-app-journal-{}", std::process::id()));
+        let io =
+            Io::start(executor.platform().as_ref(), IoConfig::new(std::num::NonZero::<u32>::MIN))
+                .unwrap();
+        executor.block_on(io.create_dir_all(directory.clone())).unwrap();
+        let mut server = stalled(&executor);
+        server.core.limit = Duration::from_millis(20);
+        let config = JournalConfig { directory: directory.clone(), session: SessionId([1; 16]) };
+        server = executor.block_on(server.start_journal(&executor, io.clone(), config)).unwrap();
+        let (mut stepped, mut failed) = (Vec::new(), 0);
+        for _ in 0..4 {
+            match executor.block_on(server.step(&executor, TickInput::default())) {
+                Ok((next, _)) => {
+                    server = next;
+                    stepped.push((server.tick(), Some(server.hash().unwrap())));
+                }
+                Err(error) => {
+                    server = error.server.expect("a wait that ran out keeps the server");
+                    failed += 1;
+                }
+            }
+        }
+        assert!(failed > 0 && !stepped.is_empty(), "{failed} failed, {stepped:?}");
+        assert_eq!(server.journal(), JournalState::Writing { next: 1 });
+        let (server, _) = executor.block_on(server.stop_journal(&executor)).unwrap();
+        let (journal, end) = executor.block_on(read_journal(&io, &directory)).unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(end, JournalEnd::Stopped);
+        let recorded: Vec<_> =
+            journal.frames.iter().map(|frame| (frame.tick, frame.hash)).collect();
+        assert_eq!(recorded, stepped);
+        server.shutdown();
+        executor.shutdown();
+    }
+
     /// A store whose holds answer `Ready` once every asset of their set is published here,
     /// and `Pending` until then. Publishing moves the generation.
     #[derive(Default)]
-    struct Answers {
+    pub(crate) struct Answers {
         published: std::sync::Mutex<BTreeMap<AssetId, UntypedHandle>>,
         stalled: Stalled,
         generation: AtomicU64,
     }
 
     impl Answers {
-        fn publish(&self, handle: UntypedHandle) {
+        pub(crate) fn publish(&self, handle: UntypedHandle) {
             let mut published = self.published.lock().unwrap_or_else(PoisonError::into_inner);
             published.insert(handle.id(), handle);
             self.generation.fetch_add(1, Ordering::Relaxed);

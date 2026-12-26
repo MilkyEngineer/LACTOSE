@@ -16,12 +16,14 @@
 #[allow(dead_code, reason = "the runner's module as written; a test uses what it needs")]
 mod protocol;
 
+mod build_id;
 mod characters;
 mod content;
 mod cost;
 mod cycle;
 mod frame;
 mod headless;
+mod journal;
 mod packed;
 mod schema_record;
 mod session;

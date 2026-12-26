@@ -1,0 +1,2 @@
+# Inputs the journal's reader once failed on, a line each: the kind of segment (`start` for
+# segment zero, `frames` for segment two of the harness's journal) and its bytes.

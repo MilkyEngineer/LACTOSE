@@ -23,17 +23,6 @@
 //! ([`segment_name`], [`encode_start`], [`encode_frames`]), read back by a
 //! [`JournalReader`]. `README.md`, "Journal replay", states the byte form field by field,
 //! what a reader refuses and where a journal ends.
-//!
-//! Facade (D201): the shapes, the constants and the rules are final; the encoders, the
-//! reader and the two `Simulation` calls that capture and restore session state are
-//! `todo!()` until lane `journal` builds them.
-
-#![allow(
-    dead_code,
-    unused_variables,
-    reason = "facade: the encoders and the reader are todo!() until lane `journal` builds \
-              them, which removes this"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -50,6 +39,10 @@ use crate::input::{PlayerSample, RegionBundle, SessionEvent, TickInput};
 use crate::readiness::ReadinessChange;
 use crate::region::RegionPolicy;
 use crate::time::TimeScale;
+
+mod bytes;
+
+use bytes::{Opened, Prelude, Reader, Writer};
 
 /// The version of the segment byte form this build writes and the only one it reads. A
 /// journal replays on the build that wrote it, so no reader migrates an older form and the
@@ -74,6 +67,12 @@ pub const PRELUDE_BYTES: usize = 64;
 /// region loads is a write that failed.
 pub const MAX_SEGMENT_BYTES: usize = 256 * 1024 * 1024;
 
+/// The most bytes a [`JournalReader`] asks the allocator for, for each byte of a segment it
+/// is given, beside the list of the journal's frames, which doubles as it grows: the copy the
+/// segment's checksum is taken of, and its records, the dearest of which is a map of the
+/// smallest entries there are.
+pub const READ_FACTOR: usize = 16;
+
 /// The file name of segment `number` in a journal's directory: the number as ten decimal
 /// digits, then `.journal` (`0000000000.journal`), so the names sort in segment order.
 #[must_use]
@@ -96,7 +95,7 @@ pub fn segment_checksum(segment: &[u8]) -> Result<u64> {
 /// The key of a service's bytes in [`Checkpoint::services`]: the xxh64, seed zero, of the
 /// service's declared name, as a component's key is of its own
 /// (`lactose_core::ComponentKey::from_name`). The physics snapshot's is
-/// `service_key("physics::snapshot")`, declared in `lactose-physics-api` (lane `journal`).
+/// `service_key("physics::snapshot")`, declared in `lactose-physics-api`.
 #[must_use]
 pub const fn service_key(name: &str) -> u64 {
     xxh64(name.as_bytes(), 0)
@@ -392,10 +391,14 @@ impl JournalFrame {
 /// tick, so a journal with any frame on disk has its start there.
 ///
 /// Fails with `InvalidData` for a checkpoint whose keys cannot travel (a `Placeholder`
-/// key) and for gravity bits that are not canonical; with `ResourceExhausted` for one
-/// longer than [`MAX_SEGMENT_BYTES`]. Its prelude's `previous` is zero.
+/// key), for gravity bits that are not canonical and for a region resource longer than
+/// `lactose_bundle::MAX_COMPONENT_BYTES`; with `ResourceExhausted` for one longer than
+/// [`MAX_SEGMENT_BYTES`]. Its prelude's `previous` is zero.
 pub fn encode_start(header: &JournalHeader, checkpoint: &Checkpoint) -> Result<Vec<u8>> {
-    todo!()
+    let mut writer = Writer::new(&Prelude::new(header.session, 0, false, checkpoint.tick, 0, 0));
+    writer.header(header)?;
+    writer.checkpoint(checkpoint)?;
+    writer.finish()
 }
 
 /// The bytes of segment `number`, from one on: the prelude, then `frames`, which are the
@@ -406,8 +409,9 @@ pub fn encode_start(header: &JournalHeader, checkpoint: &Checkpoint) -> Result<V
 /// than [`SEGMENT_TICKS`] frames, none included.
 ///
 /// Fails with `InvalidData` for a `number` of zero, for frames whose ticks do not ascend by
-/// one from `first`, for more than [`SEGMENT_TICKS`] of them, and for fewer without
-/// `last`; with `ResourceExhausted` for a segment longer than [`MAX_SEGMENT_BYTES`]. It
+/// one from `first`, for more than [`SEGMENT_TICKS`] of them, for fewer without `last`,
+/// and for a sample or a region resource longer than
+/// `lactose_bundle::MAX_COMPONENT_BYTES`; with `ResourceExhausted` for a segment longer than [`MAX_SEGMENT_BYTES`]. It
 /// does not know the checkpoint's tick or the segment before, so that `first` is the tick
 /// the number calls for and `previous` the checksum of the segment before are the writer's
 /// to hold and the reader's to check.
@@ -419,7 +423,28 @@ pub fn encode_frames(
     frames: &[JournalFrame],
     last: bool,
 ) -> Result<Vec<u8>> {
-    todo!()
+    let invalid = |message: String| Err(Error::new(ErrorKind::InvalidData, message));
+    if number == 0 {
+        return invalid("segment zero holds the header and the checkpoint, no frame".into());
+    }
+    let count = u32::try_from(frames.len()).unwrap_or(u32::MAX);
+    if count > SEGMENT_TICKS || (count < SEGMENT_TICKS && !last) {
+        return invalid(format!(
+            "{} frames for a segment of {SEGMENT_TICKS}, marked last: {last}",
+            frames.len()
+        ));
+    }
+    let mut writer = Writer::new(&Prelude::new(session, number, last, first, count, previous));
+    for (offset, frame) in (0..count).zip(frames) {
+        if first.0.checked_add(offset) != Some(frame.tick.0) {
+            return invalid(format!(
+                "frame {offset} of a segment from tick {} is for tick {}",
+                first.0, frame.tick.0
+            ));
+        }
+        writer.frame(frame)?;
+    }
+    writer.finish()
 }
 
 /// Where a journal that was read ended. Each is a journal a replay runs: to its last
@@ -489,10 +514,19 @@ pub enum JournalEnd {
 /// ends refuses a journal that is good, and so does a file of the same identity in
 /// another format version. The remedy is a directory with no file of an earlier run
 /// (`crates/app/README.md`, "The session", *The files it finds*).
+///
+/// No bytes make it panic, and none make it ask for more memory than [`READ_FACTOR`]
+/// states: a count is refused where the bytes that remain cannot hold it, before anything
+/// is allocated for it.
 #[derive(Debug, Default)]
 pub struct JournalReader {
+    /// The segments read so far, once segment zero is.
     journal: Option<Journal>,
+    /// The number of the segment wanted next.
     next: u32,
+    /// The checksum of the segment read last: the next one's `previous`.
+    checksum: u64,
+    /// Where the journal ended, or why it was refused.
     end: Option<Result<JournalEnd>>,
 }
 
@@ -507,19 +541,129 @@ impl JournalReader {
     /// ended or been refused.
     #[must_use]
     pub fn wants(&self) -> Option<u32> {
-        todo!()
+        self.end.is_none().then_some(self.next)
     }
 
     /// Takes the bytes of the segment [`wants`](Self::wants) named, or `None` when no file
     /// holds it. See the type for what ends a journal and what is refused. `InvalidData`
     /// when the reader wants nothing.
     pub fn give(&mut self, segment: Option<&[u8]>) -> Result<()> {
-        todo!()
+        let Some(number) = self.wants() else {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "a segment was given to a journal that has ended",
+            ));
+        };
+        let judged = match segment {
+            Some(bytes) => self.judge(number, bytes),
+            None if number == 0 => {
+                Err(Error::new(ErrorKind::NotFound, "the journal has no segment zero"))
+            }
+            None => Ok(Some(JournalEnd::Missing { number })),
+        };
+        match judged {
+            Ok(end) => {
+                self.end = end.map(Ok);
+                Ok(())
+            }
+            Err(error) => {
+                // A refused journal is no journal: nothing of it is held on to.
+                self.journal = None;
+                self.end = Some(Err(Error::new(error.kind(), error.message().to_owned())));
+                Err(error)
+            }
+        }
     }
 
     /// The journal read and where it ended, or the refusal. `InvalidData` while the reader
     /// still wants a segment.
     pub fn finish(self) -> Result<(Journal, JournalEnd)> {
-        todo!()
+        match (self.end, self.journal) {
+            (Some(Ok(end)), Some(journal)) => Ok((journal, end)),
+            (Some(Err(refusal)), _) => Err(refusal),
+            _ => Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("the journal still wants segment {}", self.next),
+            )),
+        }
+    }
+
+    /// The type's checks over the bytes of segment `number`, in their order: `None` for a
+    /// segment taken with another to follow, and the end of the journal otherwise.
+    fn judge(&mut self, number: u32, bytes: &[u8]) -> Result<Option<JournalEnd>> {
+        let foreign = Ok(Some(JournalEnd::Foreign { number }));
+        let own =
+            |session| self.journal.as_ref().is_none_or(|journal| journal.header.session == session);
+        let segment = match bytes::open(bytes)? {
+            Opened::OtherVersion(version, session) if own(session) => {
+                return Err(Error::new(
+                    ErrorKind::VersionMismatch,
+                    format!(
+                        "segment {number} has format version {version}; this build reads \
+                         {FORMAT_VERSION}"
+                    ),
+                ));
+            }
+            Opened::OtherVersion(..) => return foreign,
+            Opened::Whole(segment) => segment,
+        };
+        if !own(segment.prelude.session) {
+            return foreign;
+        }
+        if self.journal.is_some() && segment.prelude.previous != self.checksum {
+            return foreign;
+        }
+        let last = self.take(number, segment.prelude, segment.body)?;
+        self.checksum = segment.checksum;
+        // A segment's frames end within the ticks, so its number is far from the last.
+        self.next = number + 1;
+        Ok(last.then_some(JournalEnd::Stopped))
+    }
+
+    /// The seventh check, and what it passes put into the journal: whether the segment is
+    /// marked last.
+    fn take(&mut self, number: u32, prelude: Prelude, mut body: Reader<'_>) -> Result<bool> {
+        let invalid = |message: String| Err(Error::new(ErrorKind::InvalidData, message));
+        if prelude.number != number {
+            return invalid(format!("segment {number} says it is segment {}", prelude.number));
+        }
+        let last = prelude.last()?;
+        let Some(journal) = &mut self.journal else {
+            if last || prelude.count != 0 || prelude.previous != 0 {
+                return invalid(
+                    "segment zero is marked last, holds a frame or names a segment before it"
+                        .into(),
+                );
+            }
+            let header = body.header(prelude.session)?;
+            let checkpoint = body.checkpoint()?;
+            body.finish()?;
+            if prelude.first != checkpoint.tick {
+                return invalid(format!(
+                    "segment zero names tick {} and its checkpoint is of tick {}",
+                    prelude.first.0, checkpoint.tick.0
+                ));
+            }
+            self.journal = Some(Journal { header, checkpoint, frames: Vec::new() });
+            return Ok(false);
+        };
+        if prelude.count > SEGMENT_TICKS || (prelude.count < SEGMENT_TICKS && !last) {
+            return invalid(format!(
+                "segment {number} holds {} frames of {SEGMENT_TICKS}, marked last: {last}",
+                prelude.count
+            ));
+        }
+        let before = u64::from(number - 1) * u64::from(SEGMENT_TICKS);
+        let first = u64::from(journal.checkpoint.tick.0) + before + 1;
+        if u64::from(prelude.first.0) != first {
+            return invalid(format!(
+                "segment {number} begins at tick {} and its number calls for {first}",
+                prelude.first.0
+            ));
+        }
+        journal.frames.reserve(prelude.count as usize);
+        body.frames(prelude.first, prelude.count, &mut journal.frames)?;
+        body.finish()?;
+        Ok(last)
     }
 }

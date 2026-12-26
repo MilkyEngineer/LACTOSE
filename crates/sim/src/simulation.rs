@@ -9,19 +9,20 @@ use core::task::{Context, Poll};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-use lactose_core::{Error, ErrorKind, NetId, PredictionKey, Result, Tick, xxh64};
+use lactose_core::{Error, ErrorKind, NetId, PredictionKey, Result, StableKey, Tick, xxh64};
 use lactose_ecs::{
-    Executor, LayoutConfig, LogCursor, RegionId, Schedule, ScheduleError, SystemDescriptor, World,
-    WorldBuilder, WorldKind,
+    ClaimedBy, Executor, LayoutConfig, LogCursor, RegionId, Schedule, ScheduleError,
+    SystemDescriptor, World, WorldBuilder, WorldKind,
 };
-use lactose_reflect::Registry;
+use lactose_reflect::{Component, Registry};
 
 use crate::hash::{Hashers, RegionDigest, TypeTable};
 use crate::input::{InputApplier, SessionApplier, StagedState, TickInput};
 use crate::journal::SessionState;
 use crate::readiness::PlayerReadiness;
-use crate::region::{RegionControl, RegionExport, RegionLifecycle, RegionPolicy};
+use crate::region::{RegionControl, RegionExport, RegionLifecycle, RegionPolicy, StreamingAnchor};
 use crate::schedule::Registration;
+use crate::stream::StreamingTarget;
 use crate::systems::{NoInputs, NoSessions, NothingStaged, SAVE_COPY};
 use crate::time::{CurrentTick, TICK_RATE_HZ, TickDelta, TimeScale};
 
@@ -506,9 +507,33 @@ impl Simulation {
     /// [`StreamingAnchor`](crate::StreamingAnchor) and
     /// [`StreamingTarget`](crate::StreamingTarget) row in ascending key order, the
     /// [`PlayerReadiness`] record, and the lifecycle's held joins and requested regions. Called
-    /// between runs by a journal's recorder; it changes nothing. Not built: lane `journal`.
-    pub fn session_state(&mut self) -> SessionState {
-        todo!()
+    /// between runs by a journal's recorder; it changes nothing.
+    #[must_use]
+    pub fn session_state(&self) -> SessionState {
+        let lifecycle = self.lifecycle();
+        SessionState {
+            claims: self.session_rows(|claim: &ClaimedBy| claim.player),
+            anchors: self.session_rows(|anchor: &StreamingAnchor| anchor.priority),
+            targets: self.session_rows(|target: &StreamingTarget| (target.region, target.priority)),
+            readiness: self.readiness().records().clone(),
+            held_joins: lifecycle.held_joins().clone(),
+            requested: lifecycle.requested().clone(),
+        }
+    }
+
+    /// What `value` makes of every `T` of the world, by the key of its row.
+    fn session_rows<T: Component, V>(&self, value: impl Fn(&T) -> V) -> BTreeMap<StableKey, V> {
+        let mut rows = BTreeMap::new();
+        for column in self.world.columns::<T>() {
+            for (&key, component) in column.keys().iter().zip(column.values()) {
+                rows.insert(key, value(component));
+            }
+        }
+        rows
+    }
+
+    fn readiness(&self) -> &PlayerReadiness {
+        self.world.service().expect("the builder inserts the record")
     }
 
     /// Restores the session state a checkpoint recorded, once, after the checkpoint's
@@ -519,13 +544,37 @@ impl Simulation {
     /// not journaled. Fails with `NotFound`, having written nothing, if a row `state` names
     /// is not in the world; state that contradicts the world otherwise (a requested region
     /// that is loaded, a held join outside the atlas) is not checked. On a world that is
-    /// not `Server` it fails with `Unsupported`. Not built: lane `journal`.
-    #[allow(
-        unused_variables,
-        reason = "facade: todo!() until lane `journal` builds it, which removes this"
-    )]
+    /// not `Server` it fails with `Unsupported`.
     pub fn restore_session(&mut self, state: &SessionState) -> Result<()> {
-        todo!()
+        if self.kind() != WorldKind::Server {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "session state is a server world's: no other has any to restore",
+            ));
+        }
+        let named = state.claims.keys().chain(state.anchors.keys()).chain(state.targets.keys());
+        if let Some(missing) = named.copied().find(|&key| !self.world.contains(key)) {
+            return Err(Error::new(
+                ErrorKind::NotFound,
+                format!("session state names {missing:?}, which no loaded region holds"),
+            ));
+        }
+        for (&key, &player) in &state.claims {
+            self.world.insert(key, ClaimedBy { player })?;
+        }
+        for (&key, &priority) in &state.anchors {
+            self.world.insert(key, StreamingAnchor { priority })?;
+        }
+        for (&key, &(region, priority)) in &state.targets {
+            self.world.insert(key, StreamingTarget::new(region, priority))?;
+        }
+        self.world
+            .service_mut::<PlayerReadiness>()
+            .expect("the builder inserts the record")
+            .restore(state.readiness.clone());
+        self.lifecycle_mut()
+            .restore_session_state(state.held_joins.clone(), state.requested.clone());
+        Ok(())
     }
 
     /// The per-type hashers of this simulation's types.

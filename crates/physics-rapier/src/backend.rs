@@ -48,6 +48,13 @@ pub(crate) const BACKEND_TARGET: &str = "quark";
 const BODY_HANDLE_SEED: u64 = 0x6c70_7262_6f64_7931;
 const JOINT_HANDLE_SEED: u64 = 0x6c70_726a_6f69_6e74;
 
+/// The solver behind this backend and its version (`PhysicsBackend::identity`): the vendored
+/// crate's directory name, so that a bump which misses it leaves [`PATCH_SET`] unfound.
+const SOLVER: &str = "rapier3d-f64 0.36.0";
+
+/// What the solver was patched with (`vendor/README.md`; D123).
+const PATCH_SET: &[u8] = include_bytes!("../../../vendor/rapier3d-f64-0.36.0.patch");
+
 pub(crate) struct Rapier {
     pub(crate) world: PhysicsWorld,
     pub(crate) pool: Arc<ThreadPool>,
@@ -370,6 +377,10 @@ impl PhysicsBackend for Rapier {
             });
         }
         self.report_events(events, output);
+    }
+
+    fn identity(&self) -> String {
+        format!("{SOLVER}, patch set {:016x}", lactose_core::hash::xxh64(PATCH_SET, 0))
     }
 
     fn snapshot(&self, out: &mut Vec<u8>) -> Result<()> {

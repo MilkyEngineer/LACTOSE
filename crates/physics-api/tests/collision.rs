@@ -111,6 +111,9 @@ impl PhysicsBackend for Bare {
     fn step(&mut self, input: &StepInput<'_>, output: &mut StepOutput) {
         self.0.step(input, output);
     }
+    fn identity(&self) -> String {
+        self.0.identity()
+    }
     fn snapshot(&self, out: &mut Vec<u8>) -> Result<()> {
         self.0.snapshot(out)
     }

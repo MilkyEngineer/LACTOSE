@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
+# Named, and not only found by Cargo: the boundary build ID covers a build script its
+# manifest names (`cargo xtask boundary`, D201).
+build = "build.rs"
 autotests = false
 
 [dependencies]
@@ -29,6 +32,9 @@ lactose-input.workspace = true
 # The file IO pool: started by the headless app, which creates the save directory with
 # `Io::create_dir_all` and writes the slot with `Io::replace` (architecture section 15.3).
 lactose-io.workspace = true
+# Gravity as a journal's header holds it: its canonical bits, back into the vector the
+# physics configuration takes (D201).
+lactose-math.workspace = true
 # The staged inbox a client world holds, the gather state the server's frame takes, the
 # relevance message a region becomes.
 lactose-net-api.workspace = true
@@ -65,6 +71,13 @@ rayon.workspace = true
 # and 19).
 tracing.workspace = true
 
+[build-dependencies]
+# The boundary build ID (architecture section 9.1, D201): the build script finds its inputs
+# from the manifests and hashes them. A build script names no boundary crate, so it cannot
+# use `lactose_core::xxh64`.
+toml.workspace = true
+xxhash-rust = { workspace = true, features = ["xxh64"] }
+
 [dev-dependencies]
 # The sketch game the headless binary runs, which `tests/headless.rs` links so that its
 # recorded run steps the system that ships (D152).
@@ -72,8 +85,6 @@ game-sim.workspace = true
 # `tests/shown.rs`: the sample the render side latches, which the binary publishes and
 # `lactose-app` never names.
 lactose-input-host.workspace = true
-# The SOUR sketch's body: where it starts, the shape it has, how fast its input steers it.
-lactose-math.workspace = true
 # The compile-only sketches in `tests/` write a game crate the way `game-sim` will: its
 # components through the reflect macros.
 lactose-reflect.workspace = true
@@ -89,6 +100,10 @@ lactose-scene-gen.workspace = true
 # `tests/characters.rs`: `HeightTile`, the cooked heights each walker's root is held against
 # (criterion 5(a)). On `[server_denylist]`, which binds normal and build edges.
 lactose-terrain.workspace = true
+# `tests/build_id.rs` compiles the build script as a module and runs it over trees of its
+# own, so what the script names is named here too.
+toml.workspace = true
+xxhash-rust = { workspace = true, features = ["xxh64"] }
 
 # The integration tests as one test binary, whose root declares the files of tests/ as
 # modules (D150).

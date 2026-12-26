@@ -801,7 +801,9 @@ dependencies = [
  "lactose-task",
  "lactose-terrain",
  "rayon",
+ "toml",
  "tracing",
+ "xxhash-rust",
 ]
 
 [[package]]

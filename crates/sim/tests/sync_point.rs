@@ -5,14 +5,16 @@
 
 use crate::common;
 
+use std::collections::BTreeMap;
+
 use common::*;
 use lactose_asset_api::{AssetFailure, AssetId};
 use lactose_core::{ErrorKind, PlayerId, Tick};
 use lactose_ecs::{RegionMode, WorldKind};
 use lactose_math::Scalar;
 use lactose_sim::{
-    AssetFailureEvent, CurrentTick, RegionRequest, SessionEvent, SimulationBuilder, TICK_RATE_HZ,
-    TickDelta, TickInput, TimeScale, TypeTable,
+    AssetFailureEvent, CurrentTick, RegionRequest, SessionEvent, Simulation, SimulationBuilder,
+    TICK_RATE_HZ, TickDelta, TickInput, TimeScale, TypeTable,
 };
 
 const CENTRE: lactose_ecs::RegionId = region_at(2, 2);
@@ -228,7 +230,11 @@ fn a_leave_cancels_a_held_join() {
     frame.sessions.insert(PlayerId(1), SessionEvent::Leave);
     let mut simulation = step(&executor, simulation, frame);
     assert_eq!(simulation.lifecycle().held_join(PlayerId(1)), None);
-    assert!(log.take().is_empty(), "nothing reached the applier");
+    let calls = log.take();
+    let [Call::Session { player: PlayerId(1), event: SessionEvent::Leave, .. }] = calls[..] else {
+        panic!("the applier is told of the leave, and never of the join: {calls:?}");
+    };
+    assert!(simulation.lifecycle_mut().take_session_failures().is_empty());
     let requests = simulation.lifecycle_mut().take_requests();
     assert!(requests.contains(&RegionRequest::Cancel { region: CENTRE }));
     assert!(!simulation.lifecycle().is_requested(CENTRE));
@@ -241,6 +247,37 @@ fn a_leave_cancels_a_held_join() {
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].error.kind(), ErrorKind::InvalidData);
     assert!(loaded(&simulation).is_empty());
+}
+
+/// D201's first session rule: a player with a row from one join, whose second join is held
+/// for a region that does not load, leaves. The leave cancels the held join and reaches the
+/// applier, or the row would stay claimed and anchored with no one behind it.
+#[test]
+fn a_leave_under_a_held_second_join_leaves_no_claimed_row() {
+    let executor = executor();
+    let simulation = game(WorldKind::Server).regions(anchored(false)).build().unwrap();
+    let mut driver = Driver::default();
+    let mut simulation = step(&executor, simulation, join(1, CENTRE));
+    for _ in 0..3 {
+        driver.observe(&mut simulation);
+        let mut frame = TickInput::default();
+        driver.fill(&mut frame);
+        simulation = step(&executor, simulation, frame);
+    }
+    let claimed = |simulation: &Simulation| simulation.session_state().claims.len();
+    assert_eq!(claimed(&simulation), 1, "the first join applied");
+    // Its store gives no bundle, so the second join stays held.
+    let far = PINNED;
+    simulation = step(&executor, simulation, join(1, far));
+    assert_eq!(simulation.lifecycle().held_join(PlayerId(1)), Some(far));
+    assert_eq!(claimed(&simulation), 1);
+
+    let mut leave = TickInput::default();
+    leave.sessions.insert(PlayerId(1), SessionEvent::Leave);
+    simulation = step(&executor, simulation, leave);
+    let state = simulation.session_state();
+    assert_eq!(state.held_joins, BTreeMap::new());
+    assert_eq!((state.claims, state.anchors), (BTreeMap::new(), BTreeMap::new()));
 }
 
 #[test]

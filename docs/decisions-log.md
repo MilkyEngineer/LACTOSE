@@ -18146,6 +18146,66 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
     than a build. `Divergence` as the reason of a request no hash caused. Four ticks for
     `DOCUMENT_DELAY_TICKS`. Whether the cap of the replicated world's catch-up stands after a hold
     of five seconds, which `client-worlds` measures.
+- Addendum (lane `journal`, 26 December 2026): *the journal is built: its bytes, reader, writer,
+  replay driver and build ID, and the solver's bytes in a checkpoint.* A recorded test replays a
+  streamed session of `walkers` (220 ticks, the radii 1, 2 and 2, a pinned corner, all 16 regions
+  loaded and 15 unloaded again) from its start and from a checkpoint at tick 150 with boxes at
+  rest on the terrain, equal at every tick, from the journal alone. What the build decided or
+  found:
+  - *A damaged segment refuses the journal and does not end it.* The milestone 4 plan and the
+    lane's brief say a journal ends before a segment that is cut short or has a byte changed;
+    this entry says such a segment is refused, whoever wrote it, and that stands.
+  - *A load records its baseline by content hash and no version.* A replay takes the version from
+    the table the load carries, which every load of the streaming driver's names the baseline in,
+    and for a load without one from the store's index. An asset of a kind a world loads that the
+    store holds by its index alone is refused, `NotFound`, as one it lacks.
+  - *The table a journal's failure is asked of is `ErrorPolicy::MILESTONE_4` whatever the server
+    was built with.* An earlier milestone's table has no `Journal` row and would stop a server
+    whose world is whole. A world hash that fails after a tick is a failure of the journal, of the
+    segment that frame would have gone into.
+  - *`PhysicsConfig::reserved_workers` is not in the solver's bytes.* This entry and D124 say the
+    bytes carry the `PhysicsConfig`. Gravity and the region collision budget are carried and
+    compared; the reservation is the host's, decides nothing a world holds, and would refuse a
+    replay on a machine with another number of cores, which criterion 2 asks for.
+  - *`PhysicsBackend::identity` is a required method*: the name, the solver's version and its
+    patch's hash, which the bytes carry and a restore compares. It names the solver's source and
+    no more, not the versions of what the solver is built from nor the backend's own code; in a
+    journal the header's build ID covers those, and a direct caller of `restore_checkpoint` has no
+    such cover. The solver's bytes are taken before the save point, so a world that holds a joint
+    is refused with nothing changed.
+  - *A checkpoint without the solver's bytes is refused before a world is built*, unless it is the
+    start of a fresh world, the only one the writer records so. A segment's file is refused by its
+    length, before it is read, where that is over `MAX_SEGMENT_BYTES`.
+  - *A paused server hands over what waits.* `Server::frame` looks at the segment in flight in
+    each frame and not in each tick, so a pause leaves no segment in memory that the disk would
+    take.
+  - *The journal's IO pool has a thread to spare or is its own.* A replace that stands still keeps
+    its thread, and on a pool of one thread that the store reads through, the reads of regions
+    queue behind it: a `Lockstep` step then waits up to `SETTLE_LIMIT`, sixty seconds, and fails.
+    That the journal fails at its cap frees no thread. So lane `server-bin`, on a host whose
+    `IoConfig::for_platform` is one thread, gives the journal a pool of one of its own.
+  - *A replay passed* where no hash differed, the frames compared equal are the number the session
+    is known to have run after its checkpoint, no frame lacked a hash, and the reader's end is
+    `Stopped`. Lane `session-ci` asserts the four.
+  - *`READ_FACTOR`, 16, is public*: what a segment may make its reader ask of the allocator, in
+    multiples of its length. The dearest segment asks for 11.
+  - *`Simulation::session_state` takes `&self`*, since it reads.
+  - *No recorded stream holds a `Leave` that cancels a held join and leaves a row behind it*: the
+    rule changed and no stream that stood moved.
+  - *The build ID is as old as Cargo's word.* Cargo reruns a script by modification time, so a
+    file put in place with a time before the last build is not seen, by this script as by every
+    crate Cargo compiles. In a target that was built into before, one ID can so cover two sources:
+    the next input that is edited has the script hash both, and the first file's crate is still
+    the old object. A replay that is evidence, as criterion 2's across hosts is, is of a binary
+    built into an empty target.
+  - *What it costs.* A recording step of `walkers` with one player standing, 278 rows, takes 0.90
+    ms at the median and one that records nothing 0.46; the world hash alone is 0.43 (M1, release,
+    load averages 3.83 6.24 7.51). A segment of a standing player is 2,824 bytes, the segment that
+    streams 16 regions in 391,672, the checkpoint at tick 150 is 771,573 with 384,212 of them the
+    solver's. The build script runs in 47 ms and its two dependencies build in 2.6 to 4.8 s.
+  - What would change it: a replay on a build that is not the recorder's, which the header's build
+    ID refuses by design; a joint in a shipped world, which lifts the refusal of a checkpoint and
+    gives the solver's bytes a new version.
 
 **D202. Only a push narrows: a SOUR mode after its baseline launches the tests that opened a session in it, a nightly and a named mode launch every test, and a session is a harness test's only way to its configuration** (§8.3, `tools/xtask`, `.github/workflows/nightly.yml`, `CLAUDE.md`, `docs/agents.md`)
 - Why: SOUR launched every test of the harness packages in every configuration. 116 of 1,553 open a

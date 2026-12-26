@@ -388,6 +388,16 @@ impl RegionLifecycle {
         self.requested = requested;
     }
 
+    /// Every held join, by player: what a checkpoint records.
+    pub(crate) fn held_joins(&self) -> &BTreeMap<PlayerId, RegionId> {
+        &self.held_joins
+    }
+
+    /// Every region requested and neither answered nor cancelled.
+    pub(crate) fn requested(&self) -> &BTreeSet<RegionId> {
+        &self.requested
+    }
+
     /// The requests issued since the last take, in the order they were issued.
     pub fn take_requests(&mut self) -> Vec<RegionRequest> {
         core::mem::take(&mut self.requests)
@@ -648,12 +658,10 @@ impl RegionLifecycle {
                     }
                 }
                 SessionEvent::Leave => {
-                    if self.held_joins.remove(&player).is_some() {
-                        // The join never reached the world: cancelling it is the whole leave.
-                        due.remove(&player);
-                    } else {
-                        due.insert(player, event);
-                    }
+                    // The applier is told of a join it never saw as well: the player may
+                    // hold a row from the join before that one.
+                    self.held_joins.remove(&player);
+                    due.insert(player, event);
                 }
             }
         }

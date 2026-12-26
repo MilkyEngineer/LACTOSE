@@ -585,6 +585,10 @@ impl PhysicsBackend for Fake {
         output.triggers = triggers;
     }
 
+    fn identity(&self) -> String {
+        String::from("the test backend")
+    }
+
     fn snapshot(&self, out: &mut Vec<u8>) -> Result<()> {
         self.calls.push(Call::Snapshot);
         encode(&self.state, &self.collisions, out);
