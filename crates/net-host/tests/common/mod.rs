@@ -187,6 +187,10 @@ impl Baselines {
     pub fn of(&self, region: RegionId) -> &Arc<Baseline> {
         self.cooked.get(&region).unwrap_or(&self.empty)
     }
+
+    pub fn cook(&mut self, region: RegionId, baseline: Baseline) {
+        self.cooked.insert(region, Arc::new(baseline));
+    }
 }
 
 pub fn seed_of(region: RegionId) -> u64 {
@@ -843,7 +847,7 @@ impl LoneClient {
 
     /// Cooks `baseline` for `region`, before any frame names the region.
     pub fn cook(&mut self, region: RegionId, baseline: Baseline) {
-        self.app.baselines.cooked.insert(region, Arc::new(baseline));
+        self.app.baselines.cook(region, baseline);
     }
 
     /// What the replicated world's hook left out for a region a later frame of its step
@@ -2144,6 +2148,10 @@ pub struct Replication {
 }
 
 impl Replication {
+    /// Whether the packer sends all it owes in every packet, or waits until what it sent of
+    /// a thing is lost.
+    pub const REPEATS: bool = true;
+
     pub fn new(layout: LayoutConfig, entities: u64, relevant: &[RegionId], seed: u64) -> Self {
         let baselines = Baselines::default();
         let app = ClientApp::new(baselines.clone(), seed);
@@ -2208,7 +2216,7 @@ impl Replication {
     /// Cooks `baseline` for `region` on both ends, before the join.
     pub fn cook(&mut self, region: RegionId, baseline: Baseline) {
         assert!(!self.model.joined, "cooked before the join");
-        self.baselines.cooked.insert(region, Arc::new(baseline));
+        self.baselines.cook(region, baseline);
         self.model.baselines = self.baselines.clone();
         self.app.baselines = self.baselines.clone();
     }

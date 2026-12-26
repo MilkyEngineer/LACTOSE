@@ -1,14 +1,18 @@
-//! What one entity is sent, and how many bytes that takes in a state datagram.
+//! What one entity is sent in a state datagram, how many bytes that takes, and the
+//! datagram as it fills.
 //!
 //! The sizes are counted here and not asked of the encoder, which walks a whole datagram at
-//! each call: they follow the table of `lactose_net_host::wire`.
+//! each call: they follow the table of `lactose_net_host::wire`, and a packer built with
+//! assertions compares their sum with the length of every datagram it encodes.
 
 use lactose_core::{ComponentKey, StableKey, Tick};
+use lactose_net_api::Tombstone;
 use lactose_net_host::packet::EntityHandle;
+use lactose_net_host::wire::STATE_FIXED_BYTES_MAX;
 
 use super::mirror::MirrorEntity;
 use super::tick_after;
-use crate::wire::{WireSchema, WireSpawn};
+use crate::wire::{StateDatagram, WireRow, WireSchema, WireSpawn};
 
 const SECTION_BYTES: usize = 1 + 2;
 const HANDLE_BYTES: usize = 4;
@@ -16,6 +20,9 @@ const TICK_BYTES: usize = 4;
 /// A `NetId`, a `RegionId` and a `ComponentKey`.
 const ID_BYTES: usize = 8;
 const ORIGIN_BYTES: usize = 12;
+const TOMBSTONE_BYTES: usize = ID_BYTES + TICK_BYTES + 1;
+/// What a header lacks before the packer has received an input datagram.
+const ACK_BYTES: usize = 6;
 
 /// The bytes of a datagram's entries, section by section, without the sections' heads.
 #[derive(Clone, Copy, Default)]
@@ -151,4 +158,114 @@ pub(super) fn spawn(
 /// The statement of an entity's transient components.
 pub(super) fn statement(entity: &MirrorEntity) -> Vec<ComponentKey> {
     entity.transient.iter().copied().collect()
+}
+
+/// A state datagram as it fills.
+pub(super) struct Draft<'a> {
+    schema: &'a WireSchema,
+    datagram: StateDatagram,
+    used: Sizes,
+    room: usize,
+}
+
+impl<'a> Draft<'a> {
+    /// `datagram`, which has no entry yet, with `room` bytes for its entries.
+    pub(super) fn new(schema: &'a WireSchema, datagram: StateDatagram, room: usize) -> Self {
+        Self { schema, datagram, used: Sizes::default(), room }
+    }
+
+    /// Whether so little room is left that no entity's entries fit: the least of them is a
+    /// removal.
+    pub(super) fn is_full(&self) -> bool {
+        self.used.total() + HANDLE_BYTES + ID_BYTES > self.room
+    }
+
+    /// Adds a tombstone if it fits: under the entity's key or under its handle.
+    pub(super) fn tombstone(
+        &mut self,
+        key: StableKey,
+        handle: EntityHandle,
+        by_key: bool,
+        tombstone: Tombstone,
+    ) -> bool {
+        let named = match key {
+            StableKey::Predicted(_) => 1 + ORIGIN_BYTES,
+            StableKey::Net(_) | StableKey::Placeholder(_) => 1 + ID_BYTES,
+        };
+        let sizes = if by_key {
+            Sizes { key_tombstones: named + TOMBSTONE_BYTES, ..Sizes::default() }
+        } else {
+            Sizes { tombstones: HANDLE_BYTES + TOMBSTONE_BYTES, ..Sizes::default() }
+        };
+        if !self.take(sizes) {
+            return false;
+        }
+        if by_key {
+            self.datagram.key_tombstones.push((key, tombstone));
+        } else {
+            self.datagram.tombstones.push((handle, tombstone));
+        }
+        true
+    }
+
+    /// Adds what [`Sizes::of`] says is sent of the entity, if it fits.
+    pub(super) fn entity(
+        &mut self,
+        key: StableKey,
+        handle: EntityHandle,
+        entity: &MirrorEntity,
+        claimed: bool,
+        acked: Option<Tick>,
+    ) -> bool {
+        if !self.take(Sizes::of(self.schema, key, entity, claimed, acked)) {
+            return false;
+        }
+        let state = &mut self.datagram;
+        if acked.is_none() {
+            state.spawns.push(spawn(self.schema, key, entity, handle, claimed));
+            state.moves.push((handle, entity.region));
+        } else {
+            let region = (!claimed).then_some(entity.region);
+            for (component, tick, bytes) in changed(entity, acked.filter(|_| !claimed)) {
+                let component = self.schema.component(component, bytes, region);
+                state.rows.push(WireRow { handle, component, tick });
+            }
+        }
+        state.removals.extend(removed(entity, acked).map(|component| (handle, component)));
+        if claimed {
+            state.statements.push((handle, statement(entity)));
+        }
+        true
+    }
+
+    fn take(&mut self, sizes: Sizes) -> bool {
+        let used = self.used.plus(sizes);
+        let fits = used.total() <= self.room;
+        if fits {
+            self.used = used;
+        }
+        fits
+    }
+
+    /// Appends the datagram's bytes to `out`, each section in the order the wire asks.
+    pub(super) fn encode(self, out: &mut Vec<u8>) {
+        let mut state = self.datagram;
+        // The entries of one entity were added together and in component order, and these
+        // sorts are stable.
+        state.spawns.sort_by_key(|spawn| spawn.handle.index);
+        state.moves.sort_by_key(|(handle, _)| handle.index);
+        state.removals.sort_by_key(|(handle, _)| handle.index);
+        state.rows.sort_by_key(|row| row.handle.index);
+        state.tombstones.sort_by_key(|(handle, _)| handle.index);
+        state.key_tombstones.sort_by_key(|&(key, _)| key);
+        state.statements.sort_by_key(|(handle, _)| handle.index);
+        let start = out.len();
+        self.schema.encode_state(&state, out).expect("a packer orders and measures what it sends");
+        let unacknowledged = if state.header.ack.is_none() { ACK_BYTES } else { 0 };
+        debug_assert_eq!(
+            out.len() - start + unacknowledged,
+            STATE_FIXED_BYTES_MAX + self.used.total(),
+            "the sizes counted here are the wire's"
+        );
+    }
 }

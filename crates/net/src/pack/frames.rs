@@ -360,7 +360,7 @@ impl Client {
         });
         let claimed = named.iter().filter(|(.., claimed)| *claimed);
         let statements = claimed.map(|&(handle, key, _)| (handle, entries::statement(entity(key))));
-        self.stream.cut(tick);
+        self.stream.cut(tick, shared.frames);
         let frame = FullFrame {
             tick,
             epoch: self.interest.epoch,
