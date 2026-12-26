@@ -320,6 +320,11 @@ impl ChannelSender {
         self.messages.len()
     }
 
+    /// How many more fragments it queues before a peer is held to have stopped reporting.
+    pub(crate) fn room(&self) -> usize {
+        MAX_UNREPORTED_FRAGMENTS - self.fragments
+    }
+
     /// The earliest instant, `now` or later, a fragment is due at with no further call, or
     /// `None` if nothing is unreported.
     #[must_use]

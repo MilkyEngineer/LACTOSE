@@ -11,10 +11,19 @@
 //! region before it opens"), over that crate's `ClientInterest` and `RegionInterest`,
 //! which this type owns one of for each admitted connection.
 
+mod client;
+mod entries;
+mod frames;
+mod mirror;
+mod state;
+#[cfg(test)]
+pub(crate) mod tests;
+
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use lactose_core::{PlayerId, StableKey, Tick};
+use lactose_core::{PlayerId, Result, StableKey, Tick};
 use lactose_ecs::RegionId;
 use lactose_net_api::{RegionChange, RegionRelevance, StagingFrame};
 use lactose_net_host::ClientInterest;
@@ -24,7 +33,9 @@ use lactose_net_host::packet::{AckField, PacketSequence};
 use lactose_net_host::transport::ConnectionId;
 use lactose_sim::{AssetFailureEvent, RegionAtlas, TimeScale};
 
-use crate::wire::{Receipt, WireSchema};
+use crate::wire::{Compressor, Receipt, ServerMessage, WireSchema};
+use client::{Client, Held, HeldBack};
+use mirror::Mirror;
 
 /// How many gathered frames pass before the packer asks again for a region it holds
 /// unavailable to a client: one the server could not cut a document of, one whose
@@ -61,6 +72,12 @@ pub const RESYNC_SPACING_TICKS: u32 = 300;
 /// document of every region still asked for, made between the server's ticks, while the
 /// connection holds one of the join budget's places.
 pub const MAX_FULL_FRAME_RECUTS: u32 = 3;
+
+/// The most datagrams one peer is sent in one pass of the thread that sends them: what
+/// arrives while a socket's receive buffer is full is lost without a word, and the least of
+/// the platforms' holds little more (`docs/plans/milestone-4.md`, what `net-transport`
+/// settled).
+pub(crate) const MAX_SENT_PER_PUMP: usize = 32;
 
 /// The budget full frames are sent under (decision 5.2).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -272,9 +289,10 @@ pub enum PackerInput {
     },
     /// A `ResyncRequest` arrived: the connection wants a full frame, whose cut is not
     /// asked for before [`RESYNC_SPACING_TICKS`] gathered frames have passed since the
-    /// cut of the last frame its client asked for. Until that cut the connection is
-    /// sent its state datagrams as before. A request from a connection that wants a
-    /// frame already changes nothing.
+    /// cut of the last frame its client asked for. The connection is sent its state
+    /// datagrams until the cut is asked for, and none from there to its answer: one of the
+    /// tick the frame is cut at could be staged before the frame. A request from a
+    /// connection that wants a frame already changes nothing.
     Resync {
         /// The connection.
         connection: ConnectionId,
@@ -355,7 +373,8 @@ pub struct PackerCounters {
     /// state datagram: a registration to mend.
     pub oversize: u64,
     /// Messages that did not fit `MAX_MESSAGE_BYTES` or `MAX_EXPANDED_MESSAGE_BYTES`: a
-    /// region's `Relevant` or `Assets`, which made the region unavailable to one client,
+    /// region's `Relevant` or `Assets`, which made the region unavailable to one client
+    /// (one its channel has no room for beside what its client has not reported, too),
     /// or a full frame, which was cut again with fewer regions or, the player's own
     /// alone, ended its connection.
     pub too_large: u64,
@@ -373,21 +392,254 @@ pub struct PackerCounters {
 
 /// The server's sender. See the module's text and the crate's README, "The packer".
 pub struct Packer {
+    shared: Shared,
+    connections: BTreeMap<ConnectionId, Connection>,
+    /// The connections with a place in the join budget, in the order they were given it.
+    places: Vec<ConnectionId>,
+    /// The instant of the last [`pack`](Self::pack).
+    now: Option<Instant>,
+}
+
+enum Connection {
+    /// Established and not admitted.
+    Established,
+    Admitted(Box<Client>),
+    /// The packer ended it, and it is not reported disconnected yet.
+    Ended,
+}
+
+/// What every connection's sender reads and writes.
+struct Shared {
     config: PackerConfig,
+    mirror: Mirror,
+    /// How many frames were gathered: the clock of the retries and of the spacing.
+    frames: u64,
+    /// The time scale at the mirror's tick, and those given that hold from later ticks.
+    time_scale: TimeScale,
+    scales: Vec<(Tick, TimeScale)>,
+    /// The time scales and the failures given with a stamp after the mirror's tick: what a
+    /// connection cut its first frame at that tick is owed behind it.
+    ahead: Vec<Held>,
+    kept: Kept,
+    /// The next place in the order of asking, and in the order of what waits behind a
+    /// document.
+    order: u64,
+    next_cut: u64,
+    /// Made for the first message.
+    compressor: Option<Compressor>,
+    /// A message before it is compressed. Its room is kept for the next.
+    message: Vec<u8>,
+    /// Each document encoded since the last gathered frame, with its region's message.
+    documents: Vec<(Arc<RegionRelevance>, Arc<[u8]>)>,
+    requests: Vec<CutRequest>,
+    changes: Vec<PackerOutput>,
+    counters: PackerCounters,
+}
+
+/// The last `Assets` and the last `Mode` of each region.
+#[derive(Default)]
+struct Kept(BTreeMap<RegionId, [Option<KeptChange>; 2]>);
+
+#[derive(Clone)]
+struct KeptChange {
+    order: u64,
+    stamp: Tick,
+    /// `None` for a change that fits no message.
+    bytes: Option<Arc<[u8]>>,
+}
+
+impl Kept {
+    /// The changes of `region` stamped after `stamp`, in the order they were given.
+    fn after(&self, region: RegionId, stamp: Tick) -> Vec<(u64, Option<Arc<[u8]>>)> {
+        let kept = self.0.get(&region).into_iter().flatten().flatten();
+        let mut after: Vec<_> = kept
+            .filter(|kept| tick_after(kept.stamp, stamp))
+            .map(|kept| (kept.order, kept.bytes.clone()))
+            .collect();
+        after.sort_unstable_by_key(|&(order, _)| order);
+        after
+    }
+}
+
+impl Shared {
+    fn next_order(&mut self) -> u64 {
+        self.order += 1;
+        self.order
+    }
+
+    /// Asks for the documents of `regions`.
+    fn request(&mut self, connection: ConnectionId, regions: Vec<RegionId>, full: bool) -> CutId {
+        let id = CutId(self.next_cut);
+        self.next_cut += 1;
+        self.requests.push(CutRequest { id, connection, regions, full });
+        id
+    }
+
+    /// The message as the channel carries it. Fails if it does not fit one.
+    fn encode(&mut self, message: &ServerMessage) -> Result<Arc<[u8]>> {
+        self.message.clear();
+        self.config.schema.encode_message(message, &mut self.message)?;
+        let compressor = self.compressor.get_or_insert_with(|| {
+            Compressor::new().expect("the parameters are the library's own")
+        });
+        compressor.compress(&self.message)
+    }
+
+    /// The message of an entering region's document, made once for every client it was cut
+    /// for.
+    fn encode_document(&mut self, document: &Arc<RegionRelevance>) -> Result<Arc<[u8]>> {
+        let made = self.documents.iter().find(|(of, _)| Arc::ptr_eq(of, document));
+        if let Some((_, bytes)) = made {
+            return Ok(Arc::clone(bytes));
+        }
+        let bytes = self.encode(&ServerMessage::Region {
+            stamp: document.stamp,
+            region: document.region,
+            change: RegionChange::Relevant(RegionRelevance::clone(document)),
+        })?;
+        self.documents.push((Arc::clone(document), Arc::clone(&bytes)));
+        Ok(bytes)
+    }
 }
 
 impl Packer {
     /// A packer with no connection and an empty mirror.
     #[must_use]
     pub fn new(config: PackerConfig) -> Self {
-        todo!()
+        Self {
+            shared: Shared {
+                config,
+                mirror: Mirror::default(),
+                frames: 0,
+                time_scale: TimeScale::REAL_TIME,
+                scales: Vec::new(),
+                ahead: Vec::new(),
+                kept: Kept::default(),
+                order: 0,
+                next_cut: 0,
+                compressor: None,
+                message: Vec::new(),
+                documents: Vec::new(),
+                requests: Vec::new(),
+                changes: Vec::new(),
+                counters: PackerCounters::default(),
+            },
+            connections: BTreeMap::new(),
+            places: Vec::new(),
+            now: None,
+        }
     }
 
     /// Takes one input. Never fails: an input the packer cannot use is counted and
     /// changes nothing, and what a peer's input makes wrong ends that peer's connection
     /// at the next [`pack`](Self::pack).
     pub fn handle(&mut self, input: PackerInput) {
-        todo!()
+        match input {
+            PackerInput::Connected { connection } => {
+                self.connections.entry(connection).or_insert(Connection::Established);
+            }
+            PackerInput::Disconnected { connection } => {
+                if self.connections.remove(&connection).is_none() {
+                    self.shared.counters.ignored += 1;
+                }
+                self.shared.requests.retain(|request| request.connection != connection);
+            }
+            PackerInput::Admit { connection, player, entity } => {
+                self.admit(connection, player, entity);
+            }
+            PackerInput::Gathered(frame) => self.gathered(&frame),
+            PackerInput::Cut { request, tick, unavailable } => {
+                let (shared, clients) = self.split();
+                match clients.into_iter().find_map(|client| client.uses(request)) {
+                    Some((client, true)) => client.frame_cut(shared, request, tick, &unavailable),
+                    Some((client, false)) => {
+                        client.regions_cut(shared, request, tick, &unavailable);
+                    }
+                    // It was let go.
+                    None => shared.counters.void_cuts += 1,
+                }
+            }
+            PackerInput::Document { request, document } => {
+                let (shared, clients) = self.split();
+                let (region, stamp) = (document.region, document.stamp);
+                let used = match clients.into_iter().find_map(|client| client.uses(request)) {
+                    Some((client, true)) => client.frame_document(shared, document),
+                    Some((client, false)) => {
+                        let awaited = client.awaits(request, region, Some(stamp));
+                        if awaited {
+                            client.region_document(shared, &document);
+                        }
+                        awaited
+                    }
+                    None => false,
+                };
+                shared.counters.stale_documents += u64::from(!used);
+            }
+            PackerInput::Refused { request, region } => {
+                let (shared, clients) = self.split();
+                let used = match clients.into_iter().find_map(|client| client.uses(request)) {
+                    Some((client, true)) => client.frame_refused(shared, region),
+                    Some((client, false)) => {
+                        let awaited = client.awaits(request, region, None);
+                        if awaited {
+                            client.region_refused(shared, region);
+                        }
+                        awaited
+                    }
+                    None => false,
+                };
+                shared.counters.stale_documents += u64::from(!used);
+            }
+            PackerInput::Region { stamp, region, change } => self.region(stamp, region, change),
+            PackerInput::TimeScale { from, scale } => {
+                let ahead = self.shared.mirror.tick.is_none_or(|tick| tick_after(from, tick));
+                if ahead {
+                    self.shared.scales.push((from, scale));
+                } else {
+                    self.shared.time_scale = scale;
+                }
+                for client in self.split().1 {
+                    client.frames.correct_time_scale(from, scale);
+                }
+                self.tell_everyone(from, &ServerMessage::TimeScale { from, scale });
+            }
+            PackerInput::Failure(event) => {
+                self.tell_everyone(event.tick, &ServerMessage::Failure(event));
+            }
+            PackerInput::Applied { connection, tick, substituted, margin } => {
+                if let Some((client, _)) = self.client(connection) {
+                    client.stream.applied(tick, substituted, margin);
+                }
+            }
+            PackerInput::InputReceived { connection, sequence, at, acks } => {
+                if let Some((client, _)) = self.client(connection) {
+                    client.stream.heard(sequence, at);
+                    if let Some(acks) = acks
+                        && client.stream.acknowledged(acks)
+                    {
+                        client.interest.acknowledge(acks);
+                    }
+                }
+            }
+            PackerInput::Receipt { connection, at, receipt } => {
+                if let Some((client, shared)) = self.client(connection) {
+                    client.receipt(shared, at, &receipt);
+                }
+            }
+            PackerInput::Ready { connection, ready } => {
+                if let Some((client, shared)) = self.client(connection) {
+                    client.ready(shared, ready);
+                }
+            }
+            PackerInput::Resync { connection, request } => {
+                if let Some((client, shared)) = self.client(connection) {
+                    client.frames.request(shared);
+                    let player = client.player();
+                    shared.changes.push(PackerOutput::Resync { connection, player, request });
+                }
+            }
+        }
+        self.take_back_places();
     }
 
     /// Appends everything that is due at `now`, which is never earlier than the `now` of
@@ -397,46 +649,252 @@ impl Packer {
     /// ascending `ConnectionId` order, so the output is a function of the inputs, their
     /// order and the instants given.
     pub fn pack(&mut self, now: Instant, out: &mut Vec<PackerOutput>) {
-        todo!()
+        self.now = Some(now);
+        let (shared, clients) = self.split();
+        for client in clients {
+            client.keep_place(shared, now);
+        }
+        self.take_back_places();
+        self.give_places();
+        let (shared, clients) = self.split();
+        for client in clients {
+            if let Some(bytes) = client.state(shared, now) {
+                out.push(PackerOutput::Datagram { to: client.connection, bytes });
+            }
+            client.fragments(shared, now, out);
+        }
+        out.extend(self.shared.requests.drain(..).map(PackerOutput::Cut));
+        out.append(&mut self.shared.changes);
+        for (&id, connection) in &mut self.connections {
+            if let Connection::Admitted(client) = connection
+                && let Some(reason) = client.end
+            {
+                *connection = Connection::Ended;
+                out.push(PackerOutput::End { connection: id, reason });
+            }
+        }
+        self.take_back_places();
     }
 
-    /// The earliest instant at which [`pack`](Self::pack) will have something due with
-    /// no further input, or `None` with no admitted connection.
+    /// The earliest instant at which [`pack`](Self::pack) will have something due with no
+    /// further input: the instant of the last `pack` for what is due already, and `None`
+    /// if nothing will be, as with no admitted connection, or before the first `pack`.
     #[must_use]
     pub fn due(&self) -> Option<Instant> {
-        todo!()
+        let now = self.now?;
+        let shared = &self.shared;
+        if !shared.requests.is_empty() || !shared.changes.is_empty() {
+            return Some(now);
+        }
+        let due = |client: &Client| {
+            let granted = || client.frames.asking().is_some() && client.can_be_cut(shared);
+            if client.end.is_some() || client.frames.is_void() || granted() {
+                return Some(now);
+            }
+            let due = [client.state_due(shared, now), client.fragment_due(now)];
+            due.into_iter().flatten().min()
+        };
+        self.connections
+            .values()
+            .filter_map(|connection| match connection {
+                Connection::Admitted(client) => due(client),
+                Connection::Established | Connection::Ended => None,
+            })
+            .min()
     }
 
     /// The interest of an admitted connection.
     #[must_use]
     pub fn interest(&self, connection: ConnectionId) -> Option<&ClientInterest> {
-        todo!()
+        self.admitted(connection).map(|client| &client.interest)
     }
 
     /// The connections that hold a place in the join budget, a full frame asked for or
     /// in flight: at most [`JoinBudget::clients`], in the order their places were given.
     #[must_use]
     pub fn joining(&self) -> Vec<ConnectionId> {
-        todo!()
+        self.places.clone()
     }
 
     /// The connections that want a full frame and hold no place, in the order they will
     /// be given one: the order of asking, and ascending `ConnectionId` among those one
-    /// input made ask.
+    /// input made ask. Those that do not ask yet, for a request that came too soon or a
+    /// region the server lacked, stand last.
     #[must_use]
     pub fn waiting(&self) -> Vec<ConnectionId> {
-        todo!()
+        let waiting = self.connections.iter().filter_map(|(&id, connection)| match connection {
+            Connection::Admitted(client) => Some((client.frames.waiting()?, id)),
+            Connection::Established | Connection::Ended => None,
+        });
+        let mut waiting: Vec<_> = waiting.collect();
+        waiting.sort_unstable();
+        waiting.into_iter().map(|(_, id)| id).collect()
     }
 
     /// The tick of the gathered frame given last.
     #[must_use]
     pub fn tick(&self) -> Option<Tick> {
-        todo!()
+        self.shared.mirror.tick
     }
 
     /// What it has counted.
     #[must_use]
     pub fn counters(&self) -> PackerCounters {
-        todo!()
+        self.shared.counters
     }
+
+    /// The admitted connections in ascending order, beside what they share.
+    fn split(&mut self) -> (&mut Shared, impl Iterator<Item = &mut Client>) {
+        let clients = self.connections.values_mut().filter_map(|connection| match connection {
+            Connection::Admitted(client) if client.end.is_none() => Some(&mut **client),
+            _ => None,
+        });
+        (&mut self.shared, clients)
+    }
+
+    fn admitted(&self, connection: ConnectionId) -> Option<&Client> {
+        match self.connections.get(&connection)? {
+            Connection::Admitted(client) => Some(client),
+            Connection::Established | Connection::Ended => None,
+        }
+    }
+
+    /// The client an input names. One for a connection that is not established is counted;
+    /// one for a connection that is not admitted, or was ended, says nothing the packer
+    /// needs.
+    fn client(&mut self, connection: ConnectionId) -> Option<(&mut Client, &mut Shared)> {
+        match self.connections.get_mut(&connection) {
+            Some(Connection::Admitted(client)) if client.end.is_none() => {
+                Some((client, &mut self.shared))
+            }
+            Some(_) => None,
+            None => {
+                self.shared.counters.ignored += 1;
+                None
+            }
+        }
+    }
+
+    fn admit(&mut self, connection: ConnectionId, player: PlayerId, entity: StableKey) {
+        match self.connections.get(&connection) {
+            Some(Connection::Established) => {}
+            Some(_) => return,
+            None => {
+                self.shared.counters.ignored += 1;
+                return;
+            }
+        }
+        for client in self.split().1.filter(|client| client.player() == player) {
+            client.end(EndReason::SeatTaken);
+        }
+        let mut client = Client::new(&self.shared, connection, player, entity);
+        client.frames.admit(self.shared.next_order());
+        self.connections.insert(connection, Connection::Admitted(Box::new(client)));
+    }
+
+    fn gathered(&mut self, frame: &StagingFrame) {
+        let tick = frame.tick;
+        let shared = &mut self.shared;
+        shared.frames += 1;
+        shared.documents.clear();
+        let room = state::room(&shared.config);
+        let absorbed = shared.mirror.absorb(frame, &shared.config.schema, room);
+        while let Some(at) = shared.scales.iter().position(|&(from, _)| !tick_after(from, tick)) {
+            shared.time_scale = shared.scales.remove(at).1;
+        }
+        shared.ahead.retain(|held| tick_after(held.stamp, tick));
+        let (shared, clients) = self.split();
+        for client in clients {
+            client.stream.gathered(tick);
+            client.find_home(shared);
+            if frame.full {
+                client.asked.clear();
+                client.frames.regather(shared);
+            } else if client.frames.is_cut() && !client.frames.is_stale() {
+                client.absorb(&shared.mirror, &absorbed, tick);
+            }
+            client.frames.come_due(shared);
+            client.relevance(shared, tick);
+        }
+    }
+
+    fn region(&mut self, stamp: Tick, region: RegionId, change: RegionChange) {
+        let kind = match change {
+            RegionChange::Relevant(_) => {
+                self.shared.counters.ignored += 1;
+                return;
+            }
+            RegionChange::Irrelevant => {
+                self.shared.kept.0.remove(&region);
+                let order = self.shared.next_order();
+                let (shared, clients) = self.split();
+                for client in clients {
+                    client.make_unavailable(shared, region);
+                    let held = Held { order, stamp, what: HeldBack::Leave(region) };
+                    if client.frames.hold_back(held).is_err() {
+                        client.drop_region(shared, region, stamp);
+                    }
+                }
+                return;
+            }
+            RegionChange::Assets(_) => 0,
+            RegionChange::Mode(_) => 1,
+        };
+        let order = self.shared.next_order();
+        let bytes = self.shared.encode(&ServerMessage::Region { stamp, region, change }).ok();
+        self.shared.kept.0.entry(region).or_default()[kind] =
+            Some(KeptChange { order, stamp, bytes: bytes.clone() });
+        let (shared, clients) = self.split();
+        for client in clients {
+            if client.takes_change(region, stamp) {
+                client.region_changed(shared, region, stamp, bytes.clone());
+            }
+        }
+    }
+
+    /// Queues one message, stamped `stamp`, to each connection whose first full frame was
+    /// cut, or behind the frame that is cut and not queued unless the frame holds it.
+    fn tell_everyone(&mut self, stamp: Tick, message: &ServerMessage) {
+        let bytes = self.shared.encode(message).expect("a message of a few bytes");
+        let order = self.shared.next_order();
+        let held = Held { order, stamp, what: HeldBack::Message(Arc::clone(&bytes)) };
+        if self.shared.mirror.tick.is_none_or(|tick| tick_after(stamp, tick)) {
+            self.shared.ahead.push(held.clone());
+        }
+        for client in self.split().1.filter(|client| client.frames.is_cut()) {
+            if client.frames.hold_back(held.clone()).is_err() {
+                client.send(Arc::clone(&bytes));
+            }
+        }
+    }
+
+    /// Takes back the places whose frames were delivered, given up or ended.
+    fn take_back_places(&mut self) {
+        let connections = &self.connections;
+        self.places.retain(|id| match connections.get(id) {
+            Some(Connection::Admitted(client)) => client.end.is_none() && client.frames.has_place(),
+            _ => false,
+        });
+    }
+
+    /// Gives a place to each that asks, in the order of asking.
+    fn give_places(&mut self) {
+        loop {
+            let (shared, clients) = self.split();
+            let first = clients
+                .filter(|client| client.can_be_cut(shared))
+                .filter_map(|client| Some((client.frames.asking()?, client)))
+                .min_by_key(|&(order, _)| order);
+            let Some((_, client)) = first else { return };
+            client.take_place(shared);
+            let connection = client.connection;
+            self.places.push(connection);
+        }
+    }
+}
+
+/// Whether `tick` is after `than`, on a counter that wraps.
+const fn tick_after(tick: Tick, than: Tick) -> bool {
+    let distance = tick.0.wrapping_sub(than.0);
+    distance != 0 && distance < 1 << 31
 }
