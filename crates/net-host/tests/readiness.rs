@@ -15,7 +15,7 @@
 //! resyncs, late loads and regions that flap, each run ending with the client equal to
 //! the server and no load refused but for an entity the client still held.
 
-use crate::common;
+use super::common;
 
 use common::*;
 use lactose_core::{StableKey, Tick};

@@ -19,7 +19,7 @@
 //! for an entity the client still holds, and the full frame held back with a region that
 //! left and returned behind it.
 
-use crate::common;
+use super::common;
 
 use std::collections::BTreeMap;
 

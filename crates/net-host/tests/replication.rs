@@ -13,7 +13,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::common;
+use super::common;
 
 use std::collections::BTreeMap;
 

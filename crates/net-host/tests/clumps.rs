@@ -8,7 +8,7 @@
 //! one through two regions and takes it back. Whatever the order, a client that has read every
 //! frame holds what the server has.
 
-use crate::common;
+use super::common;
 
 use std::collections::BTreeSet;
 use std::ops::Range;
