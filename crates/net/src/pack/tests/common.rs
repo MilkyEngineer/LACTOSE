@@ -648,7 +648,8 @@ impl Replication {
                 if change == RegionChange::Irrelevant {
                     let handed = self.handed;
                     for watch in &mut self.watches {
-                        if watch.region == region {
+                        // The region may have been cut again since: that stay goes on.
+                        if watch.region == region && watch.stamp < stamp {
                             watch.leave.get_or_insert(handed);
                         }
                     }
