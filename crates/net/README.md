@@ -725,8 +725,11 @@ request, a gather that starts over and a table replaced after a cut
 - **The join budget.** A connection that wants a full frame is given a place when one is free,
   in the order of asking: the order in which the packer took the inputs that made each ask,
   and ascending `ConnectionId` among those one input made ask (`Packer::joining` and
-  `Packer::waiting` read both); one that must wait for the next gathered frame, as above, lets
-  those behind it by until then. A place is held from the request of the frame's cut to the
+  `Packer::waiting` read both). One that must wait for the next gathered frame, as above, lets
+  those behind it by, and not for one tick alone: the receipt that frees a place usually comes
+  after the tick's datagrams have left, so a client that asks for a resync is passed each time a
+  place comes free that way, for as long as others ask. The place is not held back for it: a
+  server that does not tick gathers no next frame, and would answer no join. A place is held from the request of the frame's cut to the
   report of the frame's delivery, and the connection is sent fragments at
   `JoinBudget::packets_per_second` from the frame's first fragment until then. It is given
   back at that report, at the connection's end, when the request is void for the player's own
@@ -826,7 +829,14 @@ request, a gather that starts over and a table replaced after a cut
   owed. A client for which the two together pass twice `MAX_ENTITIES_PER_CLIENT` is given a full
   frame as if it had asked for one, under the same spacing and for a place in its turn, and is
   owed nothing after its cut. Between two such frames it is owed what the server destroys or
-  moves away in `RESYNC_SPACING_TICKS`, and in what it waits for its place.
+  moves away in `RESYNC_SPACING_TICKS`, and in what it waits for its place. An honest client
+  meets the rule too, by a move or a churn that owes more at once than its budget tells. Read in
+  a test build, at the default send budget, over entities of one small component: with 1,200
+  destroyed a second it is cut none, bursts of two seconds' loss among them, and from 1,800 it is
+  cut again and again, 7 times in 40 seconds at 3,600, a rate that ends its connection without
+  the rule; and a player that jumps three regions every 330 ticks, of 3,000 entities each and at
+  a radius of one, is cut 8 frames in 10 jumps, its own region unready for 243 ticks in all
+  against 74 without the rule. The scenes of today, of about 300 entities, are far from both.
 - **What ends a connection.** The player's own region alone not fitting a message, and a
   place whose frame the server could not make in time, end it with `JoinEnded`. A receipt
   the channel refuses (`ChannelSender::receipt`), a sender past `MAX_UNREPORTED_BYTES` by a
@@ -945,7 +955,7 @@ buffer", which `crates/net-host/tests` runs a model of. What this crate adds:
 | A receipt older than one already applied | a channel sender | Ignored and counted |
 | A document or a refusal for a region the interest no longer holds as it was cut | the packer | Dropped and counted |
 | A `ClientReady` for a region or a stamp that the client was sent no document of | the packer | Ignored |
-| More than twice `MAX_ENTITIES_PER_CLIENT` entities named and owed the end of, of which the client acknowledges nothing or too little | the packer | A full frame is cut as if the client had asked for one; the connection stays |
+| More than twice `MAX_ENTITIES_PER_CLIENT` entities named and owed the end of, by a client that acknowledges nothing or too little, or by a move or a churn that owes more at once than its budget tells | the packer | A full frame is cut as if the client had asked for one; the connection stays |
 | A `ResyncRequest` while a full frame is awaited | the client's network half | Dropped and counted; the frame on its way answers it |
 | A `ResyncRequest` within `RESYNC_SPACING_TICKS` of the cut of the last frame the connection asked for | the packer | Waits for them, then asks for a place; the connection is sent its state datagrams until the cut is asked for |
 | A full frame nobody asked for | the client | Staged as any full frame |

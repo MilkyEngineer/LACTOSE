@@ -725,7 +725,10 @@ impl Packer {
     /// be given one: the order of asking, and ascending `ConnectionId` among those one
     /// input made ask. Those that do not ask yet, for a request that came too soon or a
     /// region the server lacked, stand last. One that was sent something of the gathered
-    /// frame given last is given no place before the next, and lets the others by.
+    /// frame given last is given no place before the next: whoever stands behind it goes
+    /// first each time a place comes free after its tick's datagram has left, for as long as
+    /// others ask. No place is held back for it, since a server that does not tick gathers no
+    /// next frame and would answer no join.
     #[must_use]
     pub fn waiting(&self) -> Vec<ConnectionId> {
         let waiting = self.connections.iter().filter_map(|(&id, connection)| match connection {
