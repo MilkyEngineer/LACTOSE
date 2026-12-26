@@ -482,8 +482,8 @@ mod tests {
             (
                 "a job of one platform does not run one of its other groups",
                 edited(
-                    "{ os: macos-latest, group: physics, with: app client }",
-                    "{ os: macos-latest, group: physics, with: client }",
+                    "{ os: ubuntu-latest, group: physics, with: app client }",
+                    "{ os: ubuntu-latest, group: physics, with: client }",
                 ),
             ),
             ("a platform runs a group in two jobs", edited(client, &format!("{client}{client}"))),

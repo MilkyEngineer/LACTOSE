@@ -52,9 +52,13 @@ env:
 #   groups on an Apple M1 at four jobs, the higher share with each unit at its price in the build
 #   of the whole; and the tests of that log replayed over four cores, 1.4, 0.6 and
 #   3.0. The client's 3.0 is with its longest test started first (.config/nextest.toml); by name
-#   it is 4.2, and the job 9.2 to 10.5. Each job more is a runner more and a cache more, so the
-#   other two platforms run the three groups in one job. GitHub had no macOS runner within 15
-#   minutes for a check job of 5 of the 10 newest runs, and cancelled it.
+#   it is 4.2, and the job 9.2 to 10.5. Each job more is a runner more and a cache more, so
+#   Ubuntu runs the three groups in one job, and macOS app and client in one.
+# - check (macos-latest, app), with client, since physics with both took 7.5 to 13.7 there in the
+#   eleven newest runs of 26 December. The 13.7, in 51979806137, were 1.9 outside the test step,
+#   5.6 of build and 6.2 of tests, whose times add up to 420 s for the packages left in physics
+#   and 650 for those of app and client. One job more and not two: GitHub had no macOS runner
+#   within 15 minutes for a check job of 5 of 10 runs on 25 December, and cancelled it.
 # - windows-lint-release, 2.6 to 3.6: clippy 0.5 to 0.7, the release golden vectors 1.3 to 2.3.
 # - check (ubuntu-latest) and check (macos-latest), before the split: 5.1 to 6.5 on Ubuntu
 #   (clippy 0.3, the test step 3.1 to 4.0, the release golden vectors 1.0 to 1.6; it links with
@@ -71,12 +75,12 @@ env:
 # saves only its own. No job here may set `shared-key`, which drops the job ID: the Windows
 # jobs would then restore and overwrite each other's cache. The check jobs of a platform share
 # a job ID, so each sets `key` to its group, which rust-cache puts ahead of the job ID: their
-# caches are `v0-rust-base-check-<os>-...`, `v0-rust-physics-check-<os>-...` and, on Windows,
-# `v0-rust-app-check-...` and `v0-rust-client-check-...`, each holding the dependencies its own
-# groups build. Each saves. A job that restored another's cache would build what that cache
+# caches are `v0-rust-base-check-<os>-...`, `v0-rust-physics-check-<os>-...`, on Windows and
+# macOS `v0-rust-app-check-<os>-...` and on Windows `v0-rust-client-check-<os>-...`, each
+# holding the dependencies its own groups build. Each saves. A job that restored another's cache would build what that cache
 # lacks on every run, and two jobs on one key would race to save it. Taking app and client out of
-# Windows' physics changes no feature of a dependency it still builds, so its entries fit as they
-# are. Before the split each platform's one check cache held every dependency, at the
+# a platform's physics changes no feature of a dependency it still builds, so its entries fit as
+# they are. Before the split each platform's one check cache held every dependency, at the
 # key of a053a13b 292.6 MB on Linux, 198.8 on macOS and 172.1 on Windows; the two halves hold
 # the dependencies they share twice. The repository's cache stood at 10.74 GB at a561b36, over
 # GitHub's 10 GB, but GitHub evicts the least recently used entries first, and most of it was
@@ -92,9 +96,9 @@ env:
 jobs:
   # Each platform's jobs run the package groups of [check_groups] in tools/xtask/ci-policy.toml
   # between them. `group` names the job and its cache, and `with` is the other groups the job
-  # runs: Windows gives `app` and `client` a job each, and the other two platforms run them with
-  # `physics` (header). A job selects its groups' packages with cargo's `-p`, not with a nextest
-  # filter, which would still build every package's tests and run only some: the build is most
+  # runs: Windows gives `app` and `client` a job each, macOS one to the two, and Ubuntu runs
+  # them with `physics` (header). A job selects its groups' packages with cargo's `-p`, not with
+  # a nextest filter, which would still build every package's tests and run only some: the build is most
   # of the job. `cargo xtask group` prints them, and fails the job when the groups leave a
   # package out or name one twice, so the table is the only list. `cargo xtask boundary`, in the
   # policy job, fails a matrix that does not run every group once on each platform, and holds
@@ -115,7 +119,8 @@ jobs:
           - { os: windows-latest, group: app }
           - { os: windows-latest, group: client }
           - { os: macos-latest, group: base }
-          - { os: macos-latest, group: physics, with: app client }
+          - { os: macos-latest, group: physics }
+          - { os: macos-latest, group: app, with: client }
     steps:
       - uses: actions/checkout@v5
       # D148: the line-ending rule on this host's own checkout, before anything reads a file.
