@@ -303,9 +303,13 @@ fn due_is_the_next_instant_a_pack_has_something() {
     // No place is free for the second.
     hand.admit(2, key(2));
     assert_eq!(due(&hand), Some(hand.now() + stall));
+    // A refusal makes the cut void, and the next `pack` says what of it.
     let (_, request) = hand.requests[0].clone();
+    hand.refused.insert(R1);
     hand.hand_over(request.id, R1, hand.tick);
+    assert_eq!(due(&hand), Some(hand.now()));
     (hand.documents, hand.answers) = (true, true);
+    hand.refused.clear();
     hand.steps(90);
     assert!(hand.packer.waiting().is_empty() && hand.packer.joining().is_empty());
     // Both are idle: a frame, and the send interval after it.

@@ -12,7 +12,7 @@ use lactose_net_host::ClientInterest;
 use lactose_net_host::interest::{ReadyOutcome, RegionLeft};
 use lactose_net_host::message::{ClientReady, EndReason, MessageSequence};
 use lactose_net_host::transport::ConnectionId;
-use lactose_net_host::wire::CLOSE_REPEATS;
+use lactose_net_host::wire::{CLOSE_REPEATS, FRAGMENT_PAYLOAD_BYTES, MAX_FRAGMENTS_PER_MESSAGE};
 
 use super::frames::Frames;
 use super::mirror::{Absorbed, Effect, Mirror};
@@ -358,14 +358,23 @@ impl Client {
         let (region, stamp) = (document.region, document.stamp);
         self.entering.remove(&region);
         match shared.encode_document(document) {
-            Ok(bytes) => {
+            Ok(bytes) if self.has_room(&bytes) => {
                 self.send(bytes);
                 for (_, bytes) in shared.kept.after(region, stamp) {
                     self.region_changed(shared, region, stamp, bytes);
                 }
             }
-            Err(_) => self.end(EndReason::Protocol),
+            _ => self.region_unfit(shared, region, stamp),
         }
+    }
+
+    /// Whether the channel takes a region's message and a message of any length after it. A
+    /// channel that is full ends its connection, as one whose peer reports nothing; so the
+    /// regions of a client that reports at its own pace, all of them of the greatest length,
+    /// wait for each other instead.
+    fn has_room(&self, message: &[u8]) -> bool {
+        let fragments = message.len().div_ceil(FRAGMENT_PAYLOAD_BYTES);
+        fragments + MAX_FRAGMENTS_PER_MESSAGE <= self.channel.room()
     }
 
     /// The document of an entering region cannot be made after all.
@@ -385,11 +394,17 @@ impl Client {
         bytes: Option<Arc<[u8]>>,
     ) {
         match bytes {
-            Some(bytes) => {
+            Some(bytes) if self.has_room(&bytes) => {
                 self.send(bytes);
             }
-            None => self.end(EndReason::Protocol),
+            _ => self.region_unfit(shared, region, stamp),
         }
+    }
+
+    fn region_unfit(&mut self, shared: &mut Shared, region: RegionId, stamp: Tick) {
+        shared.counters.too_large += 1;
+        self.drop_region(shared, region, shared.mirror.tick.unwrap_or(stamp));
+        self.make_unavailable(shared, region);
     }
 
     /// Whether a change of `region` stamped `stamp` is to be queued now: the client holds

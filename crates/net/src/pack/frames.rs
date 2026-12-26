@@ -16,7 +16,8 @@ use lactose_sim::TimeScale;
 
 use super::client::{Client, Held, HeldBack};
 use super::{
-    CUT_RETRY_TICKS, CutId, PackerOutput, RESYNC_SPACING_TICKS, Shared, entries, tick_after,
+    CUT_RETRY_TICKS, CutId, MAX_FULL_FRAME_RECUTS, PackerOutput, RESYNC_SPACING_TICKS, Shared,
+    entries, tick_after,
 };
 use crate::wire::{FullFrame, ServerMessage};
 
@@ -63,6 +64,8 @@ struct Cut {
 /// Why a cut is to be asked for again.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Void {
+    /// A region of it was left out.
+    LeftOut,
     /// A gather started over: the frame is of a world that was replaced.
     Regathered,
 }
@@ -82,6 +85,10 @@ pub(super) struct Frames {
     accepted: bool,
     /// The count of gathered frames at the last cut of a frame the client asked for.
     pub(super) last_asked: Option<u64>,
+    /// How many times the present frame's request was made again for what it held.
+    recuts: u32,
+    /// The regions left out of the present frame, which stay out until it is queued.
+    left_out: BTreeSet<RegionId>,
     /// What waits behind a frame that is cut and not queued.
     behind: Option<Vec<Held>>,
     /// When the place last made progress before its frame was queued; `None` until the
@@ -235,6 +242,7 @@ impl Frames {
     /// Gives the place back, for a frame that waits `CUT_RETRY_TICKS` to be asked for again.
     fn give_way(&mut self, shared: &Shared) {
         self.stage = None;
+        self.recuts = 0;
         let from = shared.frames + u64::from(CUT_RETRY_TICKS);
         self.want = Some(Want { asked: self.asked, order: None, from });
     }
@@ -284,11 +292,15 @@ impl Client {
         self.frames.progress = Some(now);
     }
 
-    /// Asks for the cut of the present frame: of every region the client wants, the
-    /// player's own among them.
+    /// Asks for the cut of the present frame: of every region the client wants but those
+    /// left out of it, and of the player's own whatever becomes of the others.
     fn ask_frame(&mut self, shared: &mut Shared) {
         let own = self.home.expect("only a frame that can be cut is asked for");
         let mut regions = self.wanted(shared);
+        regions.retain(|region| !self.frames.left_out.contains(region));
+        if self.frames.recuts >= MAX_FULL_FRAME_RECUTS {
+            regions.clear();
+        }
         regions.insert(own);
         let regions: Vec<RegionId> = regions.into_iter().collect();
         // The frame brings what the entering regions would have.
@@ -313,11 +325,22 @@ impl Client {
         match void {
             None => {}
             Some(Void::Regathered) => {
+                self.frames.recuts = 0;
+                self.frames.left_out.clear();
                 if self.can_be_cut(shared) {
                     self.ask_frame(shared);
                 } else {
                     self.frames.stage = None;
                     self.frames.admit(shared.next_order());
+                }
+            }
+            Some(Void::LeftOut) => {
+                // The one region no frame goes without.
+                if self.home.is_some_and(|own| self.frames.left_out.remove(&own)) {
+                    self.frames.give_way(shared);
+                } else {
+                    self.frames.recuts += 1;
+                    self.ask_frame(shared);
                 }
             }
         }
@@ -468,17 +491,26 @@ impl Client {
     }
 
     /// A document of the present frame cannot be made. `false` if the frame has no use for
-    /// it.
+    /// it. Every one that is told before the next `pack` leaves its region out of the one
+    /// request made again.
     pub(super) fn frame_refused(&mut self, shared: &mut Shared, region: RegionId) -> bool {
         let Some(Stage::Cut(cut)) = &mut self.frames.stage else { return false };
         if cut.void == Some(Void::Regathered) || !cut.awaited.remove(&region) {
             return false;
         }
-        self.end(EndReason::JoinEnded);
+        cut.void = Some(Void::LeftOut);
+        self.frames.progress = None;
+        self.leave_out(shared, region);
         true
     }
 
-    /// Queues the frame, whose documents have all arrived, and what waited behind it.
+    fn leave_out(&mut self, shared: &Shared, region: RegionId) {
+        self.frames.left_out.insert(region);
+        self.make_unavailable(shared, region);
+    }
+
+    /// Queues the frame, whose documents have all arrived, and what waited behind it; or
+    /// has it cut again, if it does not fit a message.
     fn queue_frame(&mut self, shared: &mut Shared) {
         let Some(Stage::Cut(cut)) = &mut self.frames.stage else { return };
         let Some(mut frame) = cut.frame.take() else { return };
@@ -486,7 +518,12 @@ impl Client {
         frame.regions = std::mem::take(&mut cut.documents).into_values().collect();
         let regions: Vec<RegionId> = frame.regions.iter().map(|document| document.region).collect();
         let Ok(bytes) = shared.encode(&ServerMessage::Full(frame)) else {
-            self.end(EndReason::JoinEnded);
+            cut.void = Some(Void::LeftOut);
+            shared.counters.too_large += 1;
+            match self.farthest(shared, &regions) {
+                Some(region) => self.leave_out(shared, region),
+                None => self.end(EndReason::JoinEnded),
+            }
             return;
         };
         if !self.frames.accepted {
@@ -499,8 +536,21 @@ impl Client {
         shared.counters.full_frames += 1;
         let frames = &mut self.frames;
         frames.accepted = true;
+        frames.recuts = 0;
+        frames.left_out.clear();
         frames.stage = Some(Stage::Queued { message, fragments, until: None });
         self.release_held(shared, &regions, tick);
+    }
+
+    /// Of a frame's `regions`, the one farthest from the player's own, the greatest among
+    /// equals, or `None` if there is no other than the player's own.
+    fn farthest(&self, shared: &Shared, regions: &[RegionId]) -> Option<RegionId> {
+        let atlas = &shared.config.atlas;
+        let own = self.home?;
+        let from = atlas.cell(own)?;
+        let distance = |region| atlas.cell(region).map_or(u32::MAX, |cell| cell.distance(from));
+        let others = regions.iter().copied().filter(|&region| region != own);
+        others.max_by_key(|&region| (distance(region), region))
     }
 
     /// Queues what waited behind the frame of `tick`: each time scale, failure and leave,

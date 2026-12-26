@@ -2,12 +2,14 @@
 
 use lactose_core::StableKey;
 use lactose_ecs::RegionId;
-use lactose_net_api::TombstoneCause;
+use lactose_net_api::{RegionChange, TombstoneCause};
+use lactose_net_host::message::EndReason;
 use lactose_net_host::transport::ConnectionId;
 use lactose_net_host::wire::MAX_ENTITIES_PER_CLIENT;
 use lactose_reflect::Reflect;
 
 use super::hand::*;
+use crate::pack::{CUT_RETRY_TICKS, MAX_FULL_FRAME_RECUTS, PackerInput};
 
 const OWN: u64 = 1;
 
@@ -36,6 +38,122 @@ fn by_key(hand: &mut Hand, connection: ConnectionId, key: StableKey) -> Vec<Tomb
 fn spawned(hand: &mut Hand, connection: ConnectionId, from: usize, key: StableKey) -> bool {
     let states = &hand.peer(connection).states[from..];
     states.iter().flat_map(|state| &state.spawns).any(|spawn| spawn.key() == key)
+}
+
+#[test]
+fn a_full_frame_over_the_message_is_cut_again_without_its_farthest_region() {
+    let mut hand = session(&[R1, R2, R3, R4]);
+    // Any three together are too much, two are not.
+    for region in [R1, R2, R3, R4] {
+        hand.tables.insert(region, 30_000);
+    }
+    let connection = hand.admit(1, key(OWN));
+    hand.steps(2600);
+    assert_eq!(cuts(&hand), [vec![R1, R2, R3, R4], vec![R1, R2, R3], vec![R1, R2]]);
+    let frames = hand.peer(connection).frames();
+    assert_eq!(frames.len(), 1);
+    let regions: Vec<RegionId> = frames[0].1.regions.iter().map(|region| region.region).collect();
+    assert_eq!(regions, [R1, R2]);
+    assert_eq!(hand.counters().too_large, 2);
+    // Each of the others enters as any region does, no sooner than it may be asked for.
+    let entered = |hand: &Hand, region| {
+        let mut asked = hand.requests.iter().filter(|(_, request)| !request.full);
+        asked.find(|(_, request)| request.regions.contains(&region)).map(|&(tick, _)| tick)
+    };
+    let from = hand.requests[0].0;
+    for region in [R3, R4] {
+        let at = entered(&hand, region).expect("asked for");
+        assert!(at >= from + CUT_RETRY_TICKS, "{region:?} at {at}, the cut at {from}");
+        let changes = hand.peer(connection).changes(region);
+        assert!(matches!(changes[..], [RegionChange::Relevant(_)]), "{region:?}");
+        assert!(hand.interest(connection).regions.is_ready(region));
+    }
+    assert_eq!(hand.peer(connection).ended, None);
+}
+
+/// A server that answers each request later than a region may be asked for again: what was
+/// left out of the frame stays out of it.
+#[test]
+fn a_region_left_out_of_a_frame_stays_out_until_it_is_queued() {
+    let mut hand = session(&[R1, R2, R3, R4]);
+    for region in [R1, R2, R3, R4] {
+        hand.tables.insert(region, 30_000);
+    }
+    hand.answers = false;
+    let connection = hand.admit(1, key(OWN));
+    for cut in 0..3 {
+        hand.step();
+        assert_eq!(hand.requests.len(), cut + 1);
+        hand.steps(CUT_RETRY_TICKS + 5);
+        let (_, request) = hand.requests[cut].clone();
+        hand.answer(&request);
+    }
+    hand.until(2600, |hand| !hand.peers[&connection].frames().is_empty());
+    assert_eq!(cuts(&hand), [vec![R1, R2, R3, R4], vec![R1, R2, R3], vec![R1, R2]]);
+}
+
+#[test]
+fn a_connection_ends_for_size_only_when_the_players_own_region_does_not_fit() {
+    let regions: Vec<RegionId> = (1..=7).map(RegionId).collect();
+    for own_fits in [true, false] {
+        let mut hand = session(&regions);
+        hand.tables = regions.iter().map(|&region| (region, 88_000 / 2)).collect();
+        hand.tables.insert(R1, if own_fits { 60_000 } else { OVER });
+        let connection = hand.admit(1, key(OWN));
+        hand.steps(30);
+        let cuts = cuts(&hand);
+        // At most so often, and the last time of the player's own region alone.
+        assert_eq!(cuts.len(), 1 + MAX_FULL_FRAME_RECUTS as usize);
+        assert_eq!(cuts.last(), Some(&vec![R1]));
+        let ended = if own_fits { None } else { Some(EndReason::JoinEnded) };
+        assert_eq!(hand.peer(connection).ended, ended);
+        assert!(hand.packer.joining().is_empty() || own_fits);
+        if own_fits {
+            // Together the others are more than the channel keeps, which would end the
+            // connection: they wait for each other.
+            hand.steps(60 * 100);
+            assert_eq!(hand.peer(connection).ended, None);
+            assert_eq!(hand.peer(connection).frames().len(), 1);
+            assert_eq!(hand.interest(connection).regions.len(), regions.len());
+        }
+    }
+}
+
+#[test]
+fn a_region_whose_message_does_not_fit_leaves_and_is_asked_for_again_later() {
+    let mut hand = session(&[R1, R2]);
+    hand.unavailable.insert(R2);
+    let connection = hand.admit(1, key(OWN));
+    hand.steps(3);
+    hand.unavailable.clear();
+    hand.tables.insert(R2, OVER);
+    hand.requests.clear();
+    // Its document, over and over; never sent, and the client is told of a region it does
+    // not hold, which changes nothing there.
+    hand.steps(200);
+    let asked: Vec<u32> = hand.requests.iter().map(|&(tick, _)| tick).collect();
+    assert!(asked.len() >= 2, "{asked:?}");
+    assert!(asked.windows(2).all(|pair| pair[1] - pair[0] == CUT_RETRY_TICKS), "{asked:?}");
+    assert_eq!(hand.counters().too_large, asked.len() as u64);
+    assert!(hand.interest(connection).regions.get(R2).is_none());
+    let changes = hand.peer(connection).changes(R2);
+    assert!(changes.iter().all(|change| **change == RegionChange::Irrelevant));
+
+    // It fits, and then a table of it does not.
+    hand.tables.clear();
+    hand.steps(CUT_RETRY_TICKS + 5);
+    assert!(hand.interest(connection).regions.is_ready(R2));
+    let (stamp, change) = (lactose_core::Tick(hand.tick), RegionChange::Assets(table(5, OVER)));
+    hand.packer.handle(PackerInput::Region { stamp, region: R2, change });
+    assert!(hand.interest(connection).regions.get(R2).is_none());
+    assert_eq!(hand.counters().too_large, asked.len() as u64 + 1);
+    let from = hand.tick;
+    hand.requests.clear();
+    hand.steps(CUT_RETRY_TICKS + 5);
+    assert_eq!(hand.requests.len(), 1);
+    assert!(hand.requests[0].0 >= from + CUT_RETRY_TICKS);
+    assert!(hand.interest(connection).regions.is_ready(R2));
+    assert_eq!(hand.peer(connection).ended, None);
 }
 
 #[test]
@@ -168,4 +286,31 @@ fn an_entity_whose_region_leaves_while_it_is_unnamed_is_taken_back_by_key() {
     hand.move_to(large, R2);
     hand.steps(3);
     assert_eq!(by_key(&mut hand, connection, large), [TombstoneCause::Left]);
+}
+
+/// Refusals are the other way a frame is cut again, under the same bound.
+#[test]
+fn a_document_refused_leaves_its_region_out_and_all_refusals_of_a_pass_count_once() {
+    let mut hand = session(&[R1, R2, R3, R4]);
+    hand.refused.extend([R2, R4]);
+    let connection = hand.admit(1, key(OWN));
+    hand.steps(3);
+    assert_eq!(cuts(&hand), [vec![R1, R2, R3, R4], vec![R1, R3]]);
+    assert_eq!(hand.peer(connection).frames().len(), 1);
+
+    // The player's own: the place is given back, and the connection asks again later.
+    let mut hand = session(&[R1, R2]);
+    hand.refused.insert(R1);
+    let connection = hand.admit(1, key(OWN));
+    hand.steps(3);
+    assert_eq!(cuts(&hand).len(), 1);
+    assert!(hand.packer.joining().is_empty());
+    assert_eq!(hand.packer.waiting(), [connection]);
+    hand.refused.clear();
+    hand.steps(CUT_RETRY_TICKS - 3);
+    assert_eq!(cuts(&hand).len(), 1);
+    hand.steps(3);
+    assert_eq!(cuts(&hand), [vec![R1, R2], vec![R1, R2]]);
+    assert_eq!(hand.peer(connection).frames().len(), 1);
+    assert_eq!(hand.peer(connection).ended, None);
 }
