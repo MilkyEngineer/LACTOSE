@@ -63,7 +63,7 @@ the lock), and what `Mount` and `Settled` hold.
 | Code outside the boundary (the renderer and presentation, milestone 2) | The newest version of an asset by typed reference; to see a reload by asking again, and to know when asking again can matter | `dyn AssetCatalog::newest_typed`, `generation` |
 | `app` at milestone 3, with residency (D173) | The same, and: a region's set kept resident at a priority that follows its anchor, and let go when the region unloads; the set's table already pinned, so that no unloading comes between resolving and pinning; the assets as one slice for the renderer; the steps made off a frame that has a deadline; a budget's refusal as a value and a counter | `AssetResidency::hold`, `pinned`, `release`, `set_budgets`, `stats`; `PinnedTable::handles`; `tests/sketch.rs` section 3, which replaces the row above's calls with these and shows the steps made from a `Background` task. "Residency" below |
 | The watch loop (milestone 5) | A replaced pack out of the mount order, its descriptor closed and its index freed; superseded versions out of memory | `Store::retire`; a hold keeps the current version only; `AssetResidency::unload` for a version a request claimed. `tests/sketch.rs` section 7. The call that replaces a set of packs in one step is the watch's |
-| A client or a replay (milestone 4) | A table it was given, loaded by exact version, whichever pack holds each version, however many newer packs are mounted | `request(id, version)` searches every mounted pack; `PinnedTable::pin` |
+| A client or a replay (milestone 4) | A table it was given, loaded by exact version, whichever pack holds each version, however many newer packs are mounted | `request(id, version)` finds the version in any mounted pack; `PinnedTable::pin` |
 | RICOTTA (`tools/cook`), the milestone 1 skeleton | A writer for the file the store mounts, so that the cooker states no frame rule and no index layout; the version each asset was recorded under; a repeated ID reported; the baseline's name, ID and bytes, the name for its collision report over every name it publishes; a way for its output to reach a running store | `PackBuilder`, `Storage`, `RegionBaseline::name` and `RegionBaseline::cook`; the bytes written whole with `Io::replace`; "The pack format" and "Mounting" below. The cooker is a leaf crate and may name this one |
 | The dev loop (architecture section 18) | A newly cooked pack visible in a running store without a restart and without the caller listing what changed; a restart that reads no payload it does not need | `Store::mount`: the store reloads what it follows, and a mount reads a pack's tail only |
 | `persist` at milestone 3 | The baseline a region's records were made against, by the hash the records carry, from the store it is handed | `RegionBaseline::lookup(catalog, records.baseline_hash)`; `RegionBaselineLoader` for its tests over the reference store |
@@ -318,10 +318,11 @@ is this crate's (D136), written by `PackBuilder` alone and read by `Store::mount
   pack with the latest place that holds exactly that version; no other pack is tried,
   also not after a failure. If no mounted pack holds it, the load ends inside the call,
   failed with `NotFound`. A recorded failure of `(id, version)` is retried this way. An
-  exact request does not make the asset followed. Finding the pack costs one binary
-  search of each mounted pack's index, latest place first, and so does the end of a load
-  that failed for its source, which looks for a newer one (step 5); the named version of an asset is kept in a map of
-  its own, so a newest request and every look at a dependency cost one map search.
+  exact request does not make the asset followed. The named version of an asset is kept in a
+  map of its own, so a newest request, every look at a dependency, and an exact request for
+  the named version cost one map search. Finding the pack of another version costs one binary
+  search of each mounted pack's index, latest place first. The end of a load that failed for
+  its source looks for a newer one in the same way (step 5).
 - `request_newest(id, priority)` makes `id` followed, then: if no mounted pack holds
   `id`, the load ends inside the call, failed with `NotFound` and no version, and
   `{ id, version: None, kind: NotFound }` becomes the asset's newest failure (every time
@@ -695,14 +696,19 @@ leaves it the hold's own, where a hold on a set gives it up for its replacement,
 renewal hands its place on for both kinds ("A renewal and a hold"). The table is published
 beside the hold's own loads, and `pinned` reads both from one value. The step's cost
 follows the table, and it holds the store's lock without a yield, as every step does:
-the figures are below.
+the figures are below. Finding the pack of an entry the index names costs one map search
+however many packs are mounted, and of any other a search of each ("Requests and loads").
 
 The ignored test `a_table_hold_of_a_regions_size` of `tests/measure.rs` times each call at
 the largest table of two cooked scenes (`tools/scene-gen`), beside a hold on the set that
 reaches the same versions: `walkers`' region at the cell (0, 0), a set of 6 that reaches 10,
 and a region of `field-500k`, each of whose 144 is a block, its 64 meshes and their 64
-materials, a set of 65 that reaches 129. Medians in microseconds of 201 calls, and the
-longest of the two runs' 402 (M1, release, load averages 2.74 10.23 13.94):
+materials, a set of 65 that reaches 129. Each figure is of the whole call, what it does
+after the lock is released included, so an accepting hold's covers the spawn of every load.
+The calls are made from the test's own thread, with one pack mounted, no other step under
+way and the machine near idle. Medians in microseconds of 201 calls, and the longest of the
+two runs' 402 (M1, release, load averages 2.74 10.23 13.94; taken when every entry's pack
+was still found by the search):
 
 | Call | `walkers`, 10 entries | a set's | `field-500k`, 129 entries | a set's |
 |---|---|---|---|---|
@@ -713,9 +719,19 @@ longest of the two runs' 402 (M1, release, load averages 2.74 10.23 13.94):
 | The release, another hold keeping all | 3.2, longest 17.3 | 3.3, longest 10.3 | 133, longest 275 | 125, longest 242 |
 | The release that unloads all | 8.2, longest 22.4 | 7.5, longest 12.5 | 157, longest 398 | 154, longest 445 |
 
-A step's median at 129 entries is inside architecture section 5.1's slice of 500
-microseconds; the longest step that accepts 129 loads is not, on either kind of hold, so
-such a call belongs on a `Background` task, as every step of a driver's does.
+So near idle the median call at 129 entries is inside architecture section 5.1's slice of
+500 microseconds, and the longest that accepts 129 loads is not, on either kind of hold.
+Neither kind is bounded by the slice: on a busy machine the median passes it too, and a
+worker that is preempted inside the step keeps the lock for as long as it is off its core.
+For steering, a review of this step measured, on a `Background` worker of the same machine
+at a load average of 7, one pack and 201 holds of 129 entries: the call 592 at the median
+and 1,874 at the longest, with the lock held for 489 and 608 of it. At a load average of 24
+to 33 the longest it saw the lock held was 110 milliseconds by a hold on a table and 40 by
+one on a set, and over 100 by either with more packs. The number of packs lengthens the
+step where an entry's version is not the named one: with 17 packs the lock was held for
+1,048 at the median by a hold on a table that searched for every entry, 730 by one that
+took the named entry and 658 by a hold on the set; with 65 packs 1,967, 741 and 659. Such a
+call belongs on a `Background` task, as every step of a driver's does.
 
 **The step and its effects.** A hold, a release, an `unload` and a `set_budgets` are each
 one step under the store's lock, as a request is. What the step lets go of is carried out
@@ -864,14 +880,14 @@ or a kept version wanted of a renamed asset is asked for again in that step, as
 its load is cancelled unless a claim or a hold on a table also wants it, and the store asks
 again as `request_newest` does, which for an asset the retirement left named by no pack and
 that has no current version records that failure, `NotFound` (the residency check
-`a_withdrawn_load_a_hold_wanted_is_asked_for_again`). An asset whose load only a claim
-wanted, left named by no pack and with no current version, answers `NotFound` from that step
-too, as `request_newest` would record, and that load is not cancelled: it runs to its end,
-and what it publishes answers `get` of its version alone (the residency check
-`a_withdrawn_load_only_a_claim_wanted_runs_on_unnamed`). A load in flight that reads from a
-retired pack and is not cancelled runs to its end from it. A request by exact version made
-afterwards finds only what the remaining packs hold, so a version only a retired pack held
-is `NotFound` once it is unloaded. The pack's descriptor closes, and its decoded index is
+`a_withdrawn_load_a_hold_wanted_is_asked_for_again`). An asset whose load only a claim or a
+hold on a table wanted, left named by no pack and with no current version, answers `NotFound`
+from that step too, as `request_newest` would record, and that load is not cancelled: it
+runs to its end, and what it publishes answers `get` of its version alone (the residency
+check `a_withdrawn_load_only_a_claim_wanted_runs_on_unnamed`). A load in flight that reads
+from a retired pack and is not cancelled runs to its end from it. A request by exact version
+made afterwards finds only what the remaining packs hold, so a version only a retired pack
+held is `NotFound` once it is unloaded. The pack's descriptor closes, and its decoded index is
 freed, when the last read on it has ended. `NotFound` if no pack is mounted from `path`,
 which a mount still in flight is not; nothing changes then. The step's cost follows the
 retired packs' indexes, as a mount's follows the mounted one's. One pack is replaced by
@@ -898,7 +914,7 @@ scratch copy (lane `residency-impl`).
 | A larger window starts waiting loads in its step | `tests/spans.rs`, `a_larger_window_starts_waiting_loads_in_its_step`: `in_flight_bytes` is the wider window's on the `set_budgets` call's return, with no load ended | Waiting loads started only when a load ends |
 | A kind with no loader is published and costs no read | `tests/failures.rs`, `a_kind_without_a_loader_is_published_and_costs_no_read` | A load of such a kind read and loaded as any other |
 | The hash yields between pieces | `tests/spans.rs`, `the_version_check_yields_between_pieces`: content of six pieces, and the load's span entered more than six times; the piece length and the baseline's load against the slice are row 136's, measured by `tests/measure.rs` | A check fed in one piece |
-| A retirement renames, reloads and closes | `tests/retire.rs`: `a_retirement_renames_by_the_mount_order_and_reloads_what_it_renamed` (the mount order and the named versions after it, the reload, `NotFound` by exact request once a version only a retired pack held is unloaded, a path mounted again, and `NotFound` with no change for a path not mounted); `a_retired_packs_descriptor_closes_after_its_last_read` (Linux and macOS: the descriptors open on the pack's file, counted by `/proc/self/fd` or `lsof`, stay at one while a read is queued behind a held pool thread, and fall to none after it) | A retired pack left in the mount order; a retired pack left in the search of an exact request |
+| A retirement renames, reloads and closes | `tests/retire.rs`: `a_retirement_renames_by_the_mount_order_and_reloads_what_it_renamed` (the mount order and the named versions after it, the reload, `NotFound` by exact request once a version only a retired pack held is unloaded, a path mounted again, and `NotFound` with no change for a path not mounted); `an_exact_version_is_read_from_the_latest_pack_that_holds_it` (packs that hold one version intact or damaged beside one of another version, mounted and retired: which pack answers, with the version named and not); `a_retired_packs_descriptor_closes_after_its_last_read` (Linux and macOS: the descriptors open on the pack's file, counted by `/proc/self/fd` or `lsof`, stay at one while a read is queued behind a held pool thread, and fall to none after it) | A retired pack left in the mount order; a retired pack left in the search of an exact request; a search from the earliest place; the named entry taken whatever its version |
 | `settled()` waits for the task of a cancelled load | `tests/settling.rs`, `settled_waits_for_the_task_of_a_load_cancelled_inside_its_call` | A cancelled load's task left out of what `settled()` waits for; no wake when a run ends |
 | A wait is woken by the step that cancels a load it waits for that never started | `tests/settling.rs`, `a_wait_is_woken_by_the_cancellation_of_a_load_that_never_started`: the wait's last load held back by the window behind a load of a higher priority accepted after the wait, and released | No wake at a cancellation |
 | A step's keeping follows what it changed | `tests/keeping.rs`, `a_steps_keeping_follows_what_it_changes_not_what_the_store_holds`: the items seven small steps visit, a hold on a table and its release among them, counted by `Store::residency_work`, are the same in a store holding 100 assets under one hold and one holding 1,000, and at most 64 for each; so are a hold and a release of one more asset that declares a dependency 100 or 1,000 held assets share, and a mount that renames all 1,000 sharers, each reloaded, visits at most ten times what renaming 100 does; `a_renamed_loads_asked_priority_reaches_a_shared_dependency_after_a_release`, `a_shared_dependency_is_unheld_once_the_hold_that_reached_it_is_released`, `a_renaming_that_asks_more_of_a_reached_load_counts_what_it_passes_again` and `fifty_holds_released_at_once_keep_what_the_sweep_keeps`, the checked twin of `tests/memory.rs`'s fifty holds; and the check of "What a step keeps", which also counts again what each asset's dependants pass on, after every step of the tests built through `tests/common` and of the conformance suite | Every step's keeping lowering from every hold and claim, as a walk of the whole store does (the count); a lowering that walks every dependant of a shared dependency (the count); a release that lowers nothing (the check); the count not kept where a version becomes or stops being current, or where a load is taken out (the check); a load's count without what a renaming asked of it (the check, in the renamed load's test); what the region passes taken away without its holds (the check, in the unheld dependency's test); the count not kept where a renaming asks more of a load (the count's own `expect`, in the renaming's test) |

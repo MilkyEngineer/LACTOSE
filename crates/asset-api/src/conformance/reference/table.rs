@@ -121,6 +121,14 @@ impl State {
         if self.broken.renamed.contains(&key) && resident.is_none() {
             return;
         }
+        if self.breaks(Rule::TablesShareOneVersion)
+            && self.holds.range(..hold).any(|(_, earlier)| {
+                matches!(&earlier.on, Held::Table(table)
+                    if table.get(key.0).is_some_and(|version| key_of(key.0, version) != key))
+            })
+        {
+            return;
+        }
         reached.reach(self, key);
     }
 
@@ -177,6 +185,16 @@ impl State {
         self.lacked(&entries.map(|(id, _)| id).collect())
     }
 
+    /// Whether a live hold's table names the version `key`.
+    pub(super) fn named_by_a_table(&self, key: VersionKey) -> bool {
+        self.holds.values().any(|hold| match &hold.on {
+            Held::Set(_) => false,
+            Held::Table(table) => {
+                table.get(key.0).is_some_and(|version| key_of(key.0, version) == key)
+            }
+        })
+    }
+
     /// [`Rule::TableLoadsWaitAtItsVersions`]: whether a live table names `id` at a resident
     /// version.
     pub(super) fn table_provides(&self, id: AssetId) -> bool {
@@ -191,6 +209,9 @@ impl State {
 
     /// The departures of a broken store at the release of a hold on `table`.
     pub(super) fn break_table_release(&mut self, table: &VersionTable) {
+        if self.breaks(Rule::TableReleaseLetsItsLoadsRun) {
+            self.broken.releases_table = true;
+        }
         for (id, version) in table.iter() {
             let key = key_of(id, version);
             let named = |hold: &Hold| matches!(&hold.on, Held::Table(other) if other.get(id) == Some(version));

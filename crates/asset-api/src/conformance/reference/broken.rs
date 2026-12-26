@@ -181,6 +181,15 @@ pub(super) enum Rule {
     TableReleaseUnloadsShared,
     /// The release of a hold on a table cancels the loads another one wants.
     TableReleaseCancelsShared,
+    /// The release of a hold on a table leaves the loads only it wanted running.
+    TableReleaseLetsItsLoadsRun,
+    /// Of the versions of one asset that live holds' tables name, the first hold's alone is
+    /// kept.
+    TablesShareOneVersion,
+    /// `unload` unloads a resident version a hold on a table keeps.
+    UnloadIgnoresTables,
+    /// The priority of a hold on a table goes no further than the versions it names.
+    TablePriorityStopsAtItsEntries,
     /// A hold on a table charges the resident versions it names again.
     TableChargesAgain,
     /// `ResidencyStats::holds` counts the holds on sets alone.
@@ -197,6 +206,9 @@ pub(super) struct Broken {
     pub(super) kept: Vec<UntypedHandle>,
     /// The set of the hold the step releases, until the step's sweep.
     pub(super) releasing: Option<AssetSet>,
+    /// Whether the step releases a hold on a table, until its sweep, for
+    /// [`Rule::TableReleaseLetsItsLoadsRun`].
+    pub(super) releases_table: bool,
     /// [`Rule::WithdrawnLoadRunsUnrecorded`]: loads whose end is dropped.
     pub(super) dropped: BTreeSet<VersionKey>,
     /// [`Rule::SkipsForAnyVersionsFailure`]: the assets the step under way recorded a
@@ -311,6 +323,10 @@ mod tests {
         a_table_answer_masked_by_any_load: TableMasksForAnyLoad, "another call's retry is not an earlier hold's";
         a_table_release_that_unloads_shared: TableReleaseUnloadsShared, "a release unloads no version another hold on the table keeps";
         a_table_release_that_cancels_shared: TableReleaseCancelsShared, "a release cancels no load another hold on the table wants";
+        a_table_release_that_lets_its_loads_run: TableReleaseLetsItsLoadsRun, "a table hold's release cancels the loads only it wanted";
+        tables_that_share_one_version: TablesShareOneVersion, "holds on tables that name two versions of one asset keep both";
+        an_unload_that_ignores_tables: UnloadIgnoresTables, "an unload leaves a resident version a table hold keeps";
+        a_table_priority_that_stops: TablePriorityStopsAtItsEntries, "what an entry of a table hold declares loads at the hold's priority";
         a_table_hold_that_charges_again: TableChargesAgain, "a version a hold of each kind keeps is charged once";
         table_holds_not_counted: TableHoldsAreNotCounted, "a hold on a table is counted";
     }

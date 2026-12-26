@@ -577,10 +577,22 @@ impl State {
         self.loads.contains_key(&key).then_some(key)
     }
 
-    /// The mounted pack with the latest place that holds exactly `version` of `id`: one
-    /// search of each mounted pack's index, for an exact request and for a load that
-    /// failed for its source.
+    /// The mounted pack with the latest place that holds exactly `version` of `id`, for an
+    /// exact request, a hold on a table and a load that failed for its source: one map
+    /// search for the named version, and for another one search of each mounted pack's
+    /// index.
+    ///
+    /// The named entry is the one the search would find first: `named` holds the latest
+    /// place that has the asset at any version, so no later pack has it at this one, and
+    /// both steps that change the mount order bring `named` to it before they ask for
+    /// anything.
     fn source(&self, id: AssetId, version: AssetVersion) -> Option<Source> {
+        let named = self.named(id).filter(|named| named.entry().version == version);
+        named.or_else(|| self.search(id, version))
+    }
+
+    /// `source` by the packs' indexes alone, latest place first.
+    fn search(&self, id: AssetId, version: AssetVersion) -> Option<Source> {
         self.places.iter().enumerate().rev().find_map(|(place, at)| {
             let pack = at.pack.as_ref()?;
             let index = pack.find(id).filter(|&index| pack.entries[index].version == version)?;
@@ -2533,6 +2545,10 @@ impl<'a> Step<'a> {
             if matches!(load.own, Own::Waiting) {
                 assert!(state.waiting.contains(&(Reverse(load.priority), load.seq, key)));
             }
+            let place = |found: Option<Source>| found.map(|found| (found.place, found.index));
+            let (id, version) = (load.id, load.version);
+            let (found, searched) = (state.source(id, version), state.search(id, version));
+            assert_eq!(place(found), place(searched), "where {key:?} is read from");
         }
         let mut assets: BTreeMap<AssetId, (LoadPriority, bool)> = BTreeMap::new();
         for &id in hold_assets.iter().chain(&claim_assets) {

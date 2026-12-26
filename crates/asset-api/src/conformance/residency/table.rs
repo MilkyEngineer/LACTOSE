@@ -269,7 +269,76 @@ pub(super) fn a_hold_on_a_table_keeps_the_versions_it_names<H: ResidencyHarness>
     let message = "a hold on a table wants a load at its own priority while it is live";
     assert_eq!(order, ["gated", "c low", "b mid", "a low"], "{message}");
     release(harness, held);
+
+    // And that of what its entry declares, the load of which a claim waited for lower.
+    let [a, b, d, first] = assets("table/keeps/declared");
+    offer(harness, d, text("delta"));
+    offer(harness, b, text("other"));
+    offer(harness, first, text("gated"));
+    let one = offer(harness, a, text_with("entry", [d]));
+    let before = gate.entered().len();
+    let held;
+    {
+        let _closed = gate.close();
+        harness.catalog().request_newest(first, LoadPriority(9));
+        harness.catalog().request_newest(d, LoadPriority(1));
+        harness.catalog().request_newest(b, LoadPriority(2));
+        held = hold_table(harness, [(a, one)], 7);
+    }
+    settle_whole(harness);
+    let order = entered_since(gate, before);
+    let message = "what an entry of a table hold declares loads at the hold's priority";
+    assert_eq!(order, ["gated", "delta", "entry", "other"], "{message}");
+    release(harness, held);
     harness.residency().set_budgets(Budgets::UNBOUNDED);
+
+    // Two live holds whose tables name two versions of one asset, each asked for its own.
+    let [a] = assets("table/keeps/versions");
+    let (one, two) = (offer(harness, a, text("one")), offer(harness, a, text("two")));
+    let holds = [one, two].map(|version| {
+        let held = hold_table(harness, [(a, version)], 0);
+        settle_whole(harness);
+        (held, version)
+    });
+    let message = "holds on tables that name two versions of one asset keep both";
+    for (held, version) in holds {
+        assert!(!is_pending(&harness.catalog().get(a, version)), "{message}");
+        assert_eq!(answered(harness, held, message), table_of([(a, version)]), "{message}");
+    }
+    for (held, version) in holds {
+        release(harness, held);
+        assert!(is_pending(&harness.catalog().get(a, version)), "each goes with its own hold");
+    }
+
+    // The claim that asked for a resident version is withdrawn.
+    let [a] = assets("table/keeps/claimed");
+    let one = offer(harness, a, text("claimed"));
+    harness.catalog().request(a, one, PRIORITY);
+    let held = hold_table(harness, [(a, one)], 0);
+    settle_whole(harness);
+    harness.residency().unload(a, one);
+    let message = "an unload leaves a resident version a table hold keeps";
+    assert_eq!(text_at(harness, a, one), Readiness::Ready("claimed".into()), "{message}");
+    release(harness, held);
+    assert!(is_pending(&harness.catalog().get(a, one)), "and it goes with the hold");
+
+    // What only the hold wanted is cancelled in the step of its release: an entry's load
+    // and that of what the entry declares.
+    let [a, d] = assets("table/keeps/cancelled");
+    offer(harness, d, text("delta"));
+    let one = offer(harness, a, text_with("alpha", [d]));
+    let before = stats(harness);
+    {
+        let _closed = gate.close();
+        let held = hold_table(harness, [(a, one)], 0);
+        release(harness, held);
+        let now = stats(harness);
+        let message = "a table hold's release cancels the loads only it wanted";
+        assert_eq!(now.cancelled, before.cancelled + 2, "{message}");
+        assert_eq!(now.charged_bytes, before.charged_bytes, "{message}");
+    }
+    settle_whole(harness);
+    assert!(is_pending(&harness.catalog().get(a, one)), "a cancelled load publishes nothing");
 }
 
 /// *What it does not follow.*

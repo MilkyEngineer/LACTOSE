@@ -1018,7 +1018,17 @@ mod tests {
         let answer = store.pinned(empty).and_then(Readiness::ready).expect("an empty table");
         assert!(answer.table().is_empty() && answer.handles().is_empty());
 
-        for hold in [named, empty] {
+        // Holds that name two versions of one asset each answer for their own, whatever claim
+        // is withdrawn and whichever is released.
+        table.set(lowest, version(8));
+        let other = store.hold_table(&table, LoadPriority(9));
+        store.unload(lowest, at);
+        store.release(named).expect("live");
+        let missing = AssetFailure { version: Some(version(8)), ..missing };
+        let answer = store.pinned(other).expect("a live hold");
+        assert!(matches!(answer, Readiness::Failed(failure) if failure == missing), "{answer:?}");
+
+        for hold in [other, empty] {
             store.release(hold).expect("live");
             assert!(store.pinned(hold).is_none(), "released");
             assert_eq!(store.release(hold).unwrap_err().kind(), ErrorKind::NotFound);

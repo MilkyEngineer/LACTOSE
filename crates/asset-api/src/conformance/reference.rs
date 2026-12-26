@@ -1140,7 +1140,12 @@ impl State {
                 Held::Set(set) => {
                     set.iter().flat_map(|id| reached_by(self, id)).flatten().collect()
                 }
-                Held::Table(_) if self.breaks(Rule::TableRaisesNothing) => Vec::new(),
+                Held::Table(_)
+                    if self.breaks(Rule::TableRaisesNothing)
+                        || self.breaks(Rule::TablePriorityStopsAtItsEntries) =>
+                {
+                    Vec::new()
+                }
                 Held::Table(table) => {
                     table.iter().map(|(id, version)| key_of(id, version)).collect()
                 }
@@ -1180,11 +1185,23 @@ impl State {
             }
         }
 
+        if self.breaks(Rule::TablePriorityStopsAtItsEntries) {
+            for hold in self.holds.values() {
+                let Held::Table(table) = &hold.on else { continue };
+                for (id, version) in table.iter() {
+                    if let Some(priority) = best.get_mut(&key_of(id, version)) {
+                        *priority = (*priority).max(hold.priority);
+                    }
+                }
+            }
+        }
+
         let releasing = self.broken.releasing.take();
+        let releases_table = std::mem::take(&mut self.broken.releases_table);
         let unwanted: Vec<VersionKey> = self
             .loads
             .keys()
-            .filter(|key| !wanted.contains(key))
+            .filter(|key| !wanted.contains(key) && !releases_table)
             .filter(|key| match &releasing {
                 Some(_) if self.breaks(Rule::ReleaseLetsItsLoadsRun) => false,
                 Some(set) if self.breaks(Rule::ReleaseCancelsOnlyItsMembers) => set.contains(key.0),
@@ -1393,7 +1410,9 @@ impl State {
         if self.claims.remove(&key).is_none() {
             return;
         }
-        if self.breaks(Rule::UnloadIgnoresDependants) {
+        if self.breaks(Rule::UnloadIgnoresDependants)
+            || self.breaks(Rule::UnloadIgnoresTables) && self.named_by_a_table(key)
+        {
             self.force_unload(key);
         }
         if self.breaks(Rule::UnloadCancelsHeldLoads) && self.loads.contains_key(&key) {
