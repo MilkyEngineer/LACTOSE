@@ -198,8 +198,10 @@ pub trait InputApplier: Send + Sync + 'static {
 /// [`ClaimedBy`](lactose_ecs::ClaimedBy) for the player and
 /// [`StreamingAnchor`](crate::StreamingAnchor). For a `Leave` it despawns that entity, or
 /// removes the claim and the anchor and leaves the game's row for the next join, resolving
-/// it from world state as the [`InputApplier`] does. An error is logged at target `curd`;
-/// the tick runs.
+/// it from world state as the [`InputApplier`] does. What `apply` writes depends on the
+/// world, `player` and `event` alone, never on state the applier keeps between calls: no
+/// save and no journal's checkpoint holds such state, so a replay from a checkpoint would
+/// write otherwise and hash apart. An error is logged at target `curd`; the tick runs.
 pub trait SessionApplier: Send + Sync + 'static {
     /// Applies `event` for `player`.
     fn apply(&mut self, world: &mut World, player: PlayerId, event: SessionEvent) -> Result<()>;

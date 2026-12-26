@@ -355,7 +355,10 @@ applier as every `Leave` does (D201). A player may hold a row from an earlier jo
 second join held for another region, and a leave that stopped at the held join would leave
 that row claimed and anchored with no one behind it. So an applier's `Leave` for a
 player with no claimed row does nothing and returns `Ok`, which is part of what
-`SessionApplier::apply` must do. A newer `Join` replaces a held one. Held joins are
+`SessionApplier::apply` must do. And it keeps no state between calls that a call's writes
+depend on: what `apply` writes is a function of the world, `player` and `event`. Such state
+would be in no save and no checkpoint, so a session resumed or replayed from one would write
+otherwise and hash apart. A newer `Join` replaces a held one. Held joins are
 journaled, since they came through a frame, and not snapshotted, which is fine on the
 server, the only kind that honours them.
 
