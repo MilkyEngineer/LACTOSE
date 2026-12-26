@@ -813,12 +813,16 @@ an open region would be spawned there and the load of the region it left then re
   stages at most one for a tick, so what does not fit one datagram waits for a later tick's
   by its priority.
 - The sender's rule for `substituted` (`crates/net-api/README.md`, "The staged frame"):
-  every packet for a tick at or after a substituted input tick of the receiving player
-  carries it until an acknowledgement covers a packet that carried it, with the owed ticks
-  kept per client and the packets that carried each recorded beside `PacketRecord`:
-  `lactose-net`, milestone 4. The receiver rules above already give what it needs: a packet
-  is acknowledged only once staged, and `AckField::covers` and the packet sequence are
-  public.
+  every state datagram whose tick is at or after a substituted input tick of the receiving
+  player, and less than `SUBSTITUTED_WINDOW_TICKS` after it, names it until an
+  acknowledgement covers a datagram that named it, and none names it later. The owed ticks
+  are kept per client, with what tells that a datagram that named each was acknowledged;
+  every datagram from the first that named a tick names it until then, so no more than
+  that first one need be recorded beside `PacketRecord`: `lactose-net`, milestone 4. The
+  wire's form has a bit for every owed tick in every datagram, four bytes that
+  `STATE_FIXED_BYTES_MAX` counts, so no budget defers one. The receiver rules above already
+  give what it needs: a packet is acknowledged only once staged, and `AckField::covers` and
+  the packet sequence are public.
 - The interpolation of a scale: added to `ReceivedState` and the slot's words when
   presentation needs it, as the phase was.
 - A digest in place of a region's overlay, the client's cache and `OverlayRequest`'s

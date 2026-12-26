@@ -40,6 +40,8 @@ lactose-sim.workspace = true
 lactose-task.workspace = true
 # The hash under the cookie's MAC.
 sha2.workspace = true
+# The one zstd frame a message to a client travels as (decision 5.2 of milestone 4's plan).
+zstd.workspace = true
 
 # The integration tests as one test binary, whose root declares the files of tests/ as
 # modules (D150).

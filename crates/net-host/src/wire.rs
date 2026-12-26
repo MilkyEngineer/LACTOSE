@@ -15,19 +15,23 @@
 //!   left is a parse error. So no allocation exceeds a constant times the length of the
 //!   datagram or the message that sized it, and a message is at most
 //!   [`MAX_EXPANDED_MESSAGE_BYTES`].
-//! - A reserved bit that is set, a tag that is not listed, a `NetId` of zero, a length a
-//!   component's registered size contradicts, and bytes left over after the last field are
-//!   each a parse error.
+//! - A reserved bit that is set, a tag that is not listed, a `NetId` of zero, a handle of
+//!   generation zero, which names nobody, a length a component's registered size
+//!   contradicts, bytes that are no value of the component they are under
+//!   (`lactose_reflect::TypeInfo::validate`), and bytes left over after the last field are
+//!   each a parse error. So is whatever else the text says never travels: a value has one
+//!   encoding, and an encoder refuses what a parser would.
 //! - Every list has one order, and an entry out of it or given twice is a parse error, so
 //!   that two decoders accept the same bytes. A section's entries ascend by handle index,
 //!   and no index is named twice in one section; rows and removals ascend by handle index
 //!   and then by component key, and no pair is named twice; tombstones by key ascend by
 //!   key, tag `0` before tag `1`, then by the key's fields in the order written, each
 //!   compared as a number. A spawn's components ascend by component key. A full frame's
-//!   regions ascend by region, and its spawns and its statements by handle index. Two
+//!   regions ascend by region, and its spawns and its statements by handle index. A
+//!   relevance's resources ascend by component key, and so do its transient resources. Two
 //!   spawns of one datagram or one message never carry one `NetId` or one origin. A
-//!   statement's component keys ascend. Substituted ticks ascend by the wrapping
-//!   comparison, each after the one before it.
+//!   statement's component keys ascend. The substituted ticks are the bits of one `u32`,
+//!   with no order to keep and one value for each set.
 //! - A datagram that fails to parse is dropped whole, changes nothing, is not acknowledged
 //!   and is counted. A reliable message that fails to parse, a cap of this module
 //!   exceeded, and a spawn the receiver has no slot for end the connection with
@@ -169,8 +173,8 @@
 //! | applied input | `u32`: the newest input tick the server has applied from a sample received on this connection (`StagedFrame::acked_input`); before it has applied one, the tick of the connection's last full frame | |
 //! | margin | `i8`: by how many ticks the newest sample received was ahead of the tick that will consume it, clamped; what the client's clock estimator steers its lead by | |
 //! | held | `u8`: milliseconds from the arrival of the acknowledged input datagram to this send, saturating; taken off the round trip | |
-//! | substituted | count `u8`, then a `u32` each: the input ticks substituted and not yet acknowledged, oldest first; a server keeps the newest [`MAX_SUBSTITUTED_OWED`] and forgets older ones | at most [`MAX_SUBSTITUTED_TICKS`] |
-//! | sections | until the datagram ends: tag `u8`, count `u16`, the entries | each tag at most once, in ascending order |
+//! | substituted | `u32`: bit `i` (the least significant is bit 0) is set if the input tick `i` before the header's tick, by wrapping subtraction, was substituted and no state datagram that named it has been acknowledged; a server names a tick in every state datagram whose tick is at or after it and less than [`SUBSTITUTED_WINDOW_TICKS`] after it, and in none later | |
+//! | sections | until the datagram ends: tag `u8`, count `u16`, the entries | each tag at most once, in ascending order, and only with an entry: a count of zero is a parse error |
 //!
 //! The fields before the sections are at most [`STATE_FIXED_BYTES_MAX`] with the kind.
 //!
@@ -199,10 +203,16 @@
 //! has not claimed: a `QuantisedPosition` relative to the origin of the region the
 //! receiver's mirror has the entity in once the datagram's own spawns and moves are
 //! counted, three `i32`; a `QuantisedRotation`, four `i16`; then the component's remaining
-//! bytes in layout order. A row carries no region of its own. Which component holds the
-//! transform, and where its translation and rotation lie, is a parameter of both ends
-//! that the protocol hash covers through the registry. A key the registry lacks or holds
-//! as unreplicated is a parse error, since its length is then unknown.
+//! bytes in layout order. A spawn states whether the receiving player has claimed its
+//! entity, so a transform in the other form is a parse error in one. A row does not state
+//! it, and its form is the receiver's to judge, against its mirror. Nor does a row carry a
+//! region. Which component holds the transform, and where its translation and rotation lie,
+//! is a parameter of both ends that the protocol hash covers:
+//! `lactose_net::wire::WireSchema::protocol` folds it into the registry's. A key the
+//! registry lacks or holds as unreplicated is a parse error, since its length is then
+//! unknown. A transient statement names components of the other kind, which no row carries:
+//! a key the registry lacks, or holds as replicated or as not transient, is a parse error
+//! in one.
 //!
 //! A state datagram is staged only if its epoch is that of the last full frame the
 //! receiver staged: one of another epoch names handles of another table, and is dropped
@@ -237,7 +247,8 @@
 //! | samples | count `u8`, then each sample as `PlayerInput::to_sample_bytes`, newest first, for consecutive ticks down from the header's | 1 to `lactose_input::REDUNDANT_SAMPLES` |
 //!
 //! Every sample is validated as `lactose-input` validates a received image; one that
-//! fails makes the datagram malformed.
+//! fails makes the datagram malformed, and its other samples with it: a client that wrote
+//! one wrong is not believed on the rest.
 //!
 //! **Fragment, [`DATAGRAM_FRAGMENT`], both ways.** One piece of one message of the
 //! reliable ordered channel: message sequence `u16`; fragment index `u16`; fragment count
@@ -261,15 +272,18 @@
 //! - The entries ascend by their distance from `next`. An entry outside that window, out
 //!   of order or given twice; a fragment count of zero, over `MAX_FRAGMENTS_PER_MESSAGE`,
 //!   or in a receipt from a server other than `MAX_CLIENT_FRAGMENTS_PER_MESSAGE`; an entry
-//!   with no bit set; and a bit set at or past the fragment count are each a parse error.
+//!   with no bit set; a bit set at or past the fragment count; and entries that together
+//!   describe more than `MAX_REASSEMBLY_BYTES` of fragments are each a parse error.
 //! - An example. A receiver has handed on messages 0 to 6. It holds fragments 0, 1 and 3
 //!   of message 7, whose fragments state a count of 5, nothing of message 8, and message
 //!   9, of one fragment, whole. Its receipt is the kind, then `07 00`, `02`, then
 //!   `07 00`, `05 00`, `0b`, then `09 00`, `01 00`, `01`: 14 bytes.
 //! - A receiver's entries describe at most `MAX_REASSEMBLY_BYTES` of fragments, so a
 //!   receipt is at most [`RECEIPT_BYTES_MAX`] and always fits one datagram.
-//! - An end that has received a fragment since its last receipt, a duplicate too, sends
-//!   one at its first pass at least [`RECEIPT_INTERVAL_MILLIS`] after that receipt. An end
+//! - An end that has received a fragment since its last receipt, a duplicate too, or has
+//!   handed a message on since, sends one at its first pass at least
+//!   [`RECEIPT_INTERVAL_MILLIS`] after that receipt: a message whose consumer had no room
+//!   for it when its last fragment came is reported when it is taken. An end
 //!   that has sent its peer no datagram for [`IDLE_RECEIPT_MILLIS`] sends one, so that a
 //!   connection stays alive while an end does not tick (a client that holds a full frame
 //!   for its loads, a server whose time scale is zero).
@@ -293,13 +307,15 @@
 //!   compresses nothing, and each of its messages is one fragment.
 //! - A receiver hands messages to its consumer whole, once each, in sequence order. It
 //!   drops a fragment of a message it has handed on, and one whose sequence is not from
-//!   the next it awaits to `MAX_MESSAGES_IN_FLIGHT - 1` after it, and counts both. What a
+//!   the next it awaits to `MAX_MESSAGES_IN_FLIGHT - 1` after it, and counts both, and a
+//!   fragment it already holds with the first. What a
 //!   receiver holds is counted as a sender counts it: every fragment of each message it
 //!   holds any part of, as that message's fragments state their count, at
 //!   `FRAGMENT_PAYLOAD_BYTES` a fragment. A fragment within that window whose count
 //!   differs from an earlier fragment's of the same message, or that takes that count past
 //!   `MAX_REASSEMBLY_BYTES`, ends the connection: a sender that keeps the rule above never
-//!   sends one. So does a receiver that holds part of a message and has been sent no
+//!   sends one. So does a receiver that holds part of a message, or a message behind one it
+//!   holds nothing of, and has been sent no
 //!   fragment it lacked for [`PARTIAL_MESSAGE_SECONDS`]: the limit is on standing still
 //!   and not on a message's length, since the largest message takes about seventeen
 //!   seconds at sixty fragments a second.
@@ -314,9 +330,10 @@
 //!   gives back a place in the join budget; nothing else waits on it.
 //! - What a sender does with a receipt. One whose `next` is before the first message the
 //!   sender has not had reported is old, a datagram the link delayed, and is ignored and
-//!   counted. One whose `next` is past the sequence after the last message begun, one with
-//!   an entry for a message not begun, and one whose entry states another fragment count
-//!   than the message has are a peer that broke the protocol, and end the connection. An
+//!   counted. One whose `next` is past the sequence after the last message begun or past a
+//!   message with a fragment not yet sent, one with an entry for a message not begun, one
+//!   whose entry states another fragment count than the message has, and one that states a
+//!   fragment not yet sent are a peer that broke the protocol, and end the connection. An
 //!   idle peer's `next` is the sequence after the last message begun, which names nothing
 //!   and is no error. Any other receipt covers the fragments its bits name and reports
 //!   every message before `next`.
@@ -333,9 +350,10 @@
 //!   the link's round trip and a lost fragment waits longer for its resend; the cap bounds
 //!   that, and without it heavy loss would feed each long measure into the next delay. A
 //!   round trip above the cap reads short. Up to a second and a half the delay still
-//!   covers it; above that each fragment is sent twice for as long as the link stays so,
-//!   and the message still arrives. Before its first receipt a sender knows nothing of the
-//!   link and resends at its first delay.
+//!   covers it; above that each fragment is sent twice or more, once more for each resend
+//!   delay in the round trip, for as long as the link stays so, and the message still
+//!   arrives. Before its first receipt a sender knows nothing of the link and resends at its
+//!   first delay.
 //! - A sender resends a fragment no receipt has covered once a round trip and a half and
 //!   one `RECEIPT_INTERVAL_MILLIS` have passed since it last sent it, never sooner, so the
 //!   delay is never zero and a fragment is not sent again before the receipt that would
@@ -343,6 +361,13 @@
 //!   Fragments leave at the rate `lactose-net` gives the connection (its join budget, or
 //!   its send rate), which is apart from `SendBudget::bytes_per_packet`: that is the state
 //!   datagram's. A sender keeps a message until it is reported.
+//! - A message whose every fragment is covered and that no `next` has passed is held by a
+//!   peer that has not handed it on, or that has and whose receipt was lost, after which it
+//!   owes none. So a sender asks after its oldest unreported message: it sends the last
+//!   fragment again, covered as it is, once [`IDLE_RECEIPT_MILLIS`] and the resend delay
+//!   have both passed since it last sent it, and the duplicate is answered with a receipt.
+//!   Without it one lost receipt would stop the reports of a channel that has nothing else
+//!   to send, and [`UNREPORTED_STALL_SECONDS`] would end a connection that is well.
 //! - A sender ends the connection when a message is begun and unreported and no receipt
 //!   has covered a fragment anew or passed a message for [`UNREPORTED_STALL_SECONDS`]: a
 //!   peer that keeps its connection alive and reports nothing holds no place and no
@@ -381,7 +406,8 @@
 //! `OverlayPayload::Digest`); resource count `u16`, each a component key, length `u16` and
 //! bytes; transient resource count `u16`, each a component key; table flag `u8`, then if
 //! `1` a version table. A version table is count `u32`, then an asset ID and a version, a
-//! `u64` each, in ascending ID order; a version of zero is a parse error.
+//! `u64` each, in ascending ID order; an ID of zero, which names no asset, and a version of
+//! zero are each a parse error.
 //!
 //! # The caps against one another
 //!
@@ -487,9 +513,9 @@ pub const DATAGRAM_RECEIPT: u8 = 0x13;
 pub const DATAGRAM_END: u8 = 0x14;
 
 /// The most bytes of a state datagram before its sections: the kind; the header with its
-/// field, 13; the epoch; the applied input, 4; the margin; `held`; the count of
-/// substituted ticks; and [`MAX_SUBSTITUTED_TICKS`] of them. 86.
-pub const STATE_FIXED_BYTES_MAX: usize = 1 + 13 + 1 + 4 + 1 + 1 + 1 + 4 * MAX_SUBSTITUTED_TICKS;
+/// field, 13; the epoch; the applied input, 4; the margin; `held`; and the substituted
+/// ticks' bits, [`SUBSTITUTED_WINDOW_TICKS`] / 8. 25.
+pub const STATE_FIXED_BYTES_MAX: usize = 1 + 13 + 1 + 4 + 1 + 1 + SUBSTITUTED_WINDOW_TICKS / 8;
 
 /// The bytes of a fragment before its piece: the kind, the message's sequence, the
 /// fragment's index and the message's fragment count.
@@ -550,15 +576,19 @@ pub const MAX_EXPANDED_MESSAGE_BYTES: usize = 16 << 20;
 /// statement of a claim.
 pub const MAX_ENTITIES_PER_CLIENT: usize = 4096;
 
-/// The most substituted input ticks one state datagram names; older ones the server
-/// still owes travel in later datagrams.
-pub const MAX_SUBSTITUTED_TICKS: usize = 16;
-
-/// The most substituted input ticks a server keeps for one client until a state datagram
-/// that named them is acknowledged. A client further behind than this is told of the
-/// newest alone, and what it loses is a re-simulation: the state it is sent corrects it
-/// all the same.
-pub const MAX_SUBSTITUTED_OWED: usize = 256;
+/// How many ticks back from its own a state datagram names an input tick as substituted,
+/// a bit each, and so for how long a server owes a client one: a tick is named in every
+/// state datagram whose tick is at or after it and less than this after it, until one
+/// that named it is acknowledged, and in none later. Every tick owed is in every datagram,
+/// so none is first told after a datagram that could have named it. The number is what a
+/// prediction ring can take: the tick before one named 31 ticks late is 32 ticks before
+/// the datagram's, which a ring of sixty slots, the deepest, holds for a client whose
+/// newest tick is up to 27 past the datagram's. An older tick told would cost the client
+/// a resync. Untold it rolls nothing back, and the rows the client is sent correct what a
+/// row states of what its substitute changed. They do not correct a claim, or a move
+/// between regions, that the client predicted from its own sample of the tick: no row
+/// states either (`crates/net-api/README.md`, "The staged frame").
+pub const SUBSTITUTED_WINDOW_TICKS: usize = 32;
 
 /// The most bytes of messages a sender keeps queued and not reported delivered, counted
 /// at [`FRAGMENT_PAYLOAD_BYTES`] a fragment: 4 MiB, twice what may be in flight. A sender
@@ -592,7 +622,8 @@ pub const INITIAL_ROUND_TRIP_MILLIS: u64 = 250;
 pub const MAX_ROUND_TRIP_MILLIS: u64 = 1000;
 
 const _: () = {
-    assert!(STATE_FIXED_BYTES_MAX == 86);
+    assert!(STATE_FIXED_BYTES_MAX == 25);
+    assert!(SUBSTITUTED_WINDOW_TICKS == 32);
     assert!(MAX_MESSAGE_BYTES == 1_221_632);
     assert!(RECEIPT_BYTES_MAX == 384);
     assert!(RECEIPT_BYTES_MAX <= MAX_DATAGRAM_BYTES);

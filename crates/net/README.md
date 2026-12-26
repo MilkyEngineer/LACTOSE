@@ -10,9 +10,9 @@ UDP, loopback and impaired transports (MILKMAN; log target `milkman`).
 | Determinism boundary | outside; no `#[system]`, no `impl StagedState`, nothing a world registers |
 | Unsafe | none, `#![forbid(unsafe_code)]` |
 
-**Status: `transport`, `random` and `thread` are built; the rest is facade.** Every
-signature is final. The bodies of `server`, `client`, `pack`, `receive`, `channel`, `input`,
-`clock` and `wire` are `todo!()` until their lanes build them ("Who builds what"), so a
+**Status: `transport`, `random`, `thread`, `wire` and `channel` are built; the rest is
+facade.** Every signature is final. The bodies of `server`, `client`, `pack`, `receive`,
+`input` and `clock` are `todo!()` until their lanes build them ("Who builds what"), so a
 `NetworkThread` over a real network half panics at its first pump. Every sentence under
 "Behaviour the signatures cannot express" is one a dependent crate may rely on and the
 implementation must meet. Architecture sections 5.1, 9, 11 and 14 are the design, and
@@ -41,7 +41,7 @@ to list.
 | `channel` | `ChannelSender`, `ChannelReceiver`, `Direction`, `ChannelCounters` | The reliable ordered channel, one direction at a time |
 | `input` | `InputSender`, `InputQueue`, `TakenInput` | The client's sender of samples and the server's queue for one connection |
 | `clock` | `ClockEstimator`, `ClockConfig`, `ClockSample` | The client's clock estimator |
-| `wire` | `WireSchema`, `WireForm`, `TransformForm`, `PhaseForm`; `StateDatagram`, `InputDatagram`, `Fragment`, `Receipt`, `ReceiptEntry`, `FullFrame`, `ServerMessage`, `ClientMessage`, `FromServer`, `FromClient`, `WireSpawn`, `WireRow`, `WireComponent`, `WireValue`; `parse_from_client`, `encode_input`, `encode_fragment`, `encode_receipt`, `encode_end`, `encode_relevance`, `compress`, `expand` | Every datagram and message as a value, with its encoder and its parser |
+| `wire` | `WireSchema`, `WireForm`, `TransformForm`, `PhaseForm`; `StateDatagram`, `InputDatagram`, `Fragment`, `Receipt`, `ReceiptEntry`, `FullFrame`, `ServerMessage`, `ClientMessage`, `FromServer`, `FromClient`, `WireSpawn`, `WireRow`, `WireComponent`, `WireValue`; `parse_from_client`, `encode_input`, `encode_fragment`, `encode_receipt`, `encode_end`, `encode_relevance`; `Compressor`, `expand` | Every datagram and message as a value, with its encoder and its parser |
 | `transport` | `UdpServer`, `UdpClient`, `UdpServerConfig`, `UdpCounters`, `UdpPacket`, `UdpRefusal`; `LoopbackServer`, `LoopbackDialer`, `LoopbackClient`, `LoopbackConfig`; `Impaired<T>`, `ImpairedConfig`, `Impairment`; `Wait` | The three transports |
 | `random` | `Entropy`, `SystemEntropy`, `SeededEntropy`, `player_key` | The source of randomness, a parameter of both ends |
 
@@ -53,7 +53,7 @@ changeable item is the private trait behind `NetworkHalf`.
 | Lane | Builds |
 |---|---|
 | `net-transport` (built) | `transport`, `random`, `thread` |
-| `net-wire` | `wire`, `channel` |
+| `net-wire` (built) | `wire`, `channel` |
 | `net-pack` | `pack`; `server::{server, PackerTask}`; `ServerNetwork::pump` but for inputs; `ServerSession` but for `inputs` |
 | `net-client` | `receive`; `client::client`; `ClientNetwork::pump` but for inputs and the clock; `ClientSession` but for `input` and `clock` |
 | `net-input` | `input`, `clock`; `ServerSession::inputs` and the network half's hand-over of input datagrams; `ClientSession::{input, clock}` and the network half's sends of input and its observations |
@@ -63,7 +63,7 @@ changeable item is the private trait behind `NetworkHalf`.
 | Consumer | Needs | Given by |
 |---|---|---|
 | `net-transport` | The suite run over each transport; the handshake's parser reached with no socket; a server that keeps and sends nothing before the cookie returns, read from counters; the thread over each half | `Link` implemented for the three, each dialling many clients and saying what it keeps of what is sent (`tests/transports.rs`); `UdpPacket::{parse, encode}` with `UdpRefusal`; `UdpCounters`; `NetworkThread::{spawn, stop}` |
-| `net-wire` | Every type's round trip; two entries the mutation harness feeds; compression apart from parsing, so "refused before it is expanded" and "a server expands nothing" are testable; the channel with no transport and no round trip given, drained at one instant | `WireSchema::{encode_state, encode_message, parse_from_server, parse_message}`, `parse_from_client`, `compress`, `expand`; `ChannelSender::{next, receipt, round_trip, stalled}`, `ChannelReceiver` (sketch 2) |
+| `net-wire` | Every type's round trip; two entries the mutation harness feeds; compression apart from parsing, so "refused before it is expanded" and "a server expands nothing" are testable; the channel with no transport and no round trip given, drained at one instant | `WireSchema::{encode_state, encode_message, parse_from_server, parse_message}`, `parse_from_client`, `Compressor`, `expand`; `ChannelSender::{next, receipt, round_trip, stalled}`, `ChannelReceiver` (sketch 2) |
 | `net-pack` | The models of `crates/net-host/tests` ported over the real packer with no thread and no socket; an interest read by a proof; who holds a place and who waits for one, in order | `Packer::{handle, pack, interest, joining, waiting, counters}` |
 | `net-client` | The receiver against a model packer's values; a buffer filled until the connection ends; the epoch a datagram must carry | `Receiver::{message, state, take, request_full, epoch, counters}`; `client` |
 | `net-input` | A sample to the tick it names or substituted, never twice; row 97's measurements of the estimator with instants of the test's choosing | `InputSender`, `InputQueue`, `ClockEstimator` |
@@ -404,14 +404,37 @@ test that needs datagrams to wait unread sends fewer than these.
 - A parser never panics, in any profile; never reads outside the slice it was given;
   allocates nothing for a count before it has checked the count against the bytes that
   remain; and changes nothing but its result.
+- A value is checked by one set of functions on both sides, so what a parser returns needs
+  no second look for what `lactose_net_host::wire` calls a parse error: a component's bytes
+  are a value of its type, a spawn's transform is exact if its flag says claimed and
+  quantised if it does not, a statement's keys are transient components that are not
+  replicated, every list is in its order. What only a mirror knows (that a handle is held,
+  that a spawn's is free, that a row's transform is in the form its entity's claim asks for)
+  is the receiver's to check.
+- `WireSchema::state_len` and `encode_state` each walk and check the whole datagram. A packer
+  that fills one entry by entry sums what its entries take, by the text's forms, and calls
+  neither per entry.
 - `WireSchema` is the only thing a parser of a server's datagrams needs beside the bytes:
   the registry's replicated components with their lengths, and the form. Both ends build
   it from the same registration and put `WireSchema::protocol` in their handshake, so two
   builds that disagree on a length, a key or the form refuse each other before a datagram
   above the transport is parsed.
-- Only a server compresses and only a client expands. `compress` gives the same bytes on
-  every target for the same message. `expand` reads the frame's stated size before it
-  expands anything.
+- Only a server compresses and only a client expands: a server that is sent a frame parses
+  it as the message it is not, and expands nothing. A `Compressor` is one zstd context, kept
+  from message to message; it gives the same bytes on every target for the same message,
+  whatever it compressed before. `expand` believes nothing: a frame that states no size, or
+  more than `MAX_EXPANDED_MESSAGE_BYTES`, is refused before it is given a byte of room, and
+  any other is expanded into exactly the room it states, where one that lied ends.
+- The packer owns the one `Compressor` of a server, so messages are compressed on the thread
+  that calls `PackerTask::run`, a background job of the server and never its tick: a
+  server's tick is held to 16 ms, a joining player's among the others, and builds no
+  message. A message of 230,000 bytes costs that thread 0.09 ms to compress, and the full
+  frame of `walkers`, 529,139 bytes of sixteen regions and 274 entities with every value
+  exact, 0.25 ms after 0.10 ms to encode it; it leaves as 27,242 bytes, 23 fragments. The
+  client expands it in 0.07 ms and parses it in 0.27 ms. A state datagram of 1,155 bytes and
+  17 rows parses in 0.8 µs. Medians over the state at tick 600, release, on the Apple M1 at
+  a load average of 3.9, each a loop over one warm input; steering and no gate. The 99th
+  percentiles are at most a quarter above, and the first of a cold context was not read.
 - A quantised position is relative to the origin of the region the receiver's mirror has
   the entity in once the datagram's own spawns and moves are counted, from
   `WireForm::origins`; a row carries no region, and a region the map lacks has the origin
@@ -440,13 +463,23 @@ test that needs datagrams to wait unread sends fewer than these.
   twice; and a fragment the link lost is measured at least a resend delay too long, so under
   loss the estimate stands above the link's round trip, by no more than the cap allows. A
   round trip above the cap reads short: up to a second and a half the delay still covers it,
-  and above that each fragment is written twice for as long as the link stays so. It writes a
-  fragment again only when a round trip and a half and one `RECEIPT_INTERVAL_MILLIS` have
-  passed with no receipt covering it: never at the instant it wrote it, so a caller that
+  and above that each fragment is written twice or more, once more for each resend delay in
+  the round trip, for as long as the link stays so. It writes a fragment again only when a
+  round trip and a half and one `RECEIPT_INTERVAL_MILLIS` have passed with no receipt
+  covering it: never at the instant it wrote it, so a caller that
   drains `next` at one instant ends, and never before the receipt that would have covered it
   could arrive. Nobody gives a sender a transport's estimate, which a loopback reports as zero
   and an impaired link does not report. The packer gives a connection's sender the instant
   each receipt arrived (`PackerInput::Receipt::at`, read by the network half's pass).
+- A receipt is owed after a fragment, a duplicate too, and after a message is handed on
+  (`ChannelReceiver::owes_receipt`). A half that left a message untaken for want of room, and
+  takes it later, owes the receipt that says so though no fragment came since; one that
+  takes first and sends its receipt after, in one pass, sends one for both.
+- A message covered whole that no receipt passes is asked after: its last fragment goes
+  again once `IDLE_RECEIPT_MILLIS` and the resend delay have passed, and counts as `resent`.
+  It is what mends a connection whose last receipt was lost.
+- `ChannelSender::due(now)` names the instant `next` will first write at, and so how long an
+  owner with nothing else to do may wait.
 - A network half sends the receipt it owes at its first pass at least
   `RECEIPT_INTERVAL_MILLIS` after the last it sent, and one when it has sent its peer no
   datagram for `IDLE_RECEIPT_MILLIS`.
@@ -459,9 +492,9 @@ test that needs datagrams to wait unread sends fewer than these.
   connection has fewer than `MAX_QUEUED_DATAGRAMS_PER_CONNECTION` entries waiting in the
   packer's mailbox; a message that is not taken is not reported and is lost by nobody.
 - A channel that stands still ends its connection with `Protocol`, from either side: a
-  receiver that holds part of a message and is sent no fragment it lacked for
-  `PARTIAL_MESSAGE_SECONDS` (`ChannelReceiver::expired`), and a sender with a message
-  begun that no receipt advances for `UNREPORTED_STALL_SECONDS`
+  receiver that holds part of a message, or a message behind one it holds nothing of, and
+  is sent no fragment it lacked for `PARTIAL_MESSAGE_SECONDS`
+  (`ChannelReceiver::expired`), and a sender with a message begun that no receipt advances for `UNREPORTED_STALL_SECONDS`
   (`ChannelSender::stalled`). Neither limits how long a message may take: the largest
   takes about seventeen seconds at sixty fragments a second and ends nothing.
 
@@ -480,9 +513,21 @@ test that needs datagrams to wait unread sends fewer than these.
   starts empty when it is admitted, also when it takes a held seat: nothing of the old
   connection's samples is applied for the new one.
 - Samples of a connection that is not admitted are dropped.
-- The client is told of a substituted tick in the state datagrams' `substituted` list
-  until a datagram that named it is acknowledged; the server keeps the newest
-  `MAX_SUBSTITUTED_OWED`.
+- The client is told of a substituted tick in the state datagrams' `substituted` field, by
+  a bit counted back from the datagram's tick: in every state datagram whose tick is at or
+  after it and less than `SUBSTITUTED_WINDOW_TICKS` after it, until one that named it is
+  acknowledged, and in none later. The packer knows a tick from `PackerInput::Applied`,
+  which reaches it before the gather of that tick, and names every tick it owes in every
+  datagram, whatever the budget: the field is four bytes of `STATE_FIXED_BYTES_MAX`. A
+  tick 32 ticks old is dropped and never named, since a prediction ring could not take it
+  and would answer with a resync. No datagram of those ticks was acknowledged, so the
+  client staged one that named it, and was told, or staged none in that time. Nothing is
+  rolled back for a tick never told, and the rows the client is sent correct what a row
+  states. A claim, or a region an entity was moved to, that the prediction world made
+  from its own sample of that tick is stated by no row and stands
+  (`crates/net-api/README.md`, "The staged frame"). The packer asks for no full frame for
+  a tick it drops: it cannot tell a client that was never told from one whose
+  acknowledgement did not return.
 - A sample counts as lost when its tick is taken and the queue holds none for it. The
   jitter window is the client's: `ClockConfig::target_margin` ticks, which the estimator
   holds the server's reported margin to.
@@ -795,6 +840,16 @@ buffer", which `crates/net-host/tests` runs a model of. What this crate adds:
   handle rules. One of another epoch was packed for the handles of the frame before or of
   one still on its way: it is dropped whole and counted `other_epoch`. Only a staged
   datagram is acknowledged.
+- A substituted tick that a staged datagram names is put in `StagedFrame::substituted` if
+  it is after the tick of the state datagram staged before this one, or was put in that
+  one's frame. The first state datagram staged after a full frame has none before it:
+  every tick it names is put in, and `lactose-predict` skips those at or before its
+  restart, the tick at which it popped the full frame. Any other tick is first told late,
+  which `crates/net-api/README.md` forbids ("The staged frame") and a packer that keeps its
+  rule never sends: it is left out of the frame and counted `late_substituted`, and the datagram
+  is staged and acknowledged as without it, so the tick is one the client was never told.
+  The receiver keeps the tick of the last state datagram staged and the bits of its frame
+  for this, and a datagram that is not staged changes neither.
 - A spawn is staged under its `NetId` with its origin, and the handle mirror holds the
   entity under `WireSpawn::key`: the origin if it has one, which its rows, moves and
   tombstones are then staged under.
@@ -824,7 +879,7 @@ buffer", which `crates/net-host/tests` runs a model of. What this crate adds:
 | A full frame that does not fit a message | the packer | Cut again with its farthest region left out, at most `MAX_FULL_FRAME_RECUTS` times, the last of the player's own region alone; the connection stays |
 | More than `MAX_FRAMES_UNREAD` frames wait for the session | the client's network half | The frames are dropped and counted, nothing more is staged, and a resync is asked for at the first pass after the session's next `poll` |
 | A place in the join budget held for `UNREPORTED_STALL_SECONDS` and three times its frame's sending time from the frame's queueing | the packer | The place is given back and counted; the connection stays, and the rest of its frame leaves at its send rate |
-| A fragment the channel refuses; a receiver sent no fragment it lacked for `PARTIAL_MESSAGE_SECONDS`; a sender no receipt advances for `UNREPORTED_STALL_SECONDS`; a message that does not expand or parse; a receipt whose `next` is past the sequence after the last message begun, or with an entry for a message not begun or of another fragment count; a sender past `MAX_UNREPORTED_BYTES` | either end | The end sends `EndReason::Protocol` `CLOSE_REPEATS` times, calls `disconnect` and reports `Ended::Local(Protocol)` |
+| A fragment the channel refuses; a receiver that holds part of a message, or a message behind one it holds nothing of, and is sent no fragment it lacked for `PARTIAL_MESSAGE_SECONDS`; a sender no receipt advances for `UNREPORTED_STALL_SECONDS`; a message that does not expand or parse; a receipt whose `next` is past the sequence after the last message begun or past a message not sent whole, or with an entry for a message not begun, of another fragment count or that states a fragment not sent; a sender past `MAX_UNREPORTED_BYTES` | either end | The end sends `EndReason::Protocol` `CLOSE_REPEATS` times, calls `disconnect` and reports `Ended::Local(Protocol)` |
 | A spawn with no slot | the client | The same |
 | A full frame of the player's own region alone that does not fit a message; a place in the join budget whose frame was not queued within `UNREPORTED_STALL_SECONDS` | the packer | The same, with `EndReason::JoinEnded` |
 | `ServerSession::end`; `admit` of a player another connection holds; `shutdown`; `ClientSession::leave` | the caller | The same, with the reason given, `SeatTaken`, `Left`, `Left` |
@@ -872,15 +927,23 @@ ignored.
 - A bound on what a flood costs the network thread: a pump under one reads its bound of
   datagrams and is followed by the next at once. What it answers is bounded, 32 hellos a
   poll (`MAX_HELLOS_PER_POLL`).
-- What the mutation harness cannot see of a parser that may allocate: the size of a room
-  that is freed before the parse returns, and a room that grows in place, which
-  `lactose_core::TagStats` does not count. The transport's parser allocates nothing, which
-  the harness holds whole; `net-wire`, whose parsers allocate, owes the count of bytes in
-  `lactose-core` or a proof beside the harness.
+- What the mutation harness cannot see: the memory zstd's own code takes to expand a frame,
+  which its C allocator gives and no `TaggedAlloc` counts. It is one fixed context for each
+  frame, freed with it, since the frame is expanded into room of this crate's; what a frame
+  may ask of that room is counted.
 
 ## Proof
 
-What is built is proved. Of `net-transport`'s part:
+What is built is proved. Of `net-wire`'s part, and the harness that `net-transport` began:
+
+| Where | What |
+|---|---|
+| `tests/wire.rs` | Every datagram and message out and back, drawn from a seed and at each field's bounds; the least size of each entry; what the encoder and the parser refuse, by the text's rules; one byte changed anywhere in a datagram, refused or another value's encoding; the substituted ticks over the wrap; the form and the hash that covers it. Each kind of datagram, the transport's among them, and each message in bytes written by hand from the text, every field another value: what a second build of the wire is held to. And a state datagram and a message that go out and back are read by a second reader as well, written from the text alone (`tests/common/reader.rs`). |
+| `tests/frames.rs` | The compressed bytes, pinned, on a context that has compressed other messages; the caps of both ways; a frame that lies about its size, states none, carries a checksum or a dictionary's ID, zero among them, or is not one frame. |
+| `tests/channel.rs` | In order, whole and once over loss, duplication and reordering, both ways and across the wrap of the numbers. The resend clock over the links of `crates/net-host/tests/channel.rs`'s model: each fragment once where nothing is lost, at most a tenth again over a link slower than the first delay, one that slows down and one that recovers. Each cap at both ends. A duplicate with other bytes, which changes nothing. A receipt for what was never sent, a receipt that was lost, a message taken late, one that is taken and so starts the stall's count over, an instant that goes backward, a peer that falls silent. One message over a socket. |
+| `tests/hostile.rs` | The mutation harness, `attack`, which counts the bytes each parse asks for, freed or not (`TagStats::total_bytes`), in the test profile and in release: 400,000 changed inputs a parser from a seed, and in the nightly workflow a hundred times as many (`LACTOSE_HOSTILE_DATAGRAMS`) from a seed that is the run's number (`LACTOSE_HOSTILE_SEED`, printed on a failure), after every line of `tests/hostile_corpus.txt`, which holds each input a parser ever failed on, and after each valid input that one bit parts from a refusal which changes at random do not reach. One call for each parser: `UdpPacket::parse`, `parse_from_server`, `parse_from_client`, `parse_message`, `ClientMessage::parse`, `expand`. None panics; none asks for more than eleven bytes for each it was given and 128 for the substituted ticks, and `expand` for more than a message's cap; what one accepts encodes to the same bytes; and the second reader accepts the same datagrams above the transport, and the same messages, as the same values. The channel's two ends, beside models of what each holds, under fragments and receipts wrong in one field. |
+
+Of `net-transport`'s part:
 
 | Where | What |
 |---|---|
@@ -890,7 +953,6 @@ What is built is proved. Of `net-transport`'s part:
 | `src/transport/packet.rs` | No packet prints a nonce, a cookie, a token, a credential or a payload. |
 | `src/transport/loopback.rs` | An end that is dropped, heard by a peer that is connected, that waits and that dials after; a full server's seat left to the next dial; the order of one poll. |
 | `src/transport/impaired.rs` | Over a transport of the test's: the wait cut to what is held, no round trip, a loss that moves no delay, the order of one poll, a held end beside a new connection. |
-| `tests/hostile.rs` | The mutation harness, `attack`, which counts each parse's allocations, over `UdpPacket::parse`, in the test profile and in release. The parsers of `wire` join it: one call each. |
 | `src/transport/socket.rs` | What a wait of a millisecond lasts, printed; a datagram that ends one; the bound of a drain and the wait behind it; what a failed send is. |
 | `src/thread/tests.rs` | The loop, over a half of the tests' own with a mailbox and a transport as the real ones have: a pump held open while a leave and a `stop` run, with the reason heard at the peer, over the loopback and over UDP; a flooded socket; the handle dropped against a running pump; a half that closes by itself; a panic; what the flag alone publishes, by `stop` and by drop; the thread's class; how long it waits. |
 
@@ -917,11 +979,6 @@ in `crates/net-host/tests`, with the rules of this file's two fix rounds among t
 (`tests/full_frames.rs`, `tests/channel.rs`); each lane above owes the proofs the plan's
 table names for it, over what it builds, and these beside them:
 
-- `net-wire`: the channel's sender over a link slower than its first delay, over one that
-  slows down and over one that recovers, each sent at most a tenth more than once, as
-  `crates/net-host/tests/channel.rs` models; a receipt's instant before the `now` that
-  follows it. Its tests over a socket drain at most 32 full datagrams for one peer before that
-  peer polls ("What waits in a socket").
 - `net-client`: frames dropped unread asking once the session reads again and not
   before, with a gather's frame in between; no frame for a window held ten minutes and
   one when it is let go.

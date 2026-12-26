@@ -10,13 +10,20 @@
 //! (`ServerNetwork`, `ClientNetwork`). The values are pure: a quantised transform is parsed
 //! to its integers, and the origin it is relative to is the receiver's to add.
 
-use std::collections::BTreeMap;
+mod bytes;
+mod datagrams;
+mod frames;
+mod messages;
+mod state;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::Arc;
 
-use lactose_core::{ComponentKey, NetId, PredictionKey, Result, StableKey, Tick};
+use lactose_core::{ComponentKey, NetId, PredictionKey, Result, StableKey, Tick, xxh64};
 use lactose_ecs::RegionId;
 use lactose_input::PlayerInput;
-use lactose_math::Vec3;
+use lactose_math::{Quat, Vec3};
 use lactose_net_api::{RegionChange, RegionRelevance, Tombstone};
 use lactose_net_host::handshake::ProtocolHash;
 use lactose_net_host::message::{
@@ -24,8 +31,13 @@ use lactose_net_host::message::{
 };
 use lactose_net_host::packet::{EntityHandle, TickHeader};
 use lactose_net_host::{QuantisedPosition, QuantisedRotation};
-use lactose_reflect::Registry;
+use lactose_reflect::{FieldInfo, FieldKind, Persistence, Registry, TypeInfo, TypeRole};
 use lactose_sim::{AssetFailureEvent, TimeScale};
+
+use bytes::{append, invalid};
+
+pub(crate) use datagrams::check_fragment;
+pub use frames::{Compressor, expand};
 
 /// Where the transform lies in the one component that holds it: what the packer quantises
 /// for an entity the receiving player has not claimed, and what the receiver hands the
@@ -67,27 +79,45 @@ pub struct WireForm {
     pub origins: BTreeMap<RegionId, Vec3>,
 }
 
-/// The registry's replicated components as the wire needs them, with the form: each
-/// component's length, which the wire does not carry, and which one holds the transform.
-/// Immutable once built, and shared by `Arc` between the halves of an end.
+/// The registry's components as the wire needs them, with the form: each replicated one's
+/// length, which the wire does not carry, and what its bytes may hold; which one holds the
+/// transform; and which ones a statement may name. Immutable once built, and shared by
+/// `Arc` between the halves of an end.
 #[derive(Clone, Debug)]
 pub struct WireSchema {
     form: WireForm,
+    protocol: ProtocolHash,
+    replicated: BTreeMap<ComponentKey, &'static TypeInfo>,
+    /// Transient and not replicated.
+    transient: BTreeSet<ComponentKey>,
 }
 
 impl WireSchema {
     /// The schema of `registry` under `form`. Fails with `InvalidData` if a component the
     /// form names is not registered as replicated, or if a field it places does not lie
-    /// inside that component, overlaps another the form places, or is not aligned as the
-    /// field's type is.
+    /// inside that component, overlaps another the form places, is not aligned as the
+    /// field's type is, or, for the transform, covers a byte that is not a number's: a
+    /// quantised value is written over those bytes, and any bits are a value of a number.
     pub fn new(registry: &Registry, form: WireForm) -> Result<Self> {
-        todo!()
+        let components = || registry.iter().filter(|info| info.role() == TypeRole::Component);
+        let replicated: BTreeMap<_, _> = components()
+            .filter(|info| info.tracking().replicated)
+            .map(|info| (info.key(), info))
+            .collect();
+        let transient = components()
+            .filter(|info| !info.tracking().replicated)
+            .filter(|info| info.persistence() == Persistence::Transient)
+            .map(TypeInfo::key)
+            .collect();
+        check_form(&form, &replicated)?;
+        let protocol = protocol(registry, &form);
+        Ok(Self { form, protocol, replicated, transient })
     }
 
     /// The form it was built with.
     #[must_use]
     pub fn form(&self) -> &WireForm {
-        todo!()
+        &self.form
     }
 
     /// What both ends put in `Handshake::protocol`: `ProtocolHash::of` the registry, with
@@ -96,58 +126,146 @@ impl WireSchema {
     /// cooked data, which the handshake's `CookedDataHash` covers.
     #[must_use]
     pub fn protocol(&self) -> ProtocolHash {
-        todo!()
+        self.protocol
     }
 
     /// The length of `component`'s bytes as the registry lays them out, or `None` for a
     /// key the registry lacks or holds as unreplicated.
     #[must_use]
     pub fn size_of(&self, component: ComponentKey) -> Option<usize> {
-        todo!()
+        self.replicated.get(&component).map(|info| info.layout().size())
     }
 
-    /// How many bytes `encode_state` writes for `datagram`: what a packer fills a
-    /// datagram against. Fails as `encode_state` does.
+    fn replicated(&self, component: ComponentKey) -> Result<&'static TypeInfo> {
+        self.replicated
+            .get(&component)
+            .copied()
+            .ok_or_else(|| invalid("a component that is not registered as replicated"))
+    }
+
+    /// How many bytes `encode_state` writes for `datagram`. Fails as `encode_state` does.
+    /// It walks and checks the datagram whole, as the encoder does, so a packer that asks
+    /// after each entry it adds pays for every entry before it again.
     pub fn state_len(&self, datagram: &StateDatagram) -> Result<usize> {
-        todo!()
+        self.measure_state(datagram)
     }
 
     /// Appends the state datagram's bytes to `out`, beginning with its kind. Fails with
     /// `InvalidData`, leaving `out` as it was, for a value the text does not allow: a
-    /// component whose bytes are not its registered length, a quantised value for a
-    /// component that is not the transform's, more substituted ticks than the cap, a list
-    /// longer than its count's type, a list out of the one order the text gives it or
-    /// with an entry twice, two spawns of one `NetId` or one origin, a `NetId` of zero, a
+    /// component that is not replicated or whose bytes are no value of its type, a
+    /// quantised value for a component that is not the transform's, a statement of a
+    /// component that is replicated or not transient, a substituted tick after the header's
+    /// tick or `SUBSTITUTED_WINDOW_TICKS` or more before it, substituted ticks that do not
+    /// ascend, a list longer than its count's type, a list out of the one order the text
+    /// gives it or with an entry twice, two spawns of one `NetId` or one origin, an empty handle, a
     /// placeholder key, or more than `MAX_DATAGRAM_BYTES` in all.
     pub fn encode_state(&self, datagram: &StateDatagram, out: &mut Vec<u8>) -> Result<()> {
-        todo!()
+        self.append_state(datagram, out)
     }
 
     /// Parses one datagram a client received.
     pub fn parse_from_server<'a>(&self, bytes: &'a [u8]) -> Result<FromServer<'a>> {
-        todo!()
+        datagrams::read_from_server(self, bytes)
     }
 
     /// Appends the message's bytes to `out`, beginning with its kind, not compressed.
     /// Fails with `InvalidData`, leaving `out` as it was, for a value the text does not
-    /// allow, a full frame of more spawns than `MAX_ENTITIES_PER_CLIENT` among them.
+    /// allow: what [`encode_state`](Self::encode_state) refuses of a spawn or a statement
+    /// and [`encode_relevance`] of a relevance, a full frame of more spawns than
+    /// `MAX_ENTITIES_PER_CLIENT`, and a relevance whose region or stamp is not the one its
+    /// message states, which travels once.
     pub fn encode_message(&self, message: &ServerMessage, out: &mut Vec<u8>) -> Result<()> {
-        todo!()
+        self.append_message(message, out)
     }
 
     /// Parses one message a client was handed by its channel, already expanded.
     pub fn parse_message(&self, bytes: &[u8]) -> Result<ServerMessage> {
-        todo!()
+        self.read_message(bytes)
     }
+}
+
+/// What [`WireSchema::new`] asks of a form.
+fn check_form(
+    form: &WireForm,
+    replicated: &BTreeMap<ComponentKey, &'static TypeInfo>,
+) -> Result<()> {
+    /// A field of type `T` at `offset`: its component, its bytes and its alignment.
+    fn place<T>(component: ComponentKey, offset: u16) -> (ComponentKey, Range<usize>, usize) {
+        let start = usize::from(offset);
+        (component, start..start + size_of::<T>(), align_of::<T>())
+    }
+    let mut placed = Vec::new();
+    if let Some(transform) = form.transform {
+        placed.push(place::<Vec3>(transform.component, transform.translation));
+        placed.push(place::<Quat>(transform.component, transform.rotation));
+    }
+    let numbers = placed.len();
+    if let Some(phase) = form.phase {
+        placed.push(place::<u32>(phase.component, phase.of));
+        placed.push(place::<u32>(phase.component, phase.phase));
+    }
+    for (i, (component, bytes, align)) in placed.iter().enumerate() {
+        let info = replicated
+            .get(component)
+            .ok_or_else(|| invalid("the form names a component that is not replicated"))?;
+        if bytes.end > info.layout().size() || !bytes.start.is_multiple_of(*align) {
+            return Err(invalid("the form places a field where its component has no room"));
+        }
+        let overlaps = |(other, theirs, _): &(ComponentKey, Range<usize>, usize)| {
+            other == component && bytes.start < theirs.end && theirs.start < bytes.end
+        };
+        if placed[..i].iter().any(overlaps) {
+            return Err(invalid("the form places two fields over each other"));
+        }
+        if i < numbers && !holds_numbers(info.layout().fields(), 0, bytes) {
+            return Err(invalid("the form places the transform over what is not a number"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether each of `fields`, which begin at `base`, is made of scalars where it touches
+/// `bytes`.
+fn holds_numbers(fields: &[FieldInfo], base: usize, bytes: &Range<usize>) -> bool {
+    fields.iter().all(|field| {
+        let from = base + field.offset();
+        let outside = from + field.size() <= bytes.start || bytes.end <= from;
+        outside
+            || match field.kind() {
+                FieldKind::Scalar { .. } | FieldKind::Float => true,
+                FieldKind::Struct(info) => holds_numbers(info.fields(), from, bytes),
+                FieldKind::Array { element, .. } => {
+                    matches!(element, FieldKind::Scalar { .. } | FieldKind::Float)
+                }
+                _ => false,
+            }
+    })
+}
+
+/// `ProtocolHash::of` and the form, each part after a byte for whether it is there.
+fn protocol(registry: &Registry, form: &WireForm) -> ProtocolHash {
+    let mut bytes = ProtocolHash::of(registry).0.to_le_bytes().to_vec();
+    let transform = form.transform.map(|at| (at.component, at.translation, at.rotation));
+    let phase = form.phase.map(|at| (at.component, at.of, at.phase));
+    for part in [transform, phase] {
+        bytes.push(u8::from(part.is_some()));
+        if let Some((component, first, second)) = part {
+            bytes.extend_from_slice(&component.0.to_le_bytes());
+            bytes.extend_from_slice(&first.to_le_bytes());
+            bytes.extend_from_slice(&second.to_le_bytes());
+        }
+    }
+    ProtocolHash(xxh64(&bytes, 0))
 }
 
 /// Appends a relevance's bytes to `out`, exactly as [`WireSchema::encode_message`] writes
 /// them inside a region's change and a full frame, so that a packer encodes a document
 /// once for every client it was cut for. Fails with `InvalidData`, leaving `out` as it
-/// was, for an `OverlayPayload::Digest`, which no lane of milestone 4 sends, and for a
-/// list longer than its count's type.
+/// was, for an `OverlayPayload::Digest`, which no lane of milestone 4 sends, for a region
+/// in mode `Replicated`, which is a client's word for it, for resources not in ascending
+/// key order, and for a list longer than its count's type.
 pub fn encode_relevance(relevance: &RegionRelevance, out: &mut Vec<u8>) -> Result<()> {
-    todo!()
+    append(out, |out| messages::write_relevance(relevance, out))
 }
 
 /// A component's value on the wire.
@@ -205,7 +323,7 @@ impl WireSpawn {
     /// not.
     #[must_use]
     pub fn key(&self) -> StableKey {
-        todo!()
+        self.origin.map_or(StableKey::Net(self.net), StableKey::Predicted)
     }
 }
 
@@ -240,7 +358,10 @@ pub struct StateDatagram {
     /// Milliseconds from the arrival of the input datagram the header acknowledges to the
     /// instant the packer built this one, saturating.
     pub held: u8,
-    /// The input ticks substituted and not yet acknowledged, ascending.
+    /// The input ticks substituted and not yet acknowledged, ascending by the wrapping
+    /// comparison, none twice: each at or before the header's tick and less than
+    /// `SUBSTITUTED_WINDOW_TICKS` before it. The wire holds them as bits counted back from
+    /// that tick.
     pub substituted: Vec<Tick>,
     /// Section 1.
     pub spawns: Vec<WireSpawn>,
@@ -374,12 +495,12 @@ pub enum ClientMessage {
 impl ClientMessage {
     /// Appends the message's bytes to `out`, beginning with its kind.
     pub fn encode(&self, out: &mut Vec<u8>) {
-        todo!()
+        messages::write_client_message(self, out);
     }
 
     /// Parses one message a server was handed by its channel.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        todo!()
+        messages::read_client_message(bytes)
     }
 }
 
@@ -413,14 +534,14 @@ pub enum FromClient<'a> {
 /// one, a receipt entry whose count is over `MAX_FRAGMENTS_PER_MESSAGE` and an invalid
 /// sample are among what it refuses.
 pub fn parse_from_client(bytes: &[u8]) -> Result<FromClient<'_>> {
-    todo!()
+    datagrams::read_from_client(bytes)
 }
 
 /// Appends the input datagram's bytes to `out`, beginning with its kind. Fails with
 /// `InvalidData`, leaving `out` as it was, for no sample or more than
-/// `REDUNDANT_SAMPLES`.
+/// `REDUNDANT_SAMPLES`, and for a sample `PlayerInput::validate` refuses.
 pub fn encode_input(datagram: &InputDatagram, out: &mut Vec<u8>) -> Result<()> {
-    todo!()
+    datagrams::write_input(datagram, out)
 }
 
 /// Appends the fragment's bytes to `out`, beginning with its kind. Fails with
@@ -429,7 +550,7 @@ pub fn encode_input(datagram: &InputDatagram, out: &mut Vec<u8>) -> Result<()> {
 /// `FRAGMENT_PAYLOAD_BYTES`, and a piece that is not the last and is not exactly
 /// `FRAGMENT_PAYLOAD_BYTES`.
 pub fn encode_fragment(fragment: &Fragment<'_>, out: &mut Vec<u8>) -> Result<()> {
-    todo!()
+    datagrams::write_fragment(fragment, out)
 }
 
 /// Appends the receipt's bytes to `out`, beginning with its kind: at most
@@ -437,30 +558,14 @@ pub fn encode_fragment(fragment: &Fragment<'_>, out: &mut Vec<u8>) -> Result<()>
 /// `InvalidData`, leaving `out` as it was, for anything a parser refuses: more entries
 /// than `MAX_MESSAGES_IN_FLIGHT`, an entry outside the window, out of order or given
 /// twice, a fragment count of zero or over the cap, a bitmap of another length than its
-/// count needs, an entry with no bit set, and a bit set at or past the count.
+/// count needs, an entry with no bit set, a bit set at or past the count, and entries
+/// whose messages have more fragments between them than a receiver holds under
+/// `MAX_REASSEMBLY_BYTES`.
 pub fn encode_receipt(receipt: &Receipt, out: &mut Vec<u8>) -> Result<()> {
-    todo!()
+    datagrams::write_receipt(receipt, out)
 }
 
 /// Appends the end datagram's bytes to `out`: its kind and the reason.
 pub fn encode_end(reason: EndReason, out: &mut Vec<u8>) {
-    todo!()
-}
-
-/// A message as a server's channel fragments it: one zstd frame at level 3 that states
-/// its content size and carries no checksum and no dictionary. The same bytes on every
-/// target for the same message. Fails with `InvalidData` for a message longer than
-/// `MAX_EXPANDED_MESSAGE_BYTES`, and with `ResourceExhausted` if the frame is longer than
-/// `MAX_MESSAGE_BYTES`.
-pub fn compress(message: &[u8]) -> Result<Vec<u8>> {
-    todo!()
-}
-
-/// The message a frame holds, as a client expands it: only if the frame states a content
-/// size of at most `MAX_EXPANDED_MESSAGE_BYTES`, and into exactly that many bytes. Fails
-/// with `InvalidData`, before anything is expanded, for a frame that states no size or a
-/// larger one, and for one that expands to another length or holds anything after its
-/// one frame. A server never calls it.
-pub fn expand(frame: &[u8]) -> Result<Vec<u8>> {
-    todo!()
+    datagrams::write_end(reason, out);
 }

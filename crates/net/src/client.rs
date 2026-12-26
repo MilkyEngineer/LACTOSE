@@ -64,7 +64,7 @@ pub struct ClientConfig {
 }
 
 /// A client end over `transport`, whose dial its constructor began. Fails with
-/// `InvalidInput` for no slot or a send rate outside twenty to sixty.
+/// `InvalidData` for no slot or a send rate outside twenty to sixty.
 pub fn client<T: Transport>(
     transport: T,
     config: ClientConfig,

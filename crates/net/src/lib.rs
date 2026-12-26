@@ -10,9 +10,9 @@
 //!
 //! # Status
 //!
-//! [`transport`], [`random`] and [`thread`] are built. The rest is facade: every signature
-//! is final and every body is `todo!()`. The lanes that build it are named in the README,
-//! part by part.
+//! [`transport`], [`random`], [`thread`], [`wire`] and [`channel`] are built. The rest is
+//! facade: every signature is final and every body is `todo!()`. The lanes that build it are
+//! named in the README, part by part.
 //!
 //! # Where to start
 //!

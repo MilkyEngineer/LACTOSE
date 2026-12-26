@@ -26,7 +26,7 @@ use lactose_sim::{AssetFailureEvent, PlayerSample, TimeScale};
 use crate::Ended;
 use crate::pack::{CutId, CutRequest, Packer, PackerConfig};
 
-/// A server end over `transport`. Fails with `InvalidInput` for a budget of no packets a
+/// A server end over `transport`. Fails with `InvalidData` for a budget of no packets a
 /// second or of more bytes a packet than a datagram holds, and a join budget of no
 /// client.
 pub fn server<T: Transport>(
@@ -195,7 +195,7 @@ impl ServerSession {
     /// The inputs of `tick`: for each admitted connection, the entry its queue gives
     /// ([`InputQueue::take`](crate::input::InputQueue::take)) inserted under its player,
     /// and the packer told what was given. Called once a tick, in ascending order,
-    /// before the tick runs. Fails with `InvalidInput`, inserting nothing, for a tick
+    /// before the tick runs. Fails with `InvalidData`, inserting nothing, for a tick
     /// that is not after the last asked for.
     pub fn inputs(
         &mut self,
@@ -217,7 +217,7 @@ impl ServerSession {
     /// [`gathered`](Self::gathered) and not from the caller, so that the order of the two
     /// calls cannot be written wrong: the world is at that tick, the documents are
     /// exported there, and the caller keeps the tick with what it exports. Fails with
-    /// `InvalidInput`, answering nothing, before the first `gathered`.
+    /// `InvalidData`, answering nothing, before the first `gathered`.
     ///
     /// `app` records the tick this call returns as one of the owner's "every tick that
     /// applies a join or a leave": the join's documents are exported at the tick that

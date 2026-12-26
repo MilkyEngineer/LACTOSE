@@ -448,8 +448,10 @@ impl Overlay {
                 TAG_SPAWN | TAG_SPAWN_FROM_BASELINE => {
                     // A component is at least its key.
                     let count = reader.count(8)?;
-                    let components =
-                        (0..count).map(|_| read_data(&mut reader)).collect::<Result<_>>()?;
+                    let mut components = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        components.push(read_data(&mut reader)?);
+                    }
                     if tag == TAG_SPAWN {
                         Record::Spawn { id, components }
                     } else {

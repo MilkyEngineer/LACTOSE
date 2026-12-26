@@ -1017,6 +1017,7 @@ dependencies = [
  "lactose-sim",
  "lactose-task",
  "sha2",
+ "zstd",
 ]
 
 [[package]]
