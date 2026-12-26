@@ -250,6 +250,8 @@ impl<T: Transport> ServerNetwork<T> {
         // Read before the mailbox is taken: what a part appended before it was dropped is
         // there for this pass.
         let mut is_over = !self.shared.to_session.is_read() || !self.shared.to_packer.is_read();
+        #[cfg(test)]
+        tests::between_the_look_and_the_take();
         for entry in self.shared.to_network.take() {
             match entry {
                 ToNetwork::Datagram { to, bytes } => match self.peers.get_mut(&to) {
@@ -470,11 +472,14 @@ impl ServerSession {
     /// the event that led to it was reported before.
     ///
     /// A connection that is over by the first call that would report it is not reported at
-    /// all, so that no seat is given to one that has ended: every connection a call
-    /// reports made can be admitted until the next call.
+    /// all, so that no seat is given to one whose end this half has by then: every connection
+    /// a call reports made can be admitted until the next call. One that ends after the call
+    /// still takes the seat it is admitted to, and is reported over by a later one.
     pub fn poll(&mut self, events: &mut Vec<ServerEvent>) {
         // Read before the mailbox is taken: what was appended before the end closed is there.
         let last = self.closed();
+        #[cfg(test)]
+        tests::between_the_look_and_the_take();
         let from = events.len();
         for event in self.shared.to_session.take() {
             let Some(event) = self.event(event) else { continue };

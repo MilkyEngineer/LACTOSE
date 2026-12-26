@@ -14,7 +14,7 @@ use lactose_net_host::wire::MAX_QUEUED_DATAGRAMS_PER_CONNECTION;
 /// See the module's text. `E` is one entry.
 pub(crate) struct Mailbox<E>(Mutex<Slot<E>>);
 
-struct Slot<E> {
+pub(crate) struct Slot<E> {
     entries: Vec<E>,
     /// How many of `entries` came from each connection's datagrams.
     waiting: BTreeMap<ConnectionId, usize>,
@@ -27,8 +27,9 @@ impl<E> Mailbox<E> {
         Self(Mutex::new(Slot { entries: Vec::new(), waiting: BTreeMap::new(), is_read: true }))
     }
 
-    /// Nothing panics while it holds the lock.
-    fn slot(&self) -> MutexGuard<'_, Slot<E>> {
+    /// Nothing panics while it holds the lock. The tests alone take it from without, to have
+    /// another part stand still at an append.
+    pub(crate) fn slot(&self) -> MutexGuard<'_, Slot<E>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

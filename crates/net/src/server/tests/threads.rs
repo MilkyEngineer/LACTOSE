@@ -418,6 +418,12 @@ fn three_parts_on_three_threads_report_each_connection_once_and_in_order() {
                     assert!(live.insert(connection, None).is_none(), "made twice");
                     let of = player(keys[&key] % PLAYERS + 1);
                     session.admit(connection, of, key_of(of));
+                    if session.live.get(&connection) != Some(&Seat::Of(of)) {
+                        // The end was over by then, as after the shutdown it may be at any
+                        // instant: nobody was admitted, and no seat was taken.
+                        live.insert(connection, Some(Known { player: of, taken: false }));
+                        continue;
+                    }
                     let old = live.iter().filter(|(_, known)| {
                         known.as_ref().is_some_and(|known| known.player == of)
                     });

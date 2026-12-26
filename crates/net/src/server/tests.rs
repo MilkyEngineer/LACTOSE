@@ -5,7 +5,10 @@
 
 mod threads;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::Barrier;
+use std::thread;
 
 use lactose_core::PlayerId;
 use lactose_ecs::{LogEntry, StructuralChange};
@@ -53,6 +56,31 @@ fn player(n: u64) -> PlayerId {
 
 fn loopback() -> (LoopbackServer, LoopbackDialer) {
     LoopbackServer::new(LoopbackConfig { handshake: HANDSHAKE, connections: 40 })
+}
+
+thread_local! {
+    /// What the next pump or poll of this thread has happen between its look at whether the
+    /// end is over and its take of the mailbox.
+    static BETWEEN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+fn between(run: impl FnOnce() + 'static) {
+    BETWEEN.set(Some(Box::new(run)));
+}
+
+pub(super) fn between_the_look_and_the_take() {
+    if let Some(run) = BETWEEN.take() {
+        run();
+    }
+}
+
+/// Waits until another thread has made `done` true.
+fn until(what: &str, done: impl Fn() -> bool) {
+    let began = Instant::now();
+    while !done() {
+        assert!(began.elapsed() < Duration::from_secs(if cfg!(miri) { 600 } else { 10 }), "{what}");
+        thread::yield_now();
+    }
 }
 
 /// The frame of `tick`: at tick 1 the players' entities, `key(1)` to `key(8)`, all in one
@@ -881,6 +909,97 @@ fn an_end_that_is_over_tells_its_clients_and_frees_what_it_is_handed() {
             packer.run(now);
         }
     }
+}
+
+/// What is appended before a half is dropped is there for the pass that finds it dropped, so
+/// a pump looks before it takes: here a reason is given and the session dropped between.
+#[test]
+fn an_end_and_a_drop_inside_a_pump_leave_the_reason_to_be_sent() {
+    let mut end = End::new();
+    let (mut bot, connection) = end.connect(1);
+    let End { mut network, mut session, packer: _packer, now, .. } = end;
+    between(move || {
+        session.end(connection, EndReason::JoinEnded);
+        drop(session);
+    });
+    network.pump(now);
+    assert!(!network.closed(), "the next pass finds it");
+    network.pump(now);
+    assert!(network.closed());
+    let said = vec![EndReason::JoinEnded; CLOSE_REPEATS];
+    assert_eq!(over(&mut bot, now), (said, Some(DisconnectReason::Remote)));
+}
+
+/// The same of a poll, and the network half's last pass between its look and its take.
+#[test]
+fn a_last_pass_inside_a_poll_is_reported_once() {
+    let mut end = End::new();
+    let (_bot, connection) = end.connect(1);
+    end.session.shutdown();
+    let End { mut network, mut session, packer: _packer, now, .. } = end;
+    between(move || {
+        network.pump(now);
+        assert!(network.closed());
+    });
+    let mut events = Vec::new();
+    for _ in 0..3 {
+        session.poll(&mut events);
+    }
+    assert_eq!(events, [ended(connection, Ended::Local(EndReason::Left))]);
+}
+
+/// The packer hears of a connection before the session does, whose `admit` it would not know
+/// what to do with.
+#[test]
+fn a_connection_is_told_to_the_packer_before_the_session() {
+    let End { mut network, session, packer: _packer, dialer, now, .. } = End::new();
+    let _bot = Bot::new(&dialer, 1);
+    let shared = Arc::clone(&session.shared);
+    // The pump stands still where it tells the session.
+    let telling = shared.to_session.slot();
+    thread::scope(|scope| {
+        scope.spawn(move || network.pump(now));
+        until("the packer to be told", || shared.to_packer.count(|_| true) > 0);
+        drop(telling);
+    });
+    assert_eq!(session.shared.to_session.count(|_| true), 1);
+}
+
+/// The session is closed once the last connection's end is appended and not before, or a poll
+/// between the two would be the last and lack it.
+#[test]
+fn an_end_is_not_over_before_its_last_connection_is_told_over() {
+    let mut end = End::new();
+    let (_bot, connection) = end.connect(1);
+    end.session.shutdown();
+    let End { mut network, mut session, packer: _packer, now, .. } = end;
+    let is_told = || {
+        session.shared.to_packer.count(|input| matches!(input, PackerInput::Disconnected { .. }))
+    };
+    let (looked, held) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+    let (looks, holds) = (Arc::clone(&looked), Arc::clone(&held));
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            between(move || {
+                looks.wait();
+                holds.wait();
+            });
+            network.pump(now);
+            assert!(network.closed());
+        });
+        looked.wait();
+        // It has looked, and stands still where it tells the session.
+        let telling = session.shared.to_session.slot();
+        held.wait();
+        until("the packer to be told", || is_told() > 0);
+        let closed = session.closed();
+        drop(telling);
+        assert!(!closed, "the session has not been told");
+    });
+    assert!(session.closed());
+    let mut events = Vec::new();
+    session.poll(&mut events);
+    assert_eq!(events, [ended(connection, Ended::Local(EndReason::Left))]);
 }
 
 /// A network half that is dropped closes the session's side too.
