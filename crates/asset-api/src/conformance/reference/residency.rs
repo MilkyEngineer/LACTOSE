@@ -19,9 +19,11 @@ impl AssetResidency for ReferenceStore {
         hold
     }
 
-    /// Not built (D201): lane `table-hold` builds it with the suite's checks of it.
-    fn hold_table(&self, _: &VersionTable, _: LoadPriority) -> HoldId {
-        todo!()
+    fn hold_table(&self, table: &VersionTable, priority: LoadPriority) -> HoldId {
+        let mut state = self.state();
+        let hold = state.hold_table(table, priority);
+        state.finish_step();
+        hold
     }
 
     fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>> {

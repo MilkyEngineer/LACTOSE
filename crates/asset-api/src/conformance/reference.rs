@@ -2,6 +2,7 @@
 
 mod broken;
 mod residency;
+mod table;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -89,15 +90,29 @@ impl Load {
     }
 }
 
+/// What a hold was taken on, for as long as it is live.
+enum Held {
+    Set(AssetSet),
+    Table(VersionTable),
+}
+
 struct Hold {
-    set: AssetSet,
+    on: Held,
     priority: LoadPriority,
     /// The loads in flight that are the hold's own (`README.md`, "Residency", *A hold's
     /// own loads*).
     own: BTreeSet<VersionKey>,
     /// What the set lacked at the end of the step before, against which the end of a step
-    /// finds what the set came to lack in it: nothing for a hold the step under way took.
+    /// finds what the set came to lack in it: nothing for a hold the step under way took,
+    /// and nothing ever for a hold on a table.
     lacked: BTreeSet<AssetId>,
+}
+
+impl Hold {
+    /// Whether the hold is on a set that names `id`. A hold on a table has no set.
+    fn is_on(&self, id: AssetId) -> bool {
+        matches!(&self.on, Held::Set(set) if set.contains(id))
+    }
 }
 
 /// A dependency asked for as by `request_newest`, at its dependant's priority, with a
@@ -175,6 +190,8 @@ struct State {
     /// The standing claims, each at the highest priority a request placed it with.
     claims: BTreeMap<VersionKey, LoadPriority>,
     holds: BTreeMap<HoldId, Hold>,
+    /// The hold the step under way took, if it took one.
+    taken: Option<HoldId>,
     last_hold: u64,
     budgets: Budgets,
     stats: ResidencyStats,
@@ -224,6 +241,7 @@ impl ReferenceStore {
                 asks: Vec::new(),
                 claims: BTreeMap::new(),
                 holds: BTreeMap::new(),
+                taken: None,
                 last_hold: 0,
                 budgets: Budgets::UNBOUNDED,
                 stats: ResidencyStats::default(),
@@ -369,26 +387,41 @@ impl State {
         self.reach(set).1
     }
 
-    /// `pinned(hold)`: `resolve` of the set, pinned from the same state, and `Pending`
-    /// instead of `Failed` while a load of the hold's own is in flight for an asset the
-    /// set lacks.
+    /// What `hold`'s set lacks: nothing for a hold on a table.
+    fn lacked_by(&self, hold: &Hold) -> BTreeSet<AssetId> {
+        match &hold.on {
+            Held::Set(set) => self.lacked(set),
+            Held::Table(table) if self.breaks(Rule::TableLacksDependencies) => {
+                self.lacked_by_entries(table)
+            }
+            Held::Table(_) => BTreeSet::new(),
+        }
+    }
+
+    /// `pinned(hold)` of a hold on a set: `resolve` of the set, pinned from the same
+    /// state, and `Pending` instead of `Failed` while a load of the hold's own is in flight
+    /// for an asset the set lacks. [`State::pinned_table`] answers for a hold on a table.
     fn pinned(&self, hold: &Hold) -> Readiness<PinnedTable> {
-        let answer = self.pin(&hold.set);
-        if matches!(answer, Readiness::Failed(_)) && self.waits_for_own(hold) {
+        let set = match &hold.on {
+            Held::Set(set) => set,
+            Held::Table(table) => return self.pinned_table(hold, table),
+        };
+        let answer = self.pin(set);
+        if matches!(answer, Readiness::Failed(_)) && self.waits_for_own(hold, set) {
             return Readiness::Pending;
         }
         answer
     }
 
-    fn waits_for_own(&self, hold: &Hold) -> bool {
-        let lacked = self.lacked(&hold.set);
+    fn waits_for_own(&self, hold: &Hold, set: &AssetSet) -> bool {
+        let lacked = self.lacked(set);
         let own = |id: AssetId| hold.own.iter().any(|key| key.0 == id);
         if self.breaks(Rule::PinnedIsResolved) {
             false
         } else if self.breaks(Rule::MasksForAnyOwnLoad) {
             !hold.own.is_empty()
         } else if self.breaks(Rule::MasksWhileAnyMemberLoads) {
-            lacked.iter().any(|&id| hold.set.contains(id) && self.named_load(id).is_some())
+            lacked.iter().any(|&id| set.contains(id) && self.named_load(id).is_some())
         } else if self.breaks(Rule::MasksOnlyEveryFailure) {
             let failed = |id: AssetId| matches!(self.newest(id), Readiness::Failed(_));
             lacked.iter().all(|&id| !failed(id) || own(id)) && lacked.iter().any(|&id| own(id))
@@ -417,7 +450,11 @@ impl State {
     }
 
     fn stats(&self) -> ResidencyStats {
-        ResidencyStats { holds: self.holds.len() as u64, ..self.stats }
+        let counted = |hold: &&Hold| {
+            matches!(hold.on, Held::Set(_)) || !self.breaks(Rule::TableHoldsAreNotCounted)
+        };
+        let holds = self.holds.values().filter(counted).count() as u64;
+        ResidencyStats { holds, ..self.stats }
     }
 
     fn breaks(&self, rule: Rule) -> bool {
@@ -460,16 +497,19 @@ impl State {
         self.touch(failure.id);
     }
 
-    /// `PublishedAssets::request`: a claim on the version, and a load of it unless it is
-    /// resident or loading.
-    fn exact(&mut self, id: AssetId, version: AssetVersion, priority: LoadPriority) {
+    /// `PublishedAssets::request`, with a claim on the version, and what a hold on a table
+    /// asks for its entries, without one: a load of the version unless it is resident or
+    /// loading.
+    fn exact(&mut self, id: AssetId, version: AssetVersion, priority: LoadPriority, claim: bool) {
         let key = key_of(id, version);
-        self.claim(key, priority);
+        if claim {
+            self.claim(key, priority);
+        }
         if self.resident(key).is_some() || self.loads.contains_key(&key) {
             return;
         }
         if self.source.contains_key(&key) {
-            self.accept(id, version, priority, true);
+            self.accept(id, version, priority, claim);
             self.ask_dependencies();
         } else {
             self.record_failure(AssetFailure {
@@ -618,7 +658,8 @@ impl State {
                 self.asks.push(Ask { id: dependency, priority, claim });
             }
         }
-        if self.breaks(Rule::OwnIsWhatItsStepAccepted) {
+        if self.breaks(Rule::OwnIsWhatItsStepAccepted) || self.breaks(Rule::TableOwnsWhatItAccepted)
+        {
             self.broken.accepted.insert(key);
         }
         if claim {
@@ -630,16 +671,31 @@ impl State {
     }
 
     /// The index names another version of `id`, or none, where it named `old`: the
-    /// renaming rule for a load of `old` that a hold or a dependant wanted.
+    /// renaming rule for a load of `old` that a hold on a set or a dependant wanted. A hold
+    /// on a table names its versions itself: the renamed load stays its own.
     fn renamed(&mut self, id: AssetId, old: Option<AssetVersion>) {
+        if self.breaks(Rule::TableFollowsItsAssets) {
+            self.ask_for_tables(id);
+        }
         let Some(old) = old.map(|old| key_of(id, old)).filter(|old| self.loads.contains_key(old))
         else {
             return;
         };
-        // The renamed load is no hold's own from here, whatever keeps it going; the load
-        // the step accepts or finds in flight in its place is, for each hold it was.
+        if self.breaks(Rule::TableLoadsAreRenamed) {
+            self.broken.renamed.insert(old);
+            self.swept = true;
+        }
+        // The renamed load is the own load of no hold on a set from here, whatever keeps it
+        // going; the load the step accepts or finds in flight in its place is, for each
+        // hold it was.
         let mut owners = Vec::new();
         for (&hold, held) in &mut self.holds {
+            if matches!(held.on, Held::Table(_)) {
+                if self.broken.rule == Some(Rule::TableRenamingForgetsOwn) {
+                    held.own.remove(&old);
+                }
+                continue;
+            }
             let owned = if self.broken.rule == Some(Rule::RenamingKeepsOwnLoads) {
                 held.own.contains(&old)
             } else {
@@ -661,7 +717,7 @@ impl State {
     /// What the renaming of the load `old` asks for in its place.
     fn ask_renamed(&mut self, id: AssetId, old: VersionKey) {
         let priority = self.loads[&old].priority;
-        let held = self.holds.values().any(|hold| hold.set.contains(id));
+        let held = self.holds.values().any(|hold| hold.is_on(id));
         let declared = self.waiters.get(&id).is_some_and(|waiting| !waiting.is_empty())
             || self.outcomes.iter().any(|(&(owner, version), outcome)| {
                 matches!(outcome, Outcome::Resident(resident) if resident.dependencies.contains(&id))
@@ -717,7 +773,7 @@ impl State {
     }
 
     fn dep_state(&self, dependency: AssetId) -> DepState {
-        if self.current.contains_key(&dependency) {
+        if self.current.contains_key(&dependency) || self.table_provides(dependency) {
             return DepState::Current;
         }
         if let Some(load) = self.named_load(dependency) {
@@ -784,7 +840,7 @@ impl State {
                     }
                     if self.breaks(Rule::HoldKeepsWhatItSaw) {
                         for (&hold, held) in &self.holds {
-                            if held.set.contains(id) {
+                            if held.is_on(id) {
                                 self.broken.seen.entry(hold).or_default().insert(key);
                             }
                         }
@@ -933,11 +989,12 @@ impl State {
             self.swept = true;
         }
         self.own_what_came_to_lack(&asked);
+        self.own_what_the_table_names();
         self.asked.clear();
         self.failed.clear();
         self.broken.failed.clear();
         self.broken.accepted.clear();
-        self.broken.taken = None;
+        self.taken = None;
     }
 
     /// The next ask at the step's end: of the assets a live hold's set came to lack in the
@@ -957,7 +1014,7 @@ impl State {
         let mut asks = BTreeSet::new();
         let mut first = None;
         for held in self.holds.values() {
-            let lacked = self.lacked(&held.set);
+            let lacked = self.lacked_by(held);
             for &id in &lacked {
                 let priority = lacking.entry(id).or_insert(held.priority);
                 *priority = (*priority).max(held.priority);
@@ -994,10 +1051,10 @@ impl State {
     fn own_what_came_to_lack(&mut self, end_asked: &BTreeSet<AssetId>) {
         let mut holds = std::mem::take(&mut self.holds);
         for (&hold, held) in &mut holds {
-            let lacked = self.lacked(&held.set);
+            let lacked = self.lacked_by(held);
             for &id in lacked.difference(&held.lacked) {
-                let skipped = self.breaks(Rule::OwnLoadsAreMembers) && !held.set.contains(id)
-                    || self.breaks(Rule::OwnOnlyFromItsStep) && self.broken.taken != Some(hold)
+                let skipped = self.breaks(Rule::OwnLoadsAreMembers) && !held.is_on(id)
+                    || self.breaks(Rule::OwnOnlyFromItsStep) && self.taken != Some(hold)
                     || self.breaks(Rule::EndAsksAreNotOwn) && end_asked.contains(&id);
                 let Some(key) = self.named_load(id).filter(|_| !skipped) else { continue };
                 let found = !self.broken.accepted.contains(&key);
@@ -1021,8 +1078,17 @@ impl State {
             reached.reach(self, key);
         }
         for (hold, held) in &self.holds {
-            for member in held.set.iter() {
-                reached.reach_asset(self, member);
+            match &held.on {
+                Held::Set(set) => {
+                    for member in set.iter() {
+                        reached.reach_asset(self, member);
+                    }
+                }
+                Held::Table(table) => {
+                    for (id, version) in table.iter() {
+                        self.reach_entry(&mut reached, *hold, key_of(id, version));
+                    }
+                }
             }
             for &key in self.broken.seen.get(hold).into_iter().flatten() {
                 reached.reach(self, key);
@@ -1050,7 +1116,8 @@ impl State {
 
         // Priorities: a wanted load's own, from its claim and a renaming, and a kept
         // version's claim; then the holds' on what their members reach (the load of the
-        // named version and the current version); then what each load or kept current
+        // named version and the current version) and on the versions their tables name;
+        // then what each load or kept current
         // version passes to what its dependencies reach, highest first so that each is
         // final once. Only a load's priority orders anything; a kept version's passes on.
         let through_versions = !self.breaks(Rule::PriorityPassesOnlyThroughLoads);
@@ -1069,11 +1136,18 @@ impl State {
             [state.named_load(id), current.filter(|_| through_versions)]
         };
         for hold in self.holds.values() {
-            for member in hold.set.iter() {
-                for node in reached_by(self, member).into_iter().flatten() {
-                    if let Some(priority) = best.get_mut(&node) {
-                        *priority = (*priority).max(hold.priority);
-                    }
+            let nodes: Vec<VersionKey> = match &hold.on {
+                Held::Set(set) => {
+                    set.iter().flat_map(|id| reached_by(self, id)).flatten().collect()
+                }
+                Held::Table(_) if self.breaks(Rule::TableRaisesNothing) => Vec::new(),
+                Held::Table(table) => {
+                    table.iter().map(|(id, version)| key_of(id, version)).collect()
+                }
+            };
+            for node in nodes {
+                if let Some(priority) = best.get_mut(&node) {
+                    *priority = (*priority).max(hold.priority);
                 }
             }
         }
@@ -1231,13 +1305,19 @@ impl State {
         self.swept = true;
     }
 
-    fn hold(&mut self, set: &AssetSet, priority: LoadPriority) -> HoldId {
+    /// A live hold on `on`, named, with nothing asked for yet.
+    fn take(&mut self, on: Held, priority: LoadPriority) -> HoldId {
         self.last_hold += 1;
         let hold = HoldId::from_bits(self.last_hold).expect("a count from one");
-        let taken =
-            Hold { set: set.clone(), priority, own: BTreeSet::new(), lacked: BTreeSet::new() };
+        let taken = Hold { on, priority, own: BTreeSet::new(), lacked: BTreeSet::new() };
         self.holds.insert(hold, taken);
-        self.broken.taken = Some(hold);
+        self.taken = Some(hold);
+        self.swept = true;
+        hold
+    }
+
+    fn hold(&mut self, set: &AssetSet, priority: LoadPriority) -> HoldId {
+        let hold = self.take(Held::Set(set.clone()), priority);
         let mut members: Vec<AssetId> = set.iter().collect();
         if self.breaks(Rule::HoldTakesMembersDescending) {
             members.reverse();
@@ -1265,12 +1345,11 @@ impl State {
             }
             self.ask_dependencies();
         }
-        self.swept = true;
         hold
     }
 
     fn release(&mut self, hold: HoldId) -> Result<()> {
-        let Some(Hold { set, .. }) = self.holds.remove(&hold) else {
+        let Some(Hold { on, .. }) = self.holds.remove(&hold) else {
             return Err(Error::new(
                 ErrorKind::NotFound,
                 "no live hold of this store has that name",
@@ -1280,12 +1359,20 @@ impl State {
         if self.breaks(Rule::HoldNamesAreReused) {
             self.last_hold -= 1;
         }
+        self.swept = true;
+        let set = match on {
+            Held::Set(set) => set,
+            Held::Table(table) => {
+                self.break_table_release(&table);
+                return Ok(());
+            }
+        };
         for member in set.iter() {
             let current = self.current.get(&member).map(|&version| key_of(member, version));
             if let Some(key) = current.filter(|_| self.breaks(Rule::ReleaseUnloadsClaims)) {
                 self.claims.remove(&key);
             }
-            let shared = self.holds.values().any(|other| other.set.contains(member));
+            let shared = self.holds.values().any(|other| other.is_on(member));
             if let Some(key) = current.filter(|_| shared && self.breaks(Rule::ReleaseUnloadsShared))
             {
                 self.force_unload(key);
@@ -1298,7 +1385,6 @@ impl State {
             }
         }
         self.broken.releasing = Some(set);
-        self.swept = true;
         Ok(())
     }
 
@@ -1417,7 +1503,7 @@ impl PublishedAssets for ReferenceStore {
     fn request(&self, id: AssetId, version: AssetVersion, priority: LoadPriority) {
         if !id.is_none() {
             let mut state = self.state();
-            state.exact(id, version, priority);
+            state.exact(id, version, priority, true);
             state.finish_step();
         }
     }

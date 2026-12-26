@@ -130,6 +130,61 @@ pub(super) enum Rule {
     RenamingKeepsOwnLoads,
     /// A load the step's end asks for is not the hold's own.
     EndAsksAreNotOwn,
+    /// A hold on a table asks for its entries in descending order.
+    TableTakesEntriesDescending,
+    /// A hold on a table asks for the newest version of each asset its table names.
+    TableAsksForNewest,
+    /// A hold on a table asks for no version whose failure is recorded.
+    TableRetriesNothing,
+    /// A hold on a table asks for its entries and not their dependencies.
+    TableSkipsDependencies,
+    /// A hold on a table asks for every entry before any entry's dependencies.
+    TableAsksBreadthFirst,
+    /// A hold on a table places the claims a caller's requests would.
+    TablePlacesClaims,
+    /// An empty table is no hold.
+    EmptyTableIsNoHold,
+    /// A hold on a table keeps a version it names only while it is current.
+    TableKeepsOnlyCurrent,
+    /// A version a hold on a table keeps keeps nothing it declares.
+    TableKeepsNoDependencies,
+    /// A version a hold on a table keeps keeps what it declares while it is not current.
+    TableKeepsWhatItDeclares,
+    /// A hold on a table wants no load it found in flight.
+    TableWantsNoFoundLoad,
+    /// A hold on a table gives its priority to no load it wants.
+    TableRaisesNothing,
+    /// A change of the index cancels the load of a version only a hold on a table names.
+    TableLoadsAreRenamed,
+    /// A hold on a table lacks what its entries declare, as a hold on a set of them would.
+    TableLacksDependencies,
+    /// A change of the index asks for the newest version of what a live table names.
+    TableFollowsItsAssets,
+    /// A load waits for a dependency at the version a live hold's table names for it.
+    TableLoadsWaitAtItsVersions,
+    /// The own loads of a hold on a table are those its step accepted: none it found.
+    TableOwnsWhatItAccepted,
+    /// The loads of what its entries declare are the own loads of a hold on a table too.
+    TableOwnsDependencies,
+    /// A renamed load is the own load of a hold on a table no more.
+    TableRenamingForgetsOwn,
+    /// `pinned` of a hold on a table answers by the pinning alone.
+    TablePinnedUnmasked,
+    /// `pinned` of a hold on a table waits for the failed entry's own load alone.
+    TableAnswersAtFirstFailure,
+    /// `pinned` of a hold on a table is that of a hold on a set of its assets.
+    TablePinnedIsNewest,
+    /// `pinned` of a hold on a table is `Pending` while any load of a version it names is
+    /// in flight, whoever's it is.
+    TableMasksForAnyLoad,
+    /// The release of a hold on a table unloads what another one keeps.
+    TableReleaseUnloadsShared,
+    /// The release of a hold on a table cancels the loads another one wants.
+    TableReleaseCancelsShared,
+    /// A hold on a table charges the resident versions it names again.
+    TableChargesAgain,
+    /// `ResidencyStats::holds` counts the holds on sets alone.
+    TableHoldsAreNotCounted,
 }
 
 /// The broken rule, and what breaking some of them needs the store to remember.
@@ -147,10 +202,13 @@ pub(super) struct Broken {
     /// [`Rule::SkipsForAnyVersionsFailure`]: the assets the step under way recorded a
     /// failure of, for any version.
     pub(super) failed: BTreeSet<AssetId>,
-    /// [`Rule::OwnIsWhatItsStepAccepted`]: the loads the step under way accepted.
+    /// [`Rule::OwnIsWhatItsStepAccepted`] and [`Rule::TableOwnsWhatItAccepted`]: the loads
+    /// the step under way accepted.
     pub(super) accepted: BTreeSet<VersionKey>,
-    /// The hold the step under way took, if it took one.
-    pub(super) taken: Option<HoldId>,
+    /// [`Rule::TableWantsNoFoundLoad`]: the loads each hold on a table found in flight.
+    pub(super) found: BTreeSet<(HoldId, VersionKey)>,
+    /// [`Rule::TableLoadsAreRenamed`]: the loads a change of the index renamed.
+    pub(super) renamed: BTreeSet<VersionKey>,
 }
 
 #[cfg(test)]
@@ -228,5 +286,32 @@ mod tests {
         any_own_load_masks: MasksForAnyOwnLoad, "a load of the hold's own masks only an asset the set lacks";
         a_renamed_load_kept_as_own: RenamingKeepsOwnLoads, "a renamed load is the hold's own no more";
         an_end_ask_not_owned: EndAsksAreNotOwn, "the load the step's end accepts is the hold's own";
+        table_entries_descending: TableTakesEntriesDescending, "a hold on a table asks for its entries lowest first";
+        a_table_hold_that_asks_for_newest: TableAsksForNewest, "a hold on a table asks for the version its table names";
+        a_table_hold_that_retries_nothing: TableRetriesNothing, "a hold on a table retries a version that failed";
+        a_table_hold_without_dependencies: TableSkipsDependencies, "an entry's load asks for what its version declares";
+        a_table_hold_that_asks_breadth_first: TableAsksBreadthFirst, "an entry is asked for whole before the next";
+        a_table_hold_that_claims: TablePlacesClaims, "a hold on a table places no claim";
+        an_empty_table_that_is_no_hold: EmptyTableIsNoHold, "an empty table is still a hold";
+        a_table_hold_of_current_versions: TableKeepsOnlyCurrent, "a hold on a table keeps its version whether or not it is current";
+        a_table_hold_that_keeps_no_dependencies: TableKeepsNoDependencies, "a version a table hold keeps keeps what it declares while it is current";
+        a_table_hold_that_keeps_every_dependency: TableKeepsWhatItDeclares, "a version a table hold keeps keeps nothing it declares once not current";
+        a_table_hold_that_wants_no_found_load: TableWantsNoFoundLoad, "a hold on a table wants the load of a version it names";
+        a_table_hold_that_raises_nothing: TableRaisesNothing, "a hold on a table wants a load at its own priority while it is live";
+        table_loads_renamed: TableLoadsAreRenamed, "a change of the index renames no load of a table hold's entries";
+        a_table_hold_that_lacks: TableLacksDependencies, "a hold on a table lacks nothing";
+        a_table_hold_that_follows: TableFollowsItsAssets, "nothing is asked for on a table hold's account";
+        table_loads_waiting_at_its_versions: TableLoadsWaitAtItsVersions, "an entry's load waits at the version the index names";
+        table_loads_only_accepted: TableOwnsWhatItAccepted, "a load a table hold's step found in flight is its own";
+        table_loads_with_dependencies: TableOwnsDependencies, "a dependency's load is not a table hold's own";
+        table_loads_forgotten_at_a_renaming: TableRenamingForgetsOwn, "a load the index renames stays a table hold's own";
+        a_table_answer_unmasked: TablePinnedUnmasked, "a hold on a table is pending while its retry loads";
+        a_table_answer_at_the_first_failure: TableAnswersAtFirstFailure, "no entry's failure answers while another entry's own load is in flight";
+        a_table_answer_of_current_versions: TablePinnedIsNewest, "the answer is the table the hold was given";
+        a_table_answer_masked_by_any_load: TableMasksForAnyLoad, "another call's retry is not an earlier hold's";
+        a_table_release_that_unloads_shared: TableReleaseUnloadsShared, "a release unloads no version another hold on the table keeps";
+        a_table_release_that_cancels_shared: TableReleaseCancelsShared, "a release cancels no load another hold on the table wants";
+        a_table_hold_that_charges_again: TableChargesAgain, "a version a hold of each kind keeps is charged once";
+        table_holds_not_counted: TableHoldsAreNotCounted, "a hold on a table is counted";
     }
 }
