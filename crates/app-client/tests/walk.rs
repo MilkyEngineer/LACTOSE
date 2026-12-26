@@ -139,7 +139,7 @@ impl RenderSide for Twin {
         self.inner.present(ctx, frame, time)?;
         let mut posed = Posed::default();
         for (palettes, fraction) in posed.0.iter_mut().zip([0.0, time.fraction, 1.0]) {
-            let _ = self.poses.pose(ctx, frame, fraction, &self.rigs);
+            let _ = self.poses.pose(ctx, frame, fraction, &self.rigs, None);
             self.poses.hand_over(|kind, key, bones| {
                 palettes.push((kind, key, bones.to_vec()));
                 Ok(())

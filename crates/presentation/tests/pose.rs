@@ -1,9 +1,11 @@
 //! The pose (`README.md`, "The pose"): the walker's palettes held to the test's own `f64`
 //! reference at every phase the README lists and in blends, the rest the identity, every
 //! skinned vertex within the mesh's radius, the table of rigs, the hand-over, and four
-//! workers equal to one. `rows.rs` holds which rows are posed at which phase.
+//! workers equal to one. `rows.rs` holds which rows are posed at which phase, and `remote.rs`
+//! a remote character posed by its sample.
 
 mod reference;
+pub(crate) mod remote;
 mod rows;
 pub(crate) mod world;
 

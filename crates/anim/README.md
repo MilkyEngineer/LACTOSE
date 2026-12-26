@@ -669,8 +669,8 @@ never leaves loops forever.
 - A remote character's transform is not in the snapshot (section 5.3): presentation samples
   it from the interpolation buffer. Its `AnimRig` and `AnimState` are in the replicated
   world's snapshot as the last staged frame left them (`crates/present-api/README.md`, "The
-  snapshot"); a phase interpolated between frames is the interpolation buffer's,
-  `lactose-net-host`'s deferred item. No character has bone rows on
+  snapshot"); the phase between two received states is the interpolation buffer's sample, and
+  `lactose-presentation` poses the character by it (D204). No character has bone rows on
   a client ("Prediction and replication" above): a remote character's render skeleton
   follows its state, and a ragdoll on a client, a remote character's or the local player's
   limp one (whose predicted `SimPose` is empty), is presentation's blend from the last
@@ -712,7 +712,7 @@ never leaves loops forever.
   Until then a ragdoll on a client, the local player's included, is presentation's.
 - A `Joint::contacts` flag in physics-api (proposed with D128), which would let jointed
   bones share groups with other colliders; the collider rule above stands until then.
-- The interpolation of a remote character's phase (`lactose-net-host`, milestone 4) and the
+- The interpolation of a remote character's phase (`lactose-presentation`, D204) and the
   visual blend of a correction (presentation, milestone 2).
 - The cooker's processors for a clip and a state machine, which would read them from an
   authored source (a glTF animation, the machine's source): RICOTTA's, with `tools/cook`. The

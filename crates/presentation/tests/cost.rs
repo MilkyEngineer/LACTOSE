@@ -20,7 +20,7 @@
 //! retry rate.
 //!
 //! What the pose costs for 256 walkers, also steering, is the case `pose_of_256_walkers`,
-//! described on it.
+//! described on it, and for 5,000 remote walkers the case `pose_of_5k_remote_walkers`.
 
 #![forbid(unsafe_code)]
 
@@ -41,10 +41,11 @@ use lactose_net_host::interpolation::{
     PresentationTime, ReceivedPhase, ReceivedState, RemoteSample,
 };
 use lactose_present_api::snapshot_channel;
-use lactose_presentation::{PresentView, RemoteView, upload};
+use lactose_presentation::{PresentView, RemotePhases, RemoteView, upload};
 use lactose_renderer::BoneTransform;
 use lactose_renderer::shader::SKIN_GROUP;
 
+use crate::pose::remote::{Client, WALKER, WALKS, offset, received, schedule};
 use crate::pose::world::{Characters, IDLE, Library, MESH, WALK, Walker, machine, machine_ref};
 
 const REMOTE: u32 = 5_000;
@@ -257,7 +258,7 @@ fn pose_of_256_walkers() {
             }
             let (counts, posed, total, bones) = world.in_frame(move |ctx, frame, poses, rigs| {
                 let started = Instant::now();
-                let counts = poses.pose(ctx, frame, fraction, rigs);
+                let counts = poses.pose(ctx, frame, fraction, rigs, None);
                 let posed = started.elapsed();
                 let mut bones = 0usize;
                 let counted = poses.hand_over(|_, _, palette| {
@@ -284,6 +285,78 @@ fn pose_of_256_walkers() {
         WALKERS * 64 * size_of::<BoneTransform>() as u64,
         WALKERS * vertices * 32
     );
+}
+
+/// The frames of the remote walkers' case, each posed both ways.
+const REMOTE_FRAMES: usize = 200;
+
+/// What the pose costs for 5,000 remote walkers, as steering with no budget: each at a
+/// tick of its walk, sampled six ticks behind its newest state. None blends, by either way of
+/// posing, so the two pose the same joints of the same clip and differ by the rule alone. Every
+/// frame poses the one pair twice, by the snapshots alone and by the samples, in alternating
+/// order, on one frame worker and on four, one frame after another with no pacing: a frame this
+/// large on one worker is longer than 144 Hz has. The median and the 99th percentile of each
+/// are printed, and the median of the second less the first within a frame, never asserted.
+///
+/// `cargo nextest run -p lactose-presentation --run-ignored only --cargo-profile release
+/// --no-capture -E 'test(/cost::pose_of_5k/)'`
+#[test]
+#[ignore = "a measurement, run by hand in release: timings are reported"]
+fn pose_of_5k_remote_walkers() {
+    let walker = Walker::cooked();
+    // The blend into the walk has ended before the first state told.
+    let (first, ticks) = (WALKS + 10, 160);
+    let rows = schedule(&walker, first + ticks + 8);
+    for workers in [1, 4] {
+        let mut client = Client::new(&walker, workers, REMOTE);
+        for n in 0..REMOTE {
+            let told = |ago: u32| rows[(first + n % ticks + 8 - ago) as usize];
+            assert!(told(8).in_state(WALK) && told(8).blend().is_none());
+            let slot = client.remote(key(u64::from(n) + 1), WALKER, told(0));
+            for ago in [8, 4, 0] {
+                client.push(slot, 20 - ago, received(&told(ago)), None);
+            }
+        }
+        client.world.advance(2);
+        let mut presentation = client.presentation.take().expect("between frames");
+        let mut taken = [Vec::new(), Vec::new()];
+        for frame in 0..REMOTE_FRAMES {
+            let reader = client.reader.clone();
+            let (kept, posed) = client.world.in_frame(move |ctx, pair, poses, rigs| {
+                let at = PresentationTime { tick: Tick(14), fraction: 1 << 15 };
+                let remote = Some(RemoteView { buffer: &reader, at });
+                let view = PresentView { fraction: 0.5, focus: None, boom: None, remote };
+                presentation.frame(pair, &view, &mut Ignored);
+                let samples = presentation.phases();
+                let remote = RemotePhases { samples, of: offset("state"), phase: offset("phase") };
+                let mut posed = [Duration::ZERO; 2];
+                for turn in 0..2 {
+                    let way = (frame + turn) % 2;
+                    let remote = (way == 1).then_some(remote);
+                    let started = Instant::now();
+                    let counts = poses.pose(ctx, pair, 0.5, rigs, remote);
+                    posed[way] = started.elapsed();
+                    assert_eq!(counts.posed, REMOTE);
+                }
+                (presentation, posed)
+            });
+            presentation = kept;
+            for (taken, posed) in taken.iter_mut().zip(posed) {
+                taken.push(posed);
+            }
+        }
+        println!("pose-5k: {REMOTE_FRAMES} frames, {REMOTE} remote walkers, {workers} workers");
+        let [snapshots, samples] = taken;
+        let mut more: Vec<f64> = snapshots
+            .iter()
+            .zip(&samples)
+            .map(|(by_snapshot, by_sample)| by_sample.as_secs_f64() - by_snapshot.as_secs_f64())
+            .collect();
+        more.sort_unstable_by(f64::total_cmp);
+        println!("pose-5k by the samples, more: median {:.1} us", more[more.len() / 2] * 1e6);
+        times("pose-5k by the snapshots", snapshots);
+        times("pose-5k by the samples", samples);
+    }
 }
 
 fn times(label: &str, mut times: Vec<Duration>) {

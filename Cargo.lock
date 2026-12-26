@@ -1171,6 +1171,7 @@ dependencies = [
 name = "lactose-presentation"
 version = "0.0.0"
 dependencies = [
+ "bytemuck",
  "lactose-anim",
  "lactose-asset-api",
  "lactose-core",
@@ -1182,6 +1183,7 @@ dependencies = [
  "lactose-net-host",
  "lactose-physics-api",
  "lactose-present-api",
+ "lactose-reflect",
  "lactose-renderer",
  "lactose-scene-gen",
  "lactose-sim",

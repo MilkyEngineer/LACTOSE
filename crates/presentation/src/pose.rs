@@ -6,11 +6,13 @@ use lactose_anim::{AnimRig, AnimState, Phase, StateIndex, StateMachine};
 use lactose_asset_api::{AssetHandle, AssetRef};
 use lactose_core::{Error, ErrorKind, Result, StableKey};
 use lactose_ecs::WorldKind;
+use lactose_net_host::interpolation::{ReceivedPhase, SampleStatus};
 use lactose_present_api::{MeshAsset, MeshInstance, PresentFrame, PresentSnapshot};
 use lactose_renderer::{BoneTransform, Mesh};
 use lactose_task::JobContext;
 
 use crate::clip::RenderClip;
+use crate::remote::RemotePhase;
 use crate::skeleton::{JointPose, RenderSkeleton};
 
 /// The render assets of one pair of a state machine and a mesh: the mesh's render skeleton,
@@ -122,6 +124,40 @@ impl RenderRigs {
     }
 }
 
+/// What the remote characters of a frame are posed by: the schedule's samples, and where in
+/// an `AnimState` the wire's form reads the phase they carry.
+///
+/// The two offsets are the ones the receiver filled the interpolation buffer by, each a
+/// `u32`'s, and the two do not overlap. This crate holds no value for them.
+#[derive(Clone, Copy, Debug)]
+pub struct RemotePhases<'a> {
+    /// The frame's samples, ascending by key: [`Presentation::phases`](crate::Presentation::phases)
+    /// after the frame of the pair that is posed.
+    pub samples: &'a [RemotePhase],
+    /// The byte offset in `AnimState` of what the phase is of.
+    pub of: u16,
+    /// The byte offset in `AnimState` of the phase.
+    pub phase: u16,
+}
+
+impl RemotePhases<'_> {
+    /// `row` in the state `sample` names, at the sample's phase, and whether the sample is of
+    /// what the row itself is of. Panics where the offsets are not two of an `AnimState`'s
+    /// words: a sample's own values, whatever a server sent, are valid in the words a form
+    /// names.
+    fn sampled(&self, row: &AnimState, sample: ReceivedPhase) -> (AnimState, bool) {
+        let mut bytes = [0; size_of::<AnimState>()];
+        bytes.copy_from_slice(bytemuck::bytes_of(row));
+        let word = |offset: u16| usize::from(offset)..usize::from(offset) + size_of::<u32>();
+        let of = sample.of.to_ne_bytes();
+        let same = bytes[word(self.of)] == of;
+        bytes[word(self.of)].copy_from_slice(&of);
+        bytes[word(self.phase)].copy_from_slice(&sample.phase.to_ne_bytes());
+        let state = bytemuck::checked::try_pod_read_unaligned(&bytes);
+        (state.expect("the wire's form names two words of an `AnimState`"), same)
+    }
+}
+
 /// What one pose did with the rows of the newer snapshot that have an `AnimState`, an
 /// `AnimRig` and a `MeshInstance`. A row without all three is no character, and counted
 /// nowhere.
@@ -131,8 +167,8 @@ pub struct PoseCounts {
     pub posed: u32,
     /// The rows whose pair of machine and mesh the table does not hold, left out.
     pub unrigged: u32,
-    /// The rows whose state, or whose outgoing state while it blends, has no clip in its rig,
-    /// left out.
+    /// The rows whose shown state, or whose outgoing state where a blend is drawn, has no clip
+    /// in its rig, left out.
     pub unclipped: u32,
 }
 
@@ -197,12 +233,18 @@ impl Poses {
     /// shows at `fraction` (`README.md`, "Which phase a frame shows"), in place of the last
     /// pose's palettes. The batches are forked from the job `ctx` runs, each writing its own
     /// slice of the palettes, and the call returns once all have.
+    ///
+    /// `remote` is given for a client's replicated world whose wire form has a phase: a row
+    /// whose slot held a state, interpolated or held, is then posed in the state its sample
+    /// names, at the sample's phase, whatever the fraction. `None` poses every row by the
+    /// snapshots alone.
     pub fn pose(
         &mut self,
         ctx: &mut JobContext<'_>,
         frame: &PresentFrame<'_>,
         fraction: f32,
         rigs: &RenderRigs,
+        remote: Option<RemotePhases<'_>>,
     ) -> PoseCounts {
         let newer = frame.newer();
         self.kind = newer.kind();
@@ -210,7 +252,13 @@ impl Poses {
         let fraction = clamp(fraction);
         let mut counts = PoseCounts::default();
         let mut joints = 0;
-        for (key, state) in newer.rows::<AnimState>() {
+        // The samples and the rows are both in ascending key order: a merge, in one pass.
+        let mut samples = remote.iter().flat_map(|remote| remote.samples).peekable();
+        for (key, row) in newer.rows::<AnimState>() {
+            while samples.next_if(|sample| sample.key < key).is_some() {}
+            let sample = samples
+                .next_if(|sample| sample.key == key)
+                .filter(|sample| sample.status != SampleStatus::Missing);
             let (Some(rig), Some(mesh)) =
                 (newer.get::<AnimRig>(key), newer.get::<MeshInstance>(key))
             else {
@@ -221,6 +269,14 @@ impl Poses {
                 continue;
             };
             let rig = &rigs.rigs[index].2;
+            // A blend belongs to the state the row is in, so one is drawn only in that state.
+            let (state, blend) = match remote.zip(sample) {
+                Some((remote, sample)) => {
+                    let (state, same) = remote.sampled(&row, sample.phase);
+                    (state, if same { row.blend() } else { None })
+                }
+                None => (row, row.blend()),
+            };
             let shown = match state.state() {
                 None => Shown::Rest,
                 Some(current) => {
@@ -228,7 +284,7 @@ impl Poses {
                         counts.unclipped += 1;
                         continue;
                     };
-                    let blend = match state.blend() {
+                    let blend = match blend {
                         None => None,
                         Some(blend) if rig.clip(blend.from).is_some() => {
                             Some((blend.from, blend.phase, blend.weight.to_f32()))
@@ -238,8 +294,11 @@ impl Poses {
                             continue;
                         }
                     };
-                    let older = frame.older();
-                    let phase = shown_phase(newer, older, key, &state, clip.looping, fraction);
+                    let phase = if sample.is_some() {
+                        state.phase()
+                    } else {
+                        shown_phase(newer, frame.older(), key, &state, clip.looping, fraction)
+                    };
                     Shown::Clip { state: current, phase, blend }
                 }
             };
@@ -302,8 +361,8 @@ fn clamp(fraction: f32) -> f32 {
     }
 }
 
-/// The phase a frame shows of the row `key`, whose state in `newer` is `n` and has a clip
-/// that loops where `looping` (`README.md`, "Which phase a frame shows").
+/// The phase a frame shows, by the snapshots alone, of the row `key`, whose state in `newer`
+/// is `n` and has a clip that loops where `looping` (`README.md`, "Which phase a frame shows").
 fn shown_phase(
     newer: &PresentSnapshot,
     older: &PresentSnapshot,

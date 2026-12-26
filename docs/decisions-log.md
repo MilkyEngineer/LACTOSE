@@ -18747,3 +18747,29 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   row carries it, decided from `net-pack`'s figures" of the plan (D199), by no quantiser; the
   open ends of the rows "An unclaimed entity's `Velocity` travels whole (D199)" and "A host's
   upstream at thirty-two players (D199)" as far as they ask how a crowd is shown.
+- Addendum (lane `remote-pose`, 26 December 2026): *a held row is posed by its sample too, and a
+  sample whose two words are zero is a phase like any other.* The entry above gives the rule for a
+  row sampled as interpolated and says that every other row keeps the rule of the two snapshots.
+  That contradicts what it rules out, a pose taken from the newest row where it differs from its
+  sample, and the second sentence stands. The rule is now: a remote row whose slot held a state,
+  interpolated or held, is posed in the state its sample names, at the sample's phase. A row
+  sampled as missing, a row with no sample and a world with no remote view keep the rule of the
+  two snapshots.
+  - *Why a held row.* The buffer holds a row wherever the sampled time is before its first state,
+    which is at every spawn and every entry into relevance, and around a teleport. The root then
+    stands at the held state while the newest row runs on, so the pose led its root and stepped
+    back once the row was interpolated. The lane's review read it over eight walkers and 1,500
+    ticks: 94 steps back after a spawn, by up to 6 ticks, and 106 after a teleport, by up to 4.
+    Posed by the sample there is none.
+  - *Why zero is a phase.* `ReceivedPhase::NONE` is both words zero, which is also state 0 with no
+    blend at its start. The first build took it as no phase, so a character that stood there, with
+    a speed of zero, was posed by its newest row and showed its next motion early, then stepped
+    back by up to 4 ticks: 88 times in the review's run, and none now. The caller hands over the
+    samples only where the wire's form has a phase, so nothing else has to say so.
+  - *What it costs.* An entity that gains its `AnimState` after its first received state shows the
+    start of state 0 for one gap, since its states before that say zero.
+  - *What neither cures.* A transition from a state to itself leaves what the phase is of
+    unchanged. The newest row's blend is then drawn before the sample has reached the restart, and
+    the buffer runs the phase through the rest of the clip within one gap. The walker's machine
+    has no such transition; a machine that has one must cure it, with a word that tells one entry
+    of a state from the next.

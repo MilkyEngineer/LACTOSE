@@ -17,28 +17,29 @@ the render skeleton and the render clip.
 
 **Status: implemented for milestone 2**, as decision 5.5 of `docs/plans/milestone-2.md` scopes
 it, **and for milestone 3 the pose**, row `pose` of `docs/plans/milestone-3.md` (D186), **and
-the boom's collision**, row `boom` (D174's addendum of 22 December 2026). Every sentence under
-"Behaviour the signatures cannot express" is one a dependent crate may rely on;
-"Proof for milestone 2" and "Proof for milestone 3" name the test that holds each.
-Architecture sections 5.3, 12.4 and 13 are the design; where this file and the architecture
-disagree, the architecture wins and this file is wrong. `crates/present-api/README.md` (the
-snapshot, the triple buffer, the no-interpolate flag, events and publication),
-`crates/net-host/README.md` (the interpolation buffer and its sampler),
-`crates/renderer/README.md` (the remote batch, the latch, the palette and its layout) and
-`crates/anim/README.md` (a character's state, its phase and its blend) are the contracts this
-crate builds on and never restates.
+the boom's collision**, row `boom` (D174's addendum of 22 December 2026), **and for milestone 4
+a remote character's phase**, row `remote-pose` (D204). Every sentence under "Behaviour the
+signatures cannot express" is one a dependent crate may rely on; "Proof for milestone 2",
+"Proof for milestone 3" and "Proof for milestone 4" name the test that holds each. Architecture
+sections 5.3, 12.4 and 13 are the design; where this file and the architecture disagree, the
+architecture wins and this file is wrong. `crates/present-api/README.md` (the snapshot, the
+triple buffer, the no-interpolate flag, events and publication), `crates/net-host/README.md`
+(the interpolation buffer and its sampler), `crates/renderer/README.md` (the remote batch, the
+latch, the palette and its layout) and `crates/anim/README.md` (a character's state, its phase
+and its blend) are the contracts this crate builds on and never restates.
 
 Amending a signature is allowed in the change that needs it. Say so in the change
 description and list what changed, because `lactose-app` (the client's frame) is written
 against this surface. Row `boom` amended it: `BoomCollision` and `BoomView` are new,
 `PresentView` gained `boom`, and `CameraPose` gained `at` and `rest`, and its `boom` is no longer
-the rest length alone.
+the rest length alone. Row `remote-pose` amended it: `RemotePhase`, `RemotePhases` and
+`Presentation::phases` are new, and `Poses::pose` gained its last argument.
 
 ## Surface
 
 | Item | Purpose |
 |---|---|
-| `Presentation`, `Presentation::{new, frame, remote}` | The schedule of one shown world: what the remote sample keeps between frames. It runs once a frame on the pair the frame acquired, and lends the remote rows it sampled |
+| `Presentation`, `Presentation::{new, frame, remote, phases}` | The schedule of one shown world: what the remote sample keeps between frames. It runs once a frame on the pair the frame acquired, and lends the remote rows it sampled and the phase of each sample |
 | `PresentView`, `RemoteView` | What a frame is shown at: the frame's fraction, the row the camera follows, what its boom is held to, and the interpolation buffer and server time the remote rows are sampled at |
 | `ScheduleOutput` | What `frame` returns by value: the camera, and the count of remote rows left out |
 | `EventSink` | Where the frame's events go, each once: `emitted`, `cancelled` |
@@ -49,6 +50,7 @@ the rest length alone.
 | `Orbit`, `Orbit::{of, forward, yaw_rotation}` | The rig's yaw and pitch from the newest raw sample, and its directions |
 | `upload` | The remote rows written from the frame's job, in forked writes |
 | `Poses`, `Poses::{new, pose, hand_over}` | The frame's palettes, kept between frames: `pose` poses every character of the pair's newer snapshot in forked batches; `hand_over` gives each palette to the caller's closure |
+| `RemotePhase`, `RemotePhases` | What a sample says of one remote row beside its placement, the status and the phase; and what a client's replicated world is posed by: the frame's samples, with the two byte offsets in `AnimState` the wire's form reads a phase at |
 | `PoseCounts`, `HandOver` | What `pose` did with the characters (posed, and left out for each reason), and what `hand_over` gave (handed, and not handed for want of room) |
 | `RenderRigs`, `RenderRigs::{new, insert, remove}`, `RenderRig` | The table a character's render assets come from, by its state machine and its mesh: the mesh's render skeleton and the render clip of each state |
 | `RenderSkeleton`, `RenderJoint`, `JointPose`, `RenderSkeletonLoader` | The render skeleton kind: the joints of a skin, each with its parent, its rest and its inverse bind transform |
@@ -65,7 +67,8 @@ implementation's to reshape.
 | Audio, effects and the debug overlay (milestone 5) | Requests to start, cancellations to stop, each once | `EventSink::{emitted, cancelled}` |
 | The render side's scene and its latch (`lactose-app-client`, row `boom`) | The meshes of the regions the renderer holds, and the boom for the schedule's orbit and again for the latch's | `BoomCollision::admit(region, assets)` and `release(region)` where the renderer has answered `Ok`; `PresentView::boom`; `BoomCollision::boom(&pose, Orbit::of(&sample), radius)` for the sample the latch is handed |
 | `game-present`, lights and decals of a world that simulates | A presented row's placement at the frame's time | `interpolate` on the acquired pair |
-| `characters-picture` (milestone 3), the client's frame | The characters' palettes, made in `present` on the pair the frame acquired and handed to `Renderer::palette` between `open` and `prepare`, after the remote batch's writer is dropped; the rigs filled once, when the assets are published | `RenderRigs::insert(machine, mesh, RenderRig { skeleton, clips })`, the clips by the `StateIndex` of the state names the machine is built from; `Poses::pose(ctx, &pair, fraction, &rigs)`; `Poses::hand_over(\|kind, key, bones\| renderer.palette(kind, key, bones))`; `HandOver::exhausted`, the palettes the region had no room for |
+| `characters-picture` (milestone 3), the client's frame | The characters' palettes, made in `present` on the pair the frame acquired and handed to `Renderer::palette` between `open` and `prepare`, after the remote batch's writer is dropped; the rigs filled once, when the assets are published | `RenderRigs::insert(machine, mesh, RenderRig { skeleton, clips })`, the clips by the `StateIndex` of the state names the machine is built from; `Poses::pose(ctx, &pair, fraction, &rigs, None)`; `Poses::hand_over(\|kind, key, bones\| renderer.palette(kind, key, bones))`; `HandOver::exhausted`, the palettes the region had no room for |
+| `client-bin` (milestone 4), the replicated world's characters | Each remote character in the state and at the phase the buffer samples | On one pair, `Presentation::frame` with its `RemoteView`, then `Poses::pose(ctx, &pair, fraction, &rigs, Some(RemotePhases { samples: presentation.phases(), of, phase }))`, `of` and `phase` those of the session's `lactose_net::wire::PhaseForm`, whose component is `AnimState`. The prediction world's pose is given `None` |
 | `skin` (milestone 3) | A palette's rule, to read the pre-pass back against | "The pose" below; `BoneTransform` is the renderer's |
 | `tools/cook` | The two kinds' bytes and their loaders | `RenderSkeleton`, `RenderClip`, `encode`, `validate`, and the two loaders |
 
@@ -208,7 +211,10 @@ implementation's to reshape.
   whatever the flag says, and nothing is drawn between two samples.
 - Every remote instance with a placement is in the rows every frame, so the frame's remote
   batch writes each again after a `Client` full pass freed them (`lactose-renderer`, "Slots").
-- A frame with no `RemoteView` has no remote rows and drops the previous frame's placements.
+- `phases` has one entry for each row sampled, ascending by key, each key once, those left out
+  of `remote` among them: the sample's status and its phase as the buffer gave them.
+- A frame with no `RemoteView` has no remote rows and no phases, and drops the previous frame's
+  placements.
 - The sample allocates nothing in a steady frame: its buffers are kept between frames and grow
   only with the number of remote rows.
 
@@ -340,10 +346,10 @@ in `Poses`, and leave only through the caller's closure.
   the weight `(2^32 - f) 2^-32` taken in `f32`, which is one for a clip of 128 frames or
   fewer: its first frame.
 - Left out and counted in `PoseCounts`, each reason apart: `unrigged`, a row whose pair the
-  table does not hold; `unclipped`, a row whose state, or whose outgoing state while it blends,
-  has no clip. `posed` counts the palettes made.
+  table does not hold; `unclipped`, a row whose shown state, or whose outgoing state where a
+  blend is drawn, has no clip. `posed` counts the palettes made.
 - A row before its first advance (`AnimState::state()` is `None`) is posed at rest: each
-  joint's sample is its rest.
+  joint's sample is its rest. So is a remote row whose sample names no state.
 
 **Sampling one clip** at a phase: anim's rule (`Clip::sample`), in `f32`.
 
@@ -370,7 +376,9 @@ bind transform: a `BoneTransform` that takes a vertex of the mesh at rest to its
 the mesh's space (`lactose-renderer`, "Skinning"). A palette has the skeleton's joint count, in
 its order.
 
-**Which phase a frame shows.** The frame shows the pair at its fraction `f`, clamped as
+**Which phase a frame shows.** A remote character shows the phase its sample carries, by the rule
+of "A remote character's phase" below. Every other row shows a phase of the snapshots, by this
+one. The frame shows the pair at its fraction `f`, clamped as
 `interpolate` clamps it, to `[0, 1]` with NaN as one. `o` and `n` are the row's `AnimState`
 in the older and the newer snapshot.
 
@@ -402,9 +410,50 @@ in the older and the newer snapshot.
 - Why interpolate at all: a character's root is drawn at the frame's fraction (`interpolate`,
   and the renderer's own rule for an instance), so a pose at the tick rate would lag the root
   it is drawn on by up to a tick.
-- This is no interpolation of a remote phase, which stays `lactose-net-host`'s for milestone 4
-  (`lactose-anim`, "Presentation"). A `Client` world's rows get this rule over its snapshots as
-  they are.
+
+**A remote character's phase** (D204). A remote row's `AnimState` in the snapshot is the newest
+received, some ticks ahead of the time the row's root is sampled at, so a character's root and
+its pose are taken from one sample.
+
+- The rule holds for a row whose key has a sample in `RemotePhases` that is not `Missing`:
+  `Interpolated`, and `Held` too, whose root stands at the state it is held at, before the first
+  state after a spawn, around a teleport or past the newest. The row is posed from a copy of
+  the newer snapshot's `AnimState` in which the `u32` at the offset `of` and the `u32` at the
+  offset `phase` are the sample's. So the state shown is the one the sample names, at the
+  sample's phase, wherever the newest row stands and at every fraction. There is no return to
+  the newest row while the two differ: it is ahead of the root, and the phase would go back.
+- Where the sample's `of` is the row's own `u32` there, the copy is the row but for its phase,
+  and its blend is drawn as the row's. Where it is not, no blend is drawn: the outgoing state,
+  its phase and its weight belong to the state the row is in.
+- Every other row is posed by the rule before this one: a row sampled `Missing`, a row with no
+  sample, and every row where `pose` is given `None`, as it is for a world with no remote view
+  and for the prediction world.
+- The offsets are the caller's, from the wire's form, and this crate holds no value for them. An
+  offset that ends outside an `AnimState`, or a pair that is not of two of its words, is a
+  caller's defect and may panic. The sample's own values never do: each is valid in its word,
+  and one that names a state with no clip counts the row in `unclipped`.
+- What is left, as the walker's round of 300 ticks shows it (walk, idle, wave, idle: four
+  transitions, each a blend of 8 ticks), told every 4 ticks and sampled 6 ticks behind at 144
+  frames a second, 720 frames:
+  - The phase stands across a change of what is playing, at each transition and again at its
+    blend's end, since the word at `of` names the outgoing state too. Between two states of
+    different `of` the buffer gives the earlier's phase, and shows it for the 4 ticks between
+    them: 66 to 79 of the 720 frames, by the tick the telling begins on.
+  - Part of each blend is not drawn. The row is 2 to 6 ticks ahead of the sample, so its blend
+    is drawn only until the row's own ends: of the 68 frames at a time the server's character
+    blends, 48 to 63 draw none.
+- A transition from a state to itself, of which the walker's machine has none, leaves the word at
+  `of` as it was: the state is its own outgoing state in the blend of a restart, and with no
+  blend too. So the buffer takes the two entries for one, and the phase runs forward through the
+  rest of the clip and into the new entry within the gap between two received states; and the
+  newest row's blend is drawn before the sample has reached the restart. A machine with restarts
+  must cure both, with a word at `of` that tells one entry of a state from the next.
+- `RemotePhases` says that the form has a phase, so a sample of `ReceivedPhase::NONE`, both words
+  zero, is taken as what it is in such a form: state 0, with no blend, at its start. So a
+  character that stands there is posed there until its sample leaves. The cost: an entity that
+  gains its `AnimState` after its first received state, whose states before that say `NONE`,
+  shows the start of state 0 for one gap, until the sampled time reaches the first state that has
+  one.
 
 **The pose's bound.** The test holds a palette entry in `f32` within `(8 d + 32) 2^-24` of the
 same rule evaluated in `f64` on each of the turn's nine entries, `d` the skeleton's depth (the
@@ -431,7 +480,10 @@ rest, with no clip, every entry is the identity's within the bound.
   nothing, so the row list is kept between frames too.
 - A frame whose characters' joints fit the last frame's allocates nothing: the buffers grow
   only with the bones.
-- On any number of workers the palettes are the same bits: each is a function of its row alone.
+- On any number of workers the palettes are the same bits: each is a function of its row, and of
+  its sample where it has one, alone.
+- The samples and the rows are both in key order, so they are matched in one pass beside the
+  serial one: no map, and no memory but the list of phases `Presentation` keeps.
 
 **The hand-over**
 
@@ -450,14 +502,16 @@ rest, with no clip, every entry is the identity's within the bound.
 - The visual blend of a correction (milestone 4); the prediction world's copy shadowing the
   replicated one, tested when `Client` holds both worlds (milestone 4); UI animation, the audio
   listener and markers (milestone 5). Decision 5.5.
-- The presentation time of the remote rows: `RemoteView::at` is the caller's, from the clock
-  estimate, about two send intervals behind the newest received tick (net-host).
+- The presentation time of the remote rows: `RemoteView::at` is the caller's, from the
+  client's clock, about three send intervals behind the server time of the states then
+  arriving (net-host, D204).
 - Device sources: every proof drives the camera with scripted samples.
 - A blend between the ticks: a transition's outgoing phase and weight are the newer
   snapshot's at every fraction, so a blend steps at the tick rate, by one tick of its weight at
   most ("Which phase a frame shows").
-- Fitting the render skeleton to `SimPose` (feet, hands, a ragdoll); a remote character's phase
-  from the interpolation buffer (milestone 4).
+- The blend of a transition at the time a remote character is sampled at: the buffer carries one
+  phase, so what is drawn of a blend is the newest row's ("A remote character's phase").
+- Fitting the render skeleton to `SimPose` (feet, hands, a ragdoll).
 
 ## Proof for milestone 2
 
@@ -494,3 +548,17 @@ removed.
 | Threads | `four_workers_pose_what_one_does_bit_for_bit`: more rows than three batches, so the pose forks; on four workers the palettes are the bits one worker makes, at every snapshot |
 | Nothing of it is read by the simulation (architecture section 17) | The tiers: a backend crate, which no foundation or game crate may name, and in `[server_denylist]`: `cargo xtask tiers`. The boundary: outside `[lint_file_carriers]`, registering nothing in a world: `cargo xtask boundary`. No simulation read: neither kind is a `SimulationAsset`, and two `compile_fail` doctests of the crate root, `PinnedTable::get` of an `AssetRef<RenderSkeleton>` and of an `AssetRef<RenderClip>`, do not build (the workspace's doctests go from 35 to 37). No write back: the pose takes the pair by shared reference, writes no component and publishes nothing |
 | Cost (steering) | `cost.rs`, `pose_of_256_walkers`, ignored, run by hand in release: 256 walkers, a quarter blending between the two looping clips, their phases spread, posed for 1,440 frames paced at 144 Hz over a 60 Hz world, on one frame worker and on four; the median and 99th percentile of the pose, and of the pose with the hand-over to a counting closure, are printed, with the palette bytes a frame (786,432) and `skin`'s pre-pass arithmetic. No budget: the device's cost is `skin`'s. On an M1, load averages 2.23 3.30 7.20 before the run: one worker 565 µs median and 647 µs p99, four workers 206 µs and 248 µs; the hand-over adds under 2 µs |
+
+## Proof for milestone 4
+
+The tests are the module `pose/remote.rs` and a case of `cost.rs`.
+
+| What | How |
+|---|---|
+| A remote character in the state and at the phase its sample names | `a_remote_walkers_round_is_posed_in_the_state_and_at_the_phase_its_sample_names`: a walker of the session's script and machine, its `AnimState` at each tick from a `Server` world; a `Client` world told of it every 4 ticks, from each of the four ticks the telling can begin on, by the staged row and by a state pushed to the buffer with the phase read at the offsets the registry gives; 768 frames at 144 Hz sampled 6 ticks behind. Every frame is sampled `Interpolated`, is held to the `f64` reference in the state the character was last told in at the sampled time and at the sample's phase, with the row's blend where the two are of one state, and is not what the snapshots alone would show; in one state the phase never goes back; and the states are shown in the order walk, idle, wave, idle, walk |
+| The two remainders, counted | The same test, for each beginning of the telling, over the 720 frames of the round: those whose phase stands, those at a time the server's character blends which draw none, and those that draw one |
+| Every other row is posed by the snapshots, bit for bit | `a_row_with_no_sampled_state_is_posed_by_the_snapshots_and_every_other_by_its_sample`: rows whose phase the pair interpolates, posed with the samples and without, at four fractions: one with no slot, one whose slot was released and one whose slot never had a state are the same bits; beside them one sampled between two states, one held at its newest state, one held before a teleport and one whose words are both zero are not, and are the reference's at the sample; remote rows that are no characters are passed over; a frame with no remote view lends no phase and poses every row by the snapshots |
+| A held character's pose and root are of one tick | `a_held_character_is_posed_at_the_tick_its_root_is_drawn_at`: a walking character first told at tick 40 and teleported at 62, between two states, shown at 144 Hz from six ticks before the first: its root placed at `x` equal to the tick, each frame's phase is the walk's at the tick the root is drawn at, held in 24 frames, in 14 of them with a newer state staged, and it never goes back |
+| Standing at the start of state 0 | `a_character_that_stands_at_the_start_of_state_0_leaves_it_when_its_sample_does`: a state 0 whose speed is a parameter, zero and then one: posed at its start for as long as the sample is, 5 frames of them with a newest state that has left, and then onward and never back |
+| The clips a sampled row needs | `a_sampled_row_needs_the_clips_of_what_it_shows`: over a rig with no idle clip, the row left out is the one whose sample idles or whose drawn blend comes from the idle, not the one whose newest state does; a sample that names no state is posed at rest |
+| Cost (steering) | `cost.rs`, `pose_of_5k_remote_walkers`, ignored, run by hand in release: 5,000 remote walkers, each at a tick of its walk so that none blends either way, 200 frames, each posed by the snapshots and by the samples in alternating order, on one frame worker and on four. On an M1 under other load, three runs, load averages 23 to 28 over one minute: one worker 11.4 to 12.5 ms median by either, the samples 21 to 34 µs more within a frame; four workers 3.7 to 3.8 ms by either, the samples 42 to 45 µs more |

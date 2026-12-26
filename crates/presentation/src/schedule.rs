@@ -9,7 +9,7 @@ use lactose_present_api::{InstanceRow, PresentFrame};
 
 use crate::boom::BoomView;
 use crate::camera::CameraPose;
-use crate::remote::RemoteRows;
+use crate::remote::{RemotePhase, RemoteRows};
 
 /// Where a frame's presentation events go: audio, effects and the debug overlay take them
 /// from here. The schedule calls it from the frame's job, once per event and frame.
@@ -116,5 +116,14 @@ impl Presentation {
     #[must_use]
     pub fn remote(&self) -> &[InstanceRow] {
         self.remote.rows()
+    }
+
+    /// The status and the phase of each sample of the last [`frame`](Self::frame), ascending
+    /// by key, each key once: what [`Poses::pose`](crate::Poses::pose) poses a remote
+    /// character by, on the same pair. Every row the frame sampled has one, those it left out
+    /// among them. Empty where [`remote`](Self::remote) is for want of a [`RemoteView`].
+    #[must_use]
+    pub fn phases(&self) -> &[RemotePhase] {
+        self.remote.phases()
     }
 }
