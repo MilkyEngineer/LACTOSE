@@ -16,7 +16,9 @@ use lactose_net_host::{QuantisedPosition, QuantisedRotation};
 
 use super::bytes::{Length, Reader, Sink, append, ascending, invalid};
 use super::datagrams::{read_header, write_header};
-use super::{StateDatagram, WireComponent, WireRow, WireSchema, WireSpawn, WireValue};
+use super::{
+    StateDatagram, TransformForm, WireComponent, WireRow, WireSchema, WireSpawn, WireValue,
+};
 
 const SPAWNS: u8 = 1;
 const MOVES: u8 = 2;
@@ -352,6 +354,13 @@ impl WireSchema {
             .ok_or_else(|| invalid("a quantised value of a component with no transform"))?;
         let (translation, rotation) = (usize::from(form.translation), usize::from(form.rotation));
         Ok((translation..translation + size_of::<Vec3>(), rotation..rotation + size_of::<Quat>()))
+    }
+
+    /// The translation in `bytes`, one value of the component that `form`, this schema's
+    /// transform, names.
+    pub(crate) fn translation(&self, form: TransformForm, bytes: &[u8]) -> Vec3 {
+        let at = usize::from(form.translation);
+        read(&bytes[at..at + size_of::<Vec3>()])
     }
 
     /// The component as the wire carries it, from `bytes`, one value of it as a gather gives

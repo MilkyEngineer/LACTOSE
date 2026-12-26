@@ -217,6 +217,7 @@ impl Replication {
             atlas: atlas(&model.relevant),
             budget,
             join: JoinBudget { packets_per_second: 1200, clients: 4 },
+            unclaimed_omits: BTreeSet::new(),
         });
         packer.handle(PackerInput::Connected { connection: CONNECTION });
         packer.handle(PackerInput::Admit {

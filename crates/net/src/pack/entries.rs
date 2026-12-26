@@ -11,7 +11,8 @@ use lactose_net_host::packet::EntityHandle;
 use lactose_net_host::wire::STATE_FIXED_BYTES_MAX;
 
 use super::mirror::MirrorEntity;
-use super::tick_after;
+use super::state::room;
+use super::{PackerConfig, tick_after};
 use crate::wire::{StateDatagram, WireRow, WireSchema, WireSpawn};
 
 const SECTION_BYTES: usize = 1 + 2;
@@ -42,15 +43,16 @@ impl Sizes {
     ///
     /// Of an entity nothing is acknowledged of: a spawn; a move to where it resides, since
     /// the client may hold it elsewhere; and a removal of every component it no longer has.
-    /// Of any other: what changed since, and every row if it is claimed. A statement goes
-    /// beside a claimed one.
+    /// Of any other: what changed since, less what the configuration leaves out, and every
+    /// row if it is claimed. A statement goes beside a claimed one.
     fn of(
-        schema: &WireSchema,
+        config: &PackerConfig,
         key: StableKey,
         entity: &MirrorEntity,
         claimed: bool,
         acked: Option<Tick>,
     ) -> Self {
+        let schema = &config.schema;
         let value =
             |component, bytes: &[u8]| schema.component_bytes(component, bytes.len(), claimed);
         let removals = removed(entity, acked).count() * (HANDLE_BYTES + ID_BYTES);
@@ -58,8 +60,7 @@ impl Sizes {
         let statements = if claimed { HANDLE_BYTES + 1 + transient } else { 0 };
         if acked.is_none() {
             let origin = if let StableKey::Predicted(_) = key { ORIGIN_BYTES } else { 0 };
-            let components =
-                changed(entity, None).map(|(component, _, bytes)| value(component, bytes));
+            let components = every(entity).map(|(component, _, bytes)| value(component, bytes));
             Self {
                 spawns: HANDLE_BYTES
                     + ID_BYTES
@@ -74,7 +75,7 @@ impl Sizes {
                 ..Self::default()
             }
         } else {
-            let rows = changed(entity, acked.filter(|_| !claimed));
+            let rows = update(entity, acked.filter(|_| !claimed), config);
             let row = |(component, _, bytes)| HANDLE_BYTES + value(component, bytes) + TICK_BYTES;
             Self { rows: rows.map(row).sum(), removals, statements, ..Self::default() }
         }
@@ -106,21 +107,31 @@ impl Sizes {
 /// The most bytes a datagram of nothing else needs for the entity as it is: for a client
 /// whose player has claimed it, the larger of its spawn, whose head a row lacks, and a row
 /// of every component, each with a handle and a tick, beside every removal.
-pub(super) fn largest(schema: &WireSchema, key: StableKey, entity: &MirrorEntity) -> usize {
-    let whole = Sizes::of(schema, key, entity, true, None);
+pub(super) fn largest(config: &PackerConfig, key: StableKey, entity: &MirrorEntity) -> usize {
+    let whole = Sizes::of(config, key, entity, true, None);
     // Of rows acknowledged at the entity's last change no removal is owed.
-    let rows = Sizes::of(schema, key, entity, true, Some(entity.changed));
+    let rows = Sizes::of(config, key, entity, true, Some(entity.changed));
     whole.total().max(Sizes { removals: whole.removals, ..rows }.total())
 }
 
-/// The entity's rows, those alone that changed after `since` if it is given.
-fn changed(
-    entity: &MirrorEntity,
+/// The entity's rows, each with the tick it changed at.
+fn every(entity: &MirrorEntity) -> impl Iterator<Item = (ComponentKey, Tick, &[u8])> {
+    entity.rows.iter().map(|(&component, row)| (component, row.changed, row.bytes.as_slice()))
+}
+
+/// The rows an update holds: every one, or if `since` is given those that changed after it,
+/// one the configuration leaves out only if the entity gained the component after it.
+fn update<'a>(
+    entity: &'a MirrorEntity,
     since: Option<Tick>,
-) -> impl Iterator<Item = (ComponentKey, Tick, &[u8])> {
-    let rows = entity.rows.iter();
-    rows.filter(move |(_, (at, _))| since.is_none_or(|since| tick_after(*at, since)))
-        .map(|(&component, (at, bytes))| (component, *at, bytes.as_slice()))
+    config: &'a PackerConfig,
+) -> impl Iterator<Item = (ComponentKey, Tick, &'a [u8])> {
+    every(entity).filter(move |(component, changed, _)| {
+        since.is_none_or(|since| {
+            let omitted = config.unclaimed_omits.contains(component);
+            tick_after(if omitted { entity.rows[component].gained } else { *changed }, since)
+        })
+    })
 }
 
 /// The components the entity lost, those alone it lost after `since` if it is given.
@@ -151,7 +162,7 @@ pub(super) fn spawn(
         origin,
         region: entity.region,
         claimed,
-        components: changed(entity, None).map(component).collect(),
+        components: every(entity).map(component).collect(),
     }
 }
 
@@ -162,16 +173,16 @@ pub(super) fn statement(entity: &MirrorEntity) -> Vec<ComponentKey> {
 
 /// A state datagram as it fills.
 pub(super) struct Draft<'a> {
-    schema: &'a WireSchema,
+    config: &'a PackerConfig,
     datagram: StateDatagram,
     used: Sizes,
     room: usize,
 }
 
 impl<'a> Draft<'a> {
-    /// `datagram`, which has no entry yet, with `room` bytes for its entries.
-    pub(super) fn new(schema: &'a WireSchema, datagram: StateDatagram, room: usize) -> Self {
-        Self { schema, datagram, used: Sizes::default(), room }
+    /// `datagram`, which has no entry yet.
+    pub(super) fn new(config: &'a PackerConfig, datagram: StateDatagram) -> Self {
+        Self { config, datagram, used: Sizes::default(), room: room(config) }
     }
 
     /// Whether so little room is left that no entity's entries fit: the least of them is a
@@ -217,17 +228,19 @@ impl<'a> Draft<'a> {
         claimed: bool,
         acked: Option<Tick>,
     ) -> bool {
-        if !self.take(Sizes::of(self.schema, key, entity, claimed, acked)) {
+        if !self.take(Sizes::of(self.config, key, entity, claimed, acked)) {
             return false;
         }
+        let schema = &self.config.schema;
         let state = &mut self.datagram;
         if acked.is_none() {
-            state.spawns.push(spawn(self.schema, key, entity, handle, claimed));
+            state.spawns.push(spawn(schema, key, entity, handle, claimed));
             state.moves.push((handle, entity.region));
         } else {
             let region = (!claimed).then_some(entity.region);
-            for (component, tick, bytes) in changed(entity, acked.filter(|_| !claimed)) {
-                let component = self.schema.component(component, bytes, region);
+            for (component, tick, bytes) in update(entity, acked.filter(|_| !claimed), self.config)
+            {
+                let component = schema.component(component, bytes, region);
                 state.rows.push(WireRow { handle, component, tick });
             }
         }
@@ -260,7 +273,10 @@ impl<'a> Draft<'a> {
         state.key_tombstones.sort_by_key(|&(key, _)| key);
         state.statements.sort_by_key(|(handle, _)| handle.index);
         let start = out.len();
-        self.schema.encode_state(&state, out).expect("a packer orders and measures what it sends");
+        self.config
+            .schema
+            .encode_state(&state, out)
+            .expect("a packer orders and measures what it sends");
         let unacknowledged = if state.header.ack.is_none() { ACK_BYTES } else { 0 };
         debug_assert_eq!(
             out.len() - start + unacknowledged,

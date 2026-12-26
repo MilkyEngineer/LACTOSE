@@ -5,14 +5,24 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use lactose_core::{ComponentKey, NetId, PlayerId, StableKey, Tick};
 use lactose_ecs::{RegionId, StructuralChange};
+use lactose_math::Vec3;
 use lactose_net_api::StagingFrame;
 
-use super::entries;
+use super::{PackerConfig, entries, state};
 use crate::wire::WireSchema;
 
 /// The most components an entity's entries may count: each list of them has a length of
 /// one byte on the wire.
 const MOST_COMPONENTS: usize = u8::MAX as usize;
+
+/// One replicated row.
+pub(super) struct MirrorRow {
+    /// The tick of the frame that last changed it.
+    pub(super) changed: Tick,
+    /// The tick of the frame in which the entity gained the component, by its spawn or later.
+    pub(super) gained: Tick,
+    pub(super) bytes: Vec<u8>,
+}
 
 /// One entity.
 pub(super) struct MirrorEntity {
@@ -21,12 +31,14 @@ pub(super) struct MirrorEntity {
     /// The tick of the gathered frame that put it there: its spawn's, or its last move's. A
     /// document of the region cut at or after it placed the entity.
     pub(super) since: Tick,
-    /// Each replicated row: the tick of the frame that last changed it, and its bytes.
-    pub(super) rows: BTreeMap<ComponentKey, (Tick, Vec<u8>)>,
+    pub(super) rows: BTreeMap<ComponentKey, MirrorRow>,
     /// Each replicated component removed since it last had a row, with the frame's tick.
     pub(super) removed: BTreeMap<ComponentKey, Tick>,
-    /// The latest of the ticks in `rows` and `removed`.
+    /// The latest tick of a change in `rows` and `removed`.
     pub(super) changed: Tick,
+    /// The same without the changes that an update leaves out of an unclaimed entity: what
+    /// makes one due.
+    pub(super) told: Tick,
     /// The transient components a statement names.
     pub(super) transient: BTreeSet<ComponentKey>,
     /// The player that has claimed it.
@@ -49,6 +61,7 @@ impl MirrorEntity {
             rows: BTreeMap::new(),
             removed: BTreeMap::new(),
             changed: since,
+            told: since,
             transient: BTreeSet::new(),
             claim: None,
             net,
@@ -60,6 +73,12 @@ impl MirrorEntity {
     /// `NetId` a spawn carries.
     pub(super) fn nameable(&self) -> bool {
         self.fits && self.net.is_some()
+    }
+
+    /// Where its transform has it, if it has one.
+    pub(super) fn translation(&self, schema: &WireSchema) -> Option<Vec3> {
+        let form = schema.form().transform?;
+        self.rows.get(&form.component).map(|row| schema.translation(form, &row.bytes))
     }
 }
 
@@ -111,13 +130,9 @@ impl Mirror {
         self.get(key).is_some_and(|entity| entity.claim == Some(player))
     }
 
-    /// Takes one gathered frame. `room` is what a state datagram has for its entries.
-    pub(super) fn absorb(
-        &mut self,
-        frame: &StagingFrame,
-        schema: &WireSchema,
-        room: usize,
-    ) -> Absorbed {
+    /// Takes one gathered frame.
+    pub(super) fn absorb(&mut self, frame: &StagingFrame, config: &PackerConfig) -> Absorbed {
+        let (schema, room) = (&*config.schema, state::room(config));
         let tick = frame.tick;
         self.tick = Some(tick);
         let mut absorbed = Absorbed::default();
@@ -149,7 +164,7 @@ impl Mirror {
                         && entity.rows.remove(&component).is_some()
                     {
                         entity.removed.insert(component, tick);
-                        entity.changed = tick;
+                        (entity.changed, entity.told) = (tick, tick);
                         resized.insert(key);
                     }
                 }
@@ -168,12 +183,17 @@ impl Mirror {
             }
             let entity = self.entities.get_mut(&row.key).expect("inserted above");
             entity.changed = tick;
-            if let Some((changed, bytes)) = entity.rows.get_mut(&row.component) {
-                *changed = tick;
-                bytes.clear();
-                bytes.extend_from_slice(row.bytes);
+            if let Some(held) = entity.rows.get_mut(&row.component) {
+                held.changed = tick;
+                held.bytes.clear();
+                held.bytes.extend_from_slice(row.bytes);
+                if !config.unclaimed_omits.contains(&row.component) {
+                    entity.told = tick;
+                }
             } else {
-                entity.rows.insert(row.component, (tick, row.bytes.to_vec()));
+                let held = MirrorRow { changed: tick, gained: tick, bytes: row.bytes.to_vec() };
+                entity.rows.insert(row.component, held);
+                entity.told = tick;
                 entity.removed.remove(&row.component);
                 resized.insert(row.key);
             }
@@ -199,7 +219,7 @@ impl Mirror {
             let Some(entity) = self.entities.get_mut(&key) else { continue };
             entity.fits = entity.rows.len() <= MOST_COMPONENTS
                 && entity.transient.len() <= MOST_COMPONENTS
-                && entries::largest(schema, key, entity) <= room;
+                && entries::largest(config, key, entity) <= room;
             if !entity.nameable() {
                 absorbed.unnameable.insert(key);
             }

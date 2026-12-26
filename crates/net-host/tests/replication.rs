@@ -188,7 +188,8 @@ fn a_malformed_packet_changes_nothing_and_is_not_acknowledged() {
 fn the_client_converges_under_churn_loss_reorder_resyncs_and_claims() {
     let executor = executor(2);
     let mut returned_in_all = 0;
-    for seed in [1_u64, 2, 3] {
+    // Seeds whose departures come over this model and over a packer, by region or by metres.
+    for seed in [3_u64, 10, 11] {
         let mut replication = Replication::new(LayoutConfig::default(), 40, &[R1, R2], seed);
         let mut cooked = CookedChurn::new(&mut replication, 560..690);
         replication.link = LinkConfig::POOR;

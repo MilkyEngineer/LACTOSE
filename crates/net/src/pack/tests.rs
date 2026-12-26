@@ -29,6 +29,8 @@ mod joins;
 )]
 mod model;
 #[cfg(not(miri))]
+mod rates;
+#[cfg(not(miri))]
 mod runs;
 #[cfg(not(miri))]
 mod sessions;
@@ -36,6 +38,8 @@ mod sessions;
 mod stream;
 #[cfg(not(miri))]
 mod unfit;
+#[cfg(not(miri))]
+mod updates;
 
 #[cfg(not(miri))]
 #[path = "../../../net-host/tests/clumps.rs"]

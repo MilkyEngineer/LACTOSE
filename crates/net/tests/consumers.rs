@@ -182,6 +182,7 @@ fn packer_config(schema: Arc<WireSchema>, atlas: RegionAtlas) -> PackerConfig {
         atlas,
         budget: SendBudget::default(),
         join: JoinBudget::default(),
+        unclaimed_omits: BTreeSet::new(),
     }
 }
 

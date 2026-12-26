@@ -186,6 +186,7 @@ impl Session {
             atlas: row(&regions),
             budget: setup.budget,
             join: JoinBudget { clients: setup.places, ..JoinBudget::default() },
+            unclaimed_omits: BTreeSet::new(),
         };
         let side = Side { mode: RegionMode::Simulated, assets: None };
         let mut session = Self {

@@ -208,6 +208,7 @@ impl Hand {
             atlas: row(regions),
             budget: SendBudget { packets_per_second: 60, ..SendBudget::default() },
             join: JoinBudget::default(),
+            unclaimed_omits: BTreeSet::new(),
         })
     }
 

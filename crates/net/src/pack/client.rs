@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use lactose_core::{PlayerId, StableKey, Tick};
 use lactose_ecs::RegionId;
+use lactose_math::Vec3;
 use lactose_net_api::{RegionChange, RegionRelevance, Tombstone, TombstoneCause};
 use lactose_net_host::ClientInterest;
 use lactose_net_host::interest::{ReadyOutcome, RegionLeft};
@@ -14,6 +15,7 @@ use lactose_net_host::message::{ClientReady, EndReason, MessageSequence};
 use lactose_net_host::transport::ConnectionId;
 use lactose_net_host::wire::{CLOSE_REPEATS, FRAGMENT_PAYLOAD_BYTES, MAX_FRAGMENTS_PER_MESSAGE};
 
+use super::distance::LastSends;
 use super::frames::Frames;
 use super::mirror::{Absorbed, Effect, Mirror};
 use super::state::Stream;
@@ -51,6 +53,8 @@ pub(super) struct Client {
     pub(super) entity: StableKey,
     /// The region the entity resided in when it was last in one of the atlas.
     pub(super) home: Option<RegionId>,
+    /// Where its transform had it when it last had one.
+    pub(super) own_at: Option<Vec3>,
     channel: ChannelSender,
     next_fragment: Option<Instant>,
     /// The regions held unavailable to the client, each with the count of gathered frames
@@ -62,6 +66,7 @@ pub(super) struct Client {
     pub(super) entering: BTreeMap<RegionId, CutId>,
     pub(super) frames: Frames,
     pub(super) stream: Stream,
+    pub(super) last_sends: LastSends,
     /// Why the connection ends, once it does.
     pub(super) end: Option<EndReason>,
 }
@@ -78,6 +83,7 @@ impl Client {
             interest: ClientInterest::new(player, connection, shared.config.budget),
             entity,
             home: None,
+            own_at: None,
             channel: ChannelSender::new(Direction::ToClient),
             next_fragment: None,
             unavailable: BTreeMap::new(),
@@ -85,9 +91,10 @@ impl Client {
             entering: BTreeMap::new(),
             frames: Frames::default(),
             stream: Stream::default(),
+            last_sends: LastSends::default(),
             end: None,
         };
-        client.find_home(shared);
+        client.find_own(shared);
         client
     }
 
@@ -224,13 +231,14 @@ impl Client {
 
     // ---- Regions ----
 
-    /// Notes where the player's own entity is, if the atlas has the place.
-    pub(super) fn find_home(&mut self, shared: &Shared) {
-        if let Some(region) = shared.mirror.region_of(self.entity)
-            && shared.config.atlas.cell(region).is_some()
-        {
-            self.home = Some(region);
+    /// Notes where the player's own entity is: its region, if the atlas has it, and its
+    /// translation, if it has one. What it lacks stands as it was last.
+    pub(super) fn find_own(&mut self, shared: &Shared) {
+        let Some(own) = shared.mirror.get(self.entity) else { return };
+        if shared.config.atlas.cell(own.region).is_some() {
+            self.home = Some(own.region);
         }
+        self.own_at = own.translation(&shared.config.schema).or(self.own_at);
     }
 
     /// Whether the player's own entity is in the mirror, in a region of the atlas.
