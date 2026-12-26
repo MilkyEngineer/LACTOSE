@@ -1013,10 +1013,12 @@ dependencies = [
  "lactose-math",
  "lactose-net-api",
  "lactose-net-host",
+ "lactose-predict",
  "lactose-reflect",
  "lactose-sim",
  "lactose-task",
  "sha2",
+ "tracing",
  "zstd",
 ]
 
