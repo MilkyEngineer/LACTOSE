@@ -17413,6 +17413,112 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   - What would change it: `check` on x86-64 finding other bytes for a frame, and then the frame is
     no part of what two builds agree on; a server with more joins at once than one thread
     compresses inside a send interval.
+- Addendum (lane `net-pack`, 26 December 2026): *the server's sender and the server's end are
+  built, and building them settled what the text of the packer left open.* No function's signature
+  moved. `ServerSession::inputs` is `net-input`'s, and until then an input datagram gives the
+  packer its acknowledgement and the session nothing.
+  - *No state datagram leaves between the request of a full frame's cut and its answer.* The text
+    had them sent until the cut. The answer names the tick of the frame given last, so one sent
+    between the two may be of the very tick the frame is cut at. A client that awaits no frame
+    then, since a gather's frame answered its request on the way, stages it, and is handed a full
+    frame no newer than what it staged. Seeded runs met it. The silence is as long as the server
+    takes to answer. The other half of the rule came of the review: the packer may run twice at one
+    tick with a client's request between, so a client that was sent something of the frame given
+    last, a state datagram or a cut, is given no place before the next. Those behind it
+    are let by, and not for one tick alone: the receipt that frees a place usually comes after the
+    tick's datagrams have left, so a client that asks for a resync is passed each time a place comes
+    free that way, for as long as others ask (58 ticks and 28 joiners at a budget of one place, in the
+    review's probe). Holding the place back would answer no join on a server that does not tick.
+  - *What is given between a frame's cut and its queueing goes by its stamp and not by its time.*
+    Stamped after the cut it waits behind the frame; at or before it, it is in the frame and is not
+    sent, though it came later. The session's `Irrelevant` waits like the rest, and the region
+    leaves behind the frame. What was given before the cut and holds from a tick after it, a time
+    scale, a failure, is queued behind the frame as well: a client admitted between the two was
+    told of it by neither.
+  - *A region's message that finds no room in the channel goes the way of one that fits no message,
+    and the channel keeps a reserve so that this is rare.* The region leaves that client and is asked
+    for again after a second. A client that reports slowly, whose own frame, with sixteen regions
+    behind it, passes `MAX_UNREPORTED_BYTES`, lost its connection by the text, which kept that for a
+    peer that breaks the channel. A region's document, and its `Assets` past one fragment, are queued
+    only if a message of the greatest length, 1,024 of the channel's 3,515 fragments, still fits
+    behind them, which a full frame may be. No region is asked for while there is room for less than
+    two such messages. The first form asked at any room, and in the review's runs one slow client had
+    1,093 documents made in 183 seconds before its connection ended, and another lost its own region
+    for 60 seconds, which a `Mode` of a few bytes was enough to take. A change
+    of one fragment, as every `Mode` is, is queued whatever the reserve, since a region leaves by a
+    message as large. So a held region, the player's own among them, is lost to a slow channel only by
+    an `Assets` of more than a fragment that finds no room. Any other message past the channel's cap
+    still ends the connection, and so does a client that reports so little that its full frames alone
+    fill it.
+  - *A client that acknowledges nothing is cut a full frame* once the entities it is named and owed
+    the end of pass twice `MAX_ENTITIES_PER_CLIENT`, as if it had asked for one: under the same
+    spacing, and for a place in its turn. Each datagram walks and sorts what is owed, and only the
+    65,536 handles bounded it: one `pack` was read at 1.8 ms for 10,000 entries, 6.7 for 30,000 and 19
+    for 60,000 (the review's reading, on a machine at load averages of 12 to 21). Between two frames
+    it is owed what the server destroys in `RESYNC_SPACING_TICKS`. An honest client meets the rule
+    too, by a move or a churn that owes more at once than its budget tells. In the review's test build,
+    at the default send budget: none at 1,200 destroyed a second, bursts of two seconds' loss among
+    them; from 1,800 again and again, 7 in 40 seconds at 3,600, a rate that ends the connection without
+    the rule; and at jumps of three regions every 330 ticks, 3,000 entities a region and a radius of
+    one, 8 frames in 10 jumps, the player's own region unready for 243 ticks against 74. The scenes of
+    today, of 305 entities, are far from both.
+  - *Three smaller ones of the review.* Nothing more of a region is sent once a change that waited for
+    its document has made it leave. A `ClientReady` for a document that is not queued is ignored: it
+    echoes a stamp nobody was sent. A region left out of an earlier cut that is now the player's own is
+    asked for at once; the frame waits its second only when the present cut's document of it is
+    refused.
+  - *The most that one datagram must carry of an entity is the larger of two,* each beside its
+    removals and its statement: its spawn with its move, or every component as a row. The text
+    named the second alone, and an entity of few and small components is larger as a spawn, whose
+    head no row has.
+  - *A mailbox at its cap drops a datagram and keeps a message.* One sentence said it dropped "that
+    connection's next entry"; another, that a message is not taken while there is no room. The
+    second holds: a message that is not taken is not reported, and its sender sends it again.
+  - *A connection that is over before it is reported is nobody's.* The network half reads its key
+    in the pass that made it, and one whose link has ended by then has none; and one whose end the
+    session half holds by the `poll` that would report it is not reported either. So every
+    connection a `poll` reports made can be admitted until the next, and no player loses its seat
+    to one whose end the session half holds by that `poll`. One that ends between the `poll` and the
+    `admit` still takes the seat, and the next `poll` reports its end.
+  - *An end's datagrams leave in the pass that ends it, as far as one pass may go for one peer,* 28
+    of the 32 with the room for the reason kept. What does not is dropped and counted unsent. In
+    another pass it would leave behind the reason, for a connection that is closed.
+  - *Whoever loses its seat is reported so.* The connection a trade takes the seat from ends as
+    `Local(SeatTaken)` at the session, though the link ended first or the packer said why: the
+    session decided it, and `app` reads one cause for one thing.
+  - *What the join budget costs, read (decision 5.2's first figure).* Over
+    `walkers` from tick 604 on: 32 players, 305 entities in sixteen regions, all relevant, the
+    default budgets, a link of 100 ms round trip, 8 ms of jitter and 1% of loss each way. The
+    frame is 521,176 bytes as it stands and 28,834 to 29,519 as one zstd frame, 25 fragments.
+    Alone, in each of twelve joins, its last fragment leaves 28 ticks after the join and it is
+    whole at the client after 31. With eight joining at once, in twelve rounds, the first four's
+    last fragments leave after 28 or 29 ticks and the other four's after 64 to 81, and the last
+    client has its frame whole after 85; 28 of the 2,400 fragments were sent again. Under 50 kB
+    and under a second and a half, so the count of four and the rate stand. What the content
+    lacks of the milestone's session: a player is a row of the sketch and has no character or
+    capsule, nobody crosses a border, and the probe makes the documents in the tick that asks
+    for them, where a server's background work adds its own ticks to each of these.
+  - *What a pass of the packer costs:* 0.54 ms at the median for 32 clients
+    over the same scene, 0.81 at the 95th percentile, 0.85 at the 99th and 1.18 at the most,
+    over 1,200 ticks, two runs. Making the sixteen documents of a cut takes the caller 0.36 ms,
+    0.48 at the most. Release, on the Apple M1, at load averages of 2.4 to 2.7.
+  - *What `Velocity` takes of a state datagram:* 222 bytes of the 1,092, 20%, in 4.6 rows
+    of 48 bytes; `Transform` 92, quantised, `AnimState` 127 and `AnimParams` 279. The rest is
+    heads, handles and keys. Every datagram is full: the crowd changes more in a tick than the
+    default budget carries in a second. One has 5.28 of the 256 walkers, 207 bytes each, so 1.6
+    seconds pass between two sends of one walker, and 1.9 between two of its transform, which 87% of
+    the sends carry. Both are the budget's arithmetic and means over the crowd under the present
+    weights, by which one in the player's region gains four times what one beyond the regions beside it
+    gains and one in a region beside it twice. D204 settles how a crowd is shown, and the row
+    on a host's upstream holds the numbers.
+  - *Miri runs the crate in three entries by target,* its unit tests, where the network thread, the
+    loopback and the server end's three parts share memory, its integration tests and its doc
+    tests, and `[miri_split]` holds them complete. As one job the run took 15 minutes on a loaded
+    M1.
+  - What would change it: `net-32`'s own frame over 50 kB, which the join budget's rate follows; a
+    server whose documents take so long that the silence at a cut is heard by the clock's
+    estimator; and, for the packer's cost, more clients than one thread serves inside a send
+    interval, whose answer is the list of dirty rows that co-located clients share.
 
 **D201. The session's surface in `lactose-sim` and `lactose-app`: a journal of whole segments chained by their checksums, with a header a replay builds from, readiness as a field of the frame, a server with clients whose seats are named by a key, a client with two worlds, one table of what it does with a region's content and a model of that table as a test, a hold on an exact table in `lactose-asset-api`, a boundary build ID read from the tree, and the policy's table for a session.** A facade: the signatures are final, the bodies are `todo!()` and reached by no path that stood, and no recorded stream moves. The contract is `crates/sim/README.md`, "Readiness" and "Journal replay", `crates/app/README.md`, "The session", and `crates/asset-api/README.md`, "Residency", *A hold on a table*; `crates/sim/tests/session.rs` and `crates/app/tests/session.rs` are what each lane writes against it, and `crates/app/tests/content.rs` is the model of a region's content, which runs. Lanes `journal`, `hold`, `table-hold`, `server-net` and `client-worlds` build it.
 

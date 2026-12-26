@@ -70,15 +70,25 @@ jobs:
           - name: net-host
             key: net-host
             args: '-p lactose-net-host --test integration -- interpolation::'
-          # The network thread of lactose-net: its stop flag and the slot its half comes back
-          # through, the half's mailbox and the loopback's queues, under four seeds; and beside
-          # them its handshake, caps, impaired link, parsers and reliable channel, on one thread
-          # each. A test that opens a socket is ignored under Miri, which has none, and so is one
-          # that calls zstd, which is C.
+          # `lactose-net` in three, by target. Its unit tests hold what its threads share: the
+          # network thread's stop flag and the slot its half comes back through, the loopback's
+          # queues, and the server end's three mailboxes, with the network half, the session half
+          # and the packer's task each on a thread of its own. Its integration tests hold its
+          # handshake, caps, impaired link, parsers and reliable channel, on one thread each. Both
+          # run under four seeds. A test that opens a socket is ignored under Miri, which has
+          # none, and so is one that calls zstd, which is C: the packer's tests are compiled out
+          # for it. As one job the two took 15 minutes on a loaded M1, 4 and 7 of them running.
+          - name: net, the threads
+            key: net-lib
+            args: -p lactose-net --lib
+            miriflags: -Zmiri-many-seeds=0..4
           - name: net
             key: net
-            args: -p lactose-net
+            args: -p lactose-net --test integration --test hostile
             miriflags: -Zmiri-many-seeds=0..4
+          - name: net, doc
+            key: net-doc
+            args: -p lactose-net --doc
           # The null RHI backend's threads: its races, its drops that wait for a pending submit
           # and its wakes. As one job it took 24 minutes on a loaded M1, too near the timeout on
           # a runner of unknown speed, so it runs in four: the suite's cases, which take most

@@ -10,9 +10,10 @@
 //!
 //! # Status
 //!
-//! [`transport`], [`random`], [`thread`], [`wire`] and [`channel`] are built. The rest is
-//! facade: every signature is final and every body is `todo!()`. The lanes that build it are
-//! named in the README, part by part.
+//! [`transport`], [`random`], [`thread`], [`wire`], [`channel`], [`pack`] and [`server`]
+//! are built, but for [`server::ServerSession::inputs`]. The rest is facade: every signature
+//! is final and every body is `todo!()`. The lanes that build it are named in the README,
+//! part by part.
 //!
 //! # Where to start
 //!
@@ -43,6 +44,7 @@ pub mod channel;
 pub mod client;
 pub mod clock;
 pub mod input;
+mod mailbox;
 pub mod pack;
 pub mod random;
 pub mod receive;

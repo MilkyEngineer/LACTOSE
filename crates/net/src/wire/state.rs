@@ -6,7 +6,8 @@ use core::cmp::Reverse;
 use core::ops::Range;
 
 use lactose_core::{ComponentKey, Error, Result, Tick};
-use lactose_math::{Quat, Vec3};
+use lactose_ecs::RegionId;
+use lactose_math::{Canonical, Quat, Vec3};
 use lactose_net_api::{Tombstone, TombstoneCause};
 use lactose_net_host::packet::EntityHandle;
 use lactose_net_host::transport::MAX_DATAGRAM_BYTES;
@@ -34,6 +35,8 @@ const LEAST_TOMBSTONE: usize = 17;
 const LEAST_KEY_TOMBSTONE: usize = 22;
 const LEAST_STATEMENT: usize = 5;
 const LEAST_COMPONENT: usize = 9;
+/// A `QuantisedPosition` and a `QuantisedRotation`.
+const QUANTISED_TRANSFORM_BYTES: usize = 3 * 4 + 4 * 2;
 const COMPONENT_KEY_BYTES: usize = 8;
 
 const FORM_EXACT: u8 = 0;
@@ -351,6 +354,48 @@ impl WireSchema {
         Ok((translation..translation + size_of::<Vec3>(), rotation..rotation + size_of::<Quat>()))
     }
 
+    /// The component as the wire carries it, from `bytes`, one value of it as a gather gives
+    /// them: exact with no `region`, and for an entity that resides in `region` and that the
+    /// receiving player has not claimed, in the form that is that component's.
+    pub(crate) fn component(
+        &self,
+        component: ComponentKey,
+        bytes: &[u8],
+        region: Option<RegionId>,
+    ) -> WireComponent {
+        let quantised = region.and_then(|region| Some((region, self.quantised(component).ok()?)));
+        let value = match quantised {
+            None => WireValue::Exact(bytes.to_vec()),
+            Some((region, (translation, rotation))) => {
+                let origin = self.form.origins.get(&region).copied().unwrap_or(Vec3::ZERO);
+                let rest = bytes.iter().enumerate();
+                let rest =
+                    rest.filter(|(at, _)| !translation.contains(at) && !rotation.contains(at));
+                WireValue::Quantised {
+                    position: QuantisedPosition::quantise(
+                        read::<Vec3>(&bytes[translation.clone()]) - origin,
+                    ),
+                    rotation: QuantisedRotation::quantise(read(&bytes[rotation.clone()])),
+                    rest: rest.map(|(_, &byte)| byte).collect(),
+                }
+            }
+        };
+        WireComponent { component, value }
+    }
+
+    /// The bytes a component's entry takes, for a value of `size` bytes: what
+    /// [`component`](Self::component) gives for `exact`, or for the other form.
+    pub(crate) fn component_bytes(
+        &self,
+        component: ComponentKey,
+        size: usize,
+        exact: bool,
+    ) -> usize {
+        let transform = self.form.transform.is_some_and(|form| form.component == component);
+        let saved = size_of::<Vec3>() + size_of::<Quat>() - QUANTISED_TRANSFORM_BYTES;
+        LEAST_COMPONENT + if transform && !exact { size - saved } else { size }
+    }
+
     pub(super) fn check_statements(&self, statements: &[Statement]) -> Result<()> {
         check_handles(statements.iter().map(|&(handle, _)| handle))?;
         for (_, components) in statements {
@@ -361,6 +406,12 @@ impl WireSchema {
         }
         Ok(())
     }
+}
+
+/// The value whose canonical bytes are `bytes`, as many as it has.
+fn read<T: Canonical>(bytes: &[u8]) -> T {
+    let bytes = T::Bytes::try_from(bytes).ok().expect("the form's places are the value's length");
+    T::from_canonical_bytes(bytes)
 }
 
 fn not_a_value() -> Error {

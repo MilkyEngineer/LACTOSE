@@ -227,10 +227,11 @@
 //!
 //! **What must fit.** Whatever the rules ask the packer to send of one entity in one
 //! datagram travels in one: a whole send (its spawn, its move, its removals and its
-//! statement) or its rows of one tick. An entity whose largest such send, every replicated
-//! component as a row with its statement and the sections' tags, does not fit the
-//! connection's `SendBudget::bytes_per_packet` less [`STATE_FIXED_BYTES_MAX`] is named in
-//! no datagram and in no full frame: the packer holds it unnamed
+//! statement) or its rows of one tick. An entity whose largest such send does not fit
+//! the connection's `SendBudget::bytes_per_packet` less [`STATE_FIXED_BYTES_MAX`] is named
+//! in no datagram and in no full frame. That send is the larger of two, each with the
+//! sections' tags, its removals and its statement: its spawn and its move, and every
+//! replicated component as a row. Then the packer holds it unnamed
 //! ([`ClientInterest::unnamed`](crate::interest::ClientInterest::unnamed)) and counts it.
 //! The client keeps what a region's document placed, as old as the document, and is sent
 //! the entity's destruction or its leaving by key. An entity that comes to exceed the

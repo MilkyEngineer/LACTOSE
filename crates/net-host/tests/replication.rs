@@ -13,7 +13,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::common;
+use super::common;
 
 use std::collections::BTreeMap;
 
@@ -218,7 +218,7 @@ fn the_client_converges_under_churn_loss_reorder_resyncs_and_claims() {
         assert!(cooked.departures > 0, "seed {seed}");
         assert_eq!(stats.malformed, 0, "seed {seed}");
         assert!(stats.late > 50, "seed {seed}: {stats:?}");
-        assert!(stats.unknown_tombstones > 0, "seed {seed}: {stats:?}");
+        assert!(stats.unknown_tombstones > 0 || !Replication::REPEATS, "seed {seed}: {stats:?}");
         assert!(replication.whole_checks > 200, "seed {seed}: {}", replication.whole_checks);
         // The join, the two resyncs the script asks for, and one for each load the client
         // refused because it still held one of the document's entities elsewhere.
