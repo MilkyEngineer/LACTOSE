@@ -1,6 +1,6 @@
-//! A second reader of every datagram and message, written from the text of
-//! `lactose_net_host::wire` alone and sharing nothing with the crate's own parsers but the
-//! types it answers with. An encoder and a parser that agree with each other prove one
+//! A second reader of every datagram and message above the transport, written from the text
+//! of `lactose_net_host::wire` alone and sharing nothing with the crate's own parsers but
+//! the types it answers with. An encoder and a parser that agree with each other prove one
 //! encoding and not the text's: the two may leave out one check, or swap one pair of
 //! fields. This reader is what they are both held to, so it is never mended by reading
 //! `crates/net/src/wire`: its numbers are the text's, typed again, and its schema is the

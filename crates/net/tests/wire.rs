@@ -12,6 +12,7 @@ use lactose_core::{
 };
 use lactose_ecs::{RegionId, RegionMode};
 use lactose_input::{Actions, Axis2, Pitch, PlayerInput, REDUNDANT_SAMPLES, Yaw};
+use lactose_net::transport::{UdpPacket, UdpRefusal};
 use lactose_net::wire::{
     ClientMessage, Fragment, FromClient, FromServer, FullFrame, InputDatagram, PhaseForm, Receipt,
     ReceiptEntry, ServerMessage, StateDatagram, TransformForm, WireComponent, WireForm, WireRow,
@@ -19,7 +20,7 @@ use lactose_net::wire::{
     encode_relevance, parse_from_client,
 };
 use lactose_net_api::{OverlayPayload, RegionChange, RegionRelevance, Tombstone, TombstoneCause};
-use lactose_net_host::handshake::ProtocolHash;
+use lactose_net_host::handshake::{BoundaryBuildId, CookedDataHash, ProtocolHash};
 use lactose_net_host::message::{
     ClientReady, EndReason, JoinAccepted, MessageSequence, ResyncReason, ResyncRequest,
 };
@@ -29,7 +30,7 @@ use lactose_net_host::wire::{
     DATAGRAM_END, DATAGRAM_FRAGMENT, FRAGMENT_PAYLOAD_BYTES, MAX_ENTITIES_PER_CLIENT,
     MAX_FRAGMENTS_PER_MESSAGE, STATE_FIXED_BYTES_MAX, SUBSTITUTED_WINDOW_TICKS,
 };
-use lactose_net_host::{QuantisedPosition, QuantisedRotation};
+use lactose_net_host::{Handshake, QuantisedPosition, QuantisedRotation};
 use lactose_reflect::Reflect;
 use lactose_sim::{AssetFailureEvent, TimeScale};
 
@@ -661,6 +662,44 @@ fn a_receipts_example_and_an_end_are_the_texts_bytes() {
     }
     for reason in [0, 5, 0xff] {
         assert!(parse_from_client(&[DATAGRAM_END, reason]).is_err());
+    }
+}
+
+/// And each datagram of the engine's own transport, whose parser no second reader is beside.
+#[test]
+fn every_datagram_of_the_transport_is_the_texts_bytes() {
+    let (nonce, nonce_bytes) =
+        (0x1817_1615_1413_1211, [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18]);
+    let (token, token_bytes) =
+        (0x2827_2625_2423_2221, [0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28]);
+    let cookie: [u8; 32] = std::array::from_fn(|at| 0x40 + at as u8);
+    let handshake = Handshake {
+        protocol: ProtocolHash(0x31),
+        build: BoundaryBuildId(0x32),
+        cooked: CookedDataHash(0x33),
+    };
+    let word = |byte: u8| [byte, 0, 0, 0, 0, 0, 0, 0];
+    let handshake_bytes = joined(&[&word(0x31), &word(0x32), &word(0x33)]);
+    let credential = [0x71, 0x72, 0x73];
+    let refuse = |refusal| UdpPacket::Refuse { nonce, refusal };
+    let cases: [(UdpPacket<'_>, &[&[u8]]); 9] = [
+        (UdpPacket::Hello { nonce }, &[&[1], &nonce_bytes, &[0; 39]]),
+        (UdpPacket::Cookie { nonce, cookie: &cookie }, &[&[2], &nonce_bytes, &cookie]),
+        (
+            UdpPacket::Connect { nonce, cookie: &cookie, handshake, credential: &credential },
+            &[&[3], &nonce_bytes, &cookie, &handshake_bytes, &[3], &credential],
+        ),
+        (UdpPacket::Accept { nonce, token }, &[&[4], &nonce_bytes, &token_bytes]),
+        (refuse(UdpRefusal::Mismatch(handshake)), &[&[5], &nonce_bytes, &[1], &handshake_bytes]),
+        (refuse(UdpRefusal::Full), &[&[5], &nonce_bytes, &[2]]),
+        (refuse(UdpRefusal::AddressFull), &[&[5], &nonce_bytes, &[3]]),
+        (UdpPacket::Data { token, payload: &credential }, &[&[6], &token_bytes, &credential]),
+        (UdpPacket::Close { token }, &[&[7], &token_bytes]),
+    ];
+    for (packet, stated) in cases {
+        let stated = joined(stated);
+        assert_eq!(encoded(|out| packet.encode(out)), stated, "{packet:?}");
+        assert!(UdpPacket::parse(&stated).expect("the text's") == packet, "{packet:?}");
     }
 }
 

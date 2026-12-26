@@ -338,7 +338,13 @@ fn no_datagram_breaks_the_transports_parser() {
 /// given. A parser allocates for a count only once it has seen that the bytes that follow
 /// could hold as many entries, so what it asks for is its entries' sizes over their least
 /// lengths on the wire, and a datagram of `MAX_DATAGRAM_BYTES` is the most it is given.
-const ASKED_PER_BYTE: usize = 8;
+///
+/// A list and the list in its first entry are both reserved against the same bytes, in an
+/// input that is then refused. For spawns that is 64 bytes over 22 and a component's 56 over
+/// 9, under 10 with the components' own bytes. An overlay's records are 48 over 9 and their
+/// components 32 over 8; the document states a component's size, so one may copy all that
+/// follows; and a full frame has reserved 8 over 31 for its regions: 10.6.
+const ASKED_PER_BYTE: usize = 11;
 /// And the substituted ticks, which are a bit each.
 const ASKED_FOR_TICKS: usize = 4 * SUBSTITUTED_WINDOW_TICKS;
 
