@@ -3831,16 +3831,26 @@ writes against it.
     serial and runs on the calling thread, between two steps: 12.4 ms at the median
     for 116,001 rows in 16 regions on the M1 (`docs/verification.md`, the row on
     `lactose-sim`'s world hash), most of a tick at that size. A journaling server pays
-    it on every tick. Lane `journal` records it as a figure of its own, apart from the
-    step's, and the `net-32` measurement, which runs with the journal on, reads it as a
-    span of its own beside the step (`docs/plans/milestone-4.md`).
+    it on every tick, and the hash is all but the whole of the price. Over the scene
+    `walkers` with one player standing, 278 rows, a step at the median takes 0.46 ms
+    without a journal and 0.90 ms with one, P99 0.57 to 0.59 and 1.02 to 1.05 ms, and
+    the hash alone 0.43 ms: the record is about 0.01 ms
+    (`walk::measure_a_recording_step`, 3,600 steps each way a run, two runs, flat out
+    and not at 60 Hz, release, Apple M1, load averages 3.83 6.24 7.51 before and
+    3.73 6.02 7.39 after). The `net-32` measurement, which runs with the journal on,
+    reads the hash as a span of its own beside the step
+    (`docs/plans/milestone-4.md`).
   - *A segment.* Sixty frames in hand are a full segment. One background task at a time
     (`Executor::spawn(WorkerClass::Background, ..)`) encodes a segment (`encode_frames`,
     given the checksum of the segment before it, which is `segment_checksum` of those
     bytes) and hands the bytes to `Io::replace`, under the next number. The step does
     not wait for it. A segment's task starts when the one before it has ended well and
     not sooner: its prelude holds the checksum the one before it ended with, and a
-    journal on disk holds no gap.
+    journal on disk holds no gap. In that scene a segment of a standing player is 2,824
+    bytes, of a walking one 4.5 to 4.8 kB, and the one that streams all 16 regions in
+    391,672, their tables; a session's start is 192 bytes, and a checkpoint at tick 150
+    with the 16 regions loaded and contacts live 771,573, of which the solver's bytes are
+    384,212.
   - *What waits.* A disk slower than the tick leaves full segments waiting, each frame
     of which keeps its overlays alive. At most `MAX_WAITING_SEGMENTS`, ten, wait behind
     the one in flight. The step whose frame would make an eleventh wait fails the
@@ -3852,7 +3862,9 @@ writes against it.
     silent stay (`CONNECTION_TIMEOUT`), which a compile-time assertion holds the
     constant to. The eleventh is full eleven seconds after the segment in flight was
     handed over with none waiting, so that is how long one replace may take before the
-    journal fails.
+    journal fails. On the M1's disk no segment waited: stepped flat out, at about 1,100
+    ticks a second, the measurement above found one in flight at most. A disk a test
+    holds back gives ten.
   - *A write that failed.* An encoding or a replace that fails goes to the policy as
     `Source::Journal`, which answers `Log`. The table asked is `ErrorPolicy::MILESTONE_4`
     whatever the server was built with: a journal is a session's, and an earlier
@@ -4043,7 +4055,11 @@ writes against it.
     `lactose-task` and of this crate, and the `Cargo.toml` of every member of the
     workspace, a boundary member or not. Cargo judges a file by its modification time: a
     file put in place with a time before the last build, as a copy that keeps times does,
-    is not seen, by this script as by every crate Cargo compiles.
+    is not seen, by this script as by every crate Cargo compiles. A run takes 47 ms at
+    the median of 20, and the first after a pause 55 to 62 ms, with the files in the
+    system's cache (Apple M1, load averages 3.7 to 5.7; with nothing cached it is not
+    measured). Its two build-dependencies, with theirs, build in 2.6 to 4.8 s on an empty
+    target (load average 11).
   - *A build script is named.* A member's build script is an input where its manifest
     names it, `build = "build.rs"` under `[package]`, and the script reads the path from
     there. Cargo's default, a `build.rs` it finds beside a manifest that names none, is
