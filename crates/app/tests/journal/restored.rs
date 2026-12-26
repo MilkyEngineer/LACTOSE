@@ -227,10 +227,6 @@ fn a_session_replays_with_its_region_resources_a_held_join_and_an_owner_unloaded
     let held: Edit = |journal| journal.checkpoint.session.held_joins.clear();
     let targets: Edit = |journal| journal.checkpoint.session.targets.clear();
     let release: Edit = |journal| journal.header.policy.release_radius += 1;
-    let streaming: Edit = |journal| {
-        journal.header.policy.streaming_radius += 1;
-        journal.header.policy.release_radius += 1;
-    };
     let cases = [
         ("a loaded region's resource", frame_resources, 0),
         ("a loaded region's transient resource", frame_transients, 0),
@@ -240,7 +236,6 @@ fn a_session_replays_with_its_region_resources_a_held_join_and_an_owner_unloaded
         ("the held join", held, 1),
         ("the targets", targets, 1),
         ("a wider release radius", release, 1),
-        ("a wider streaming radius", streaming, 1),
     ];
     for (what, edit, of) in cases {
         let mut journal: Journal = journals[of].clone();

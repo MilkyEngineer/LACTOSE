@@ -245,18 +245,18 @@ fn stopped(disk: &Disk, server: Server) -> (Server, JournalState) {
     disk.executor.block_on(stop).map_err(Box::new).expect("a stop keeps the server")
 }
 
-/// Steps until the journal's state is not what it is, and gives the state after it. What a
-/// task did shows at a step, so a test that waits for a task steps, and is bounded.
-fn until_changed(disk: &Disk, mut server: Server) -> (Server, u32) {
-    let was = server.journal();
-    for steps in 1..2 * FULL {
+/// Steps until the journal is no longer being written: what a task did shows at a step. The
+/// disk has 25 seconds, in fewer steps than fill the segments that may wait, so that a slow
+/// one does not fail the journal at its cap.
+fn until_ended(disk: &Disk, mut server: Server) -> Server {
+    for _ in 0..500 {
         server = run(disk, server, 1).0;
-        if server.journal() != was {
-            return (server, steps);
+        if !matches!(server.journal(), JournalState::Writing { .. }) {
+            return server;
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    panic!("the journal is {was:?} still");
+    panic!("the journal is {:?} still", server.journal());
 }
 
 pub(crate) fn read(disk: &Disk, directory: &Path) -> Result<(Journal, JournalEnd)> {
@@ -399,7 +399,7 @@ fn a_failed_replace_fails_the_journal_and_the_server_runs_on() {
     std::fs::create_dir(&taken).unwrap();
     let (server, hashes) = run(&disk, server, 2 * FULL);
     assert_eq!(server.journal(), JournalState::Writing { next: 3 });
-    let (server, _) = until_changed(&disk, server);
+    let server = until_ended(&disk, server);
     let JournalState::Failed { segment: 2, kind } = server.journal() else {
         panic!("the replace of segment 2 failed: {:?}", server.journal());
     };

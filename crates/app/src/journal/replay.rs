@@ -374,16 +374,41 @@ fn baseline_of(load: &JournalLoad) -> (AssetId, Option<AssetVersion>) {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::num::NonZeroU64;
 
     use lactose_asset::RegionBaselineLoader;
     use lactose_asset_api::{AssetFailure, AssetSet, Loader};
     use lactose_bundle::{ComponentData, Overlay};
     use lactose_core::{ComponentKey, PlayerId};
     use lactose_ecs::RegionMode;
-    use lactose_sim::{PlayerSample, ReadinessChange, SessionEvent, TimeScale};
+    use lactose_sim::journal::SessionId;
+    use lactose_sim::{PlayerSample, ReadinessChange, RegionPolicy, SessionEvent, TimeScale};
 
     use super::*;
-    use crate::server::tests::Answers;
+    use crate::server::tests::{Answers, EMPTY};
+
+    /// The replayed world holds the header's radii. No hash shows the streaming radius: it
+    /// decides which regions a world asks for, and a replay drops every request.
+    #[test]
+    fn a_replays_world_has_the_headers_policy() {
+        let executor = Executor::builder().frame_workers(1).background_workers(1).build().unwrap();
+        let policy = RegionPolicy { activation_radius: 3, streaming_radius: 5, release_radius: 8 };
+        let header = JournalHeader {
+            session: SessionId([0; 16]),
+            build: 0,
+            game: 0,
+            layout: 0,
+            policy,
+            pinned: BTreeSet::new(),
+            gravity: [0; 3],
+            region_collision_bytes: 0,
+        };
+        let start = Checkpoint::start(Tick(0), NonZeroU64::MIN);
+        let simulation = build(&executor, &EMPTY, header, RegionAtlas::new(), &start).unwrap();
+        assert_eq!(simulation.world().resource::<RegionPolicy>(), Some(&policy));
+        drop(simulation);
+        executor.shutdown();
+    }
 
     /// The baseline of a region that names `assets`, published in `store` at `version`: its
     /// hash, and the table that names it.

@@ -152,6 +152,23 @@ fn a_refused_collision_is_restored_as_refused_and_counted() {
     assert_eq!(again.physics().collision_stats(), stats);
 }
 
+/// A body whose origin was bound after the last sync is still to be looked up when the
+/// checkpoint is taken, and is restored so.
+#[test]
+fn a_body_bound_after_the_last_sync_is_restored_as_unbound() {
+    let options = || Options::new(WorldKind::Server);
+    let mut h = options().build();
+    h.spawn(StableKey::Predicted(PREDICTED), (at(0, 60, 0), Velocity::ZERO, floating(), sphere()));
+    h = h.run(1);
+    h.world_mut().bind(PREDICTED, binds()[&PREDICTED]).unwrap();
+    let bytes = checkpoint(h.world()).unwrap();
+
+    let calls = CallLog::default();
+    let mut again = reloaded(&h, options(), binds(), Box::new(Fake::new(calls.clone())), calls);
+    restore_checkpoint(again.world_mut(), &bytes).unwrap();
+    assert_eq!(checkpoint(again.world()).unwrap(), bytes);
+}
+
 #[test]
 fn a_checkpoint_before_the_first_step_restores_to_a_first_step() {
     let mut h = options().build();
