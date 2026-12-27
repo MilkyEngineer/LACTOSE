@@ -16,11 +16,11 @@ env:
   # Never set the rust flags environment variable here: it would replace the target-feature
   # pin in .cargo/config.toml. `cargo xtask boundary` fails the build if a workflow names it.
 
-# Architecture section 20: a pull request run finishes in fifteen minutes. Every job carries
-# that as its timeout, the jobs run in parallel, and the cheap policy checks share one Linux
-# job so they pay for one checkout, one cache restore and one build of the CI driver. Windows
-# clippy and the Windows release tests have a job of their own, so they run beside the
-# Windows debug test build instead of before and after it.
+# Architecture section 20: a pull request run finishes in fifteen minutes, but for the macOS
+# checks, which have 25. Every job carries that as its timeout, the jobs run in parallel, and the
+# cheap policy checks share one Linux job so they pay for one checkout, one cache restore and one
+# build of the CI driver. Windows clippy and the Windows release tests have a job of their own, so
+# they run beside the Windows debug test build instead of before and after it.
 #
 # Where each job's budget goes, in minutes, from the three green runs 43548888588 (6443887),
 # 43550976114 (6ed8461) and 43556574172 (3264406), each warm. rust-cache restores the
@@ -53,12 +53,16 @@ env:
 #   of the whole; and the tests of that log replayed over four cores, 1.4, 0.6 and
 #   3.0. The client's 3.0 is with its longest test started first (.config/nextest.toml); by name
 #   it is 4.2, and the job 9.2 to 10.5. Each job more is a runner more and a cache more, so
-#   Ubuntu runs the three groups in one job, and macOS app and client in one.
-# - check (macos-latest, app), with client, since physics with both took 7.5 to 13.7 there in the
-#   eleven newest runs of 26 December. The 13.7, in 51979806137, were 1.9 outside the test step,
-#   5.6 of build and 6.2 of tests, whose times add up to 420 s for the packages left in physics
-#   and 650 for those of app and client. One job more and not two: GitHub had no macOS runner
-#   within 15 minutes for a check job of 5 of 10 runs on 25 December, and cancelled it.
+#   the other two platforms run the three groups in one job.
+# - check (windows-latest, net), the network's three packages, since base passed 8 to 10 there:
+#   8.7, 9.8 and 10.0 in the three newest runs of 26 December (51984974084, 51987758009 and
+#   51990344107). Not measured yet. Ubuntu and macOS run them with base.
+# - The macOS check jobs have 25 minutes, and stay two (D153's addendum of 27 December 2026, the
+#   owner's ruling). They took up to 14.1 warm (base, in 51987758009) and 13.7 (physics with app
+#   and client, in 51979806137), on machines that differ by twice. More and shorter jobs are the
+#   wrong cure there: GitHub gives a job up when no Mac takes it within 15 minutes, which
+#   happened to one macOS job in four and in five of twelve runs, so each job more is another
+#   that can be given up. No step of such a job has run; it is run again.
 # - windows-lint-release, 2.6 to 3.6: clippy 0.5 to 0.7, the release golden vectors 1.3 to 2.3.
 # - check (ubuntu-latest) and check (macos-latest), before the split: 5.1 to 6.5 on Ubuntu
 #   (clippy 0.3, the test step 3.1 to 4.0, the release golden vectors 1.0 to 1.6; it links with
@@ -66,61 +70,64 @@ env:
 #   2.1, clippy 0.5 to 0.6).
 #   Every figure of a release step here is from before lactose-net's tests joined it.
 # - policy, 0.5 to 0.6: building the CI driver 0.1, the checks under 0.1 each.
-# A job that passes 10 of its 15 warm is the signal to split it, before a cold run times out.
+# A job that passes 10 of its 15 warm is the signal to split it, before a cold run times out;
+# on macOS, one that passes 18 of its 25 is the signal to look again.
 #
 # SOUR, the determinism harness, is a workflow of its own, sour.yml: `concurrency` above cancels
 # a run whole, and a push's hashes on main must outlive the next push.
 #
 # rust-cache keys every cache by job ID (its default add-job-id-key), so each job restores and
-# saves only its own. No job here may set `shared-key`, which drops the job ID: the Windows
-# jobs would then restore and overwrite each other's cache. The check jobs of a platform share
-# a job ID, so each sets `key` to its group, which rust-cache puts ahead of the job ID: their
-# caches are `v0-rust-base-check-<os>-...`, `v0-rust-physics-check-<os>-...`, on Windows and
-# macOS `v0-rust-app-check-<os>-...` and on Windows `v0-rust-client-check-<os>-...`, each
-# holding the dependencies its own groups build. Each saves. A job that restored another's cache would build what that cache
-# lacks on every run, and two jobs on one key would race to save it. Taking app and client out of
-# a platform's physics changes no feature of a dependency it still builds, so its entries fit as
-# they are. Before the split each platform's one check cache held every dependency, at the
-# key of a053a13b 292.6 MB on Linux, 198.8 on macOS and 172.1 on Windows; the two halves hold
-# the dependencies they share twice. The repository's cache stood at 10.74 GB at a561b36, over
-# GitHub's 10 GB, but GitHub evicts the least recently used entries first, and most of it was
-# entries of older keys: the newest entry of each job came to about 2.6 GB. The first run after
-# the split restores nothing (no earlier key has the group in it) and builds cold, and no job
-# restores a `v0-rust-check-<os>-...` entry again. check, windows-lint-release and shaders set
-# cache-on-failure, so a cold run that times out late in its build still saves its dependencies.
-# But rust-cache saves only when its key missed, so a run on a new key that fails or is
-# cancelled before its build finishes leaves a partial entry that later runs restore and never
-# replace, until Cargo.lock, a manifest, .cargo/config.toml or the toolchain changes. Recovery:
-# `gh cache list --key v0-rust-physics-check-Windows` (or `base`, `app` or `client` for
-# `physics`), then `gh cache delete <key>`.
+# saves only its own. No job here may set `shared-key`, which drops the job ID: the Windows jobs
+# would then restore and overwrite each other's cache. The check jobs of a platform share a job
+# ID, so each sets `key` to its group, which rust-cache puts ahead of the job ID: their caches
+# are `v0-rust-base-check-<os>-...`, `v0-rust-physics-check-<os>-...`, and on Windows
+# `v0-rust-net-check-<os>-...`, `v0-rust-app-check-<os>-...` and `v0-rust-client-check-<os>-...`,
+# each holding the dependencies its own groups build. Each saves. A job that restored another's
+# cache would build what that cache lacks on every run, and two jobs on one key would race to
+# save it. Taking app and client out of Windows' physics, or net out of its base, changes no
+# feature of a dependency it still builds, so its entries fit as they are. Before the split each
+# platform's one check cache held every dependency, at the key of a053a13b 292.6 MB on Linux,
+# 198.8 on macOS and 172.1 on Windows; the two halves hold the dependencies they share twice. The
+# repository's cache stood at 10.74 GB at a561b36, over GitHub's 10 GB, but GitHub evicts the
+# least recently used entries first, and most of it was entries of older keys: the newest entry
+# of each job came to about 2.6 GB. The first run after the split restores nothing (no earlier
+# key has the group in it) and builds cold, and no job restores a `v0-rust-check-<os>-...` entry
+# again. check, windows-lint-release and shaders set cache-on-failure, so a cold run that times
+# out late in its build still saves its dependencies. But rust-cache saves only when its key
+# missed, so a run on a new key that fails or is cancelled before its build finishes leaves a
+# partial entry that later runs restore and never replace, until Cargo.lock, a manifest,
+# .cargo/config.toml or the toolchain changes. Recovery: `gh cache list --key
+# v0-rust-physics-check-Windows` (or `base`, `net`, `app` or `client` for `physics`), then `gh
+# cache delete <key>`.
 jobs:
   # Each platform's jobs run the package groups of [check_groups] in tools/xtask/ci-policy.toml
   # between them. `group` names the job and its cache, and `with` is the other groups the job
-  # runs: Windows gives `app` and `client` a job each, macOS one to the two, and Ubuntu runs
-  # them with `physics` (header). A job selects its groups' packages with cargo's `-p`, not with
-  # a nextest filter, which would still build every package's tests and run only some: the build is most
-  # of the job. `cargo xtask group` prints them, and fails the job when the groups leave a
-  # package out or name one twice, so the table is the only list. `cargo xtask boundary`, in the
-  # policy job, fails a matrix that does not run every group once on each platform, and holds
-  # this job's other keys and its Packages, Clippy, Test and Doctests steps to one text, whatever
-  # groups this job runs: an edit to them is an edit to tools/xtask/src/check_groups.rs.
+  # runs: Windows gives each group a job, and the other two platforms run `net` with `base` and
+  # `app` and `client` with `physics` (header). A job selects its groups' packages with cargo's
+  # `-p`, not with a nextest filter, which would still build every package's tests and run only
+  # some: the build is most of the job. `cargo xtask group` prints them, and fails the job when
+  # the groups leave a package out or name one twice, so the table is the only list. `cargo xtask
+  # boundary`, in the policy job, fails a matrix that does not run every group once on each
+  # platform, and holds this job's other keys and its Packages, Clippy, Test and Doctests steps
+  # to one text, whatever groups this job runs: an edit to them is an edit to
+  # tools/xtask/src/check_groups.rs.
   check:
     name: check (${{ matrix.os }}, ${{ matrix.group }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 25 || 15 }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, group: base }
+          - { os: ubuntu-latest, group: base, with: net }
           - { os: ubuntu-latest, group: physics, with: app client }
           - { os: windows-latest, group: base }
+          - { os: windows-latest, group: net }
           - { os: windows-latest, group: physics }
           - { os: windows-latest, group: app }
           - { os: windows-latest, group: client }
-          - { os: macos-latest, group: base }
-          - { os: macos-latest, group: physics }
-          - { os: macos-latest, group: app, with: client }
+          - { os: macos-latest, group: base, with: net }
+          - { os: macos-latest, group: physics, with: app client }
     steps:
       - uses: actions/checkout@v5
       # D148: the line-ending rule on this host's own checkout, before anything reads a file.
@@ -177,8 +184,8 @@ jobs:
           | test(=platform::tests::detected_topology_is_usable)'
       # Release codegen differs from debug; the golden table must hold in both, and so must
       # what lactose-net's parser refuses, where an overflow wraps in release and panics in
-      # debug. It runs with the group that holds the four packages. Windows runs it in the
-      # windows-lint-release job.
+      # debug. It runs once a platform, in the job of base, which runs net too on these two.
+      # Windows runs it in the windows-lint-release job.
       - name: Golden vectors and the network's tests (release)
         if: matrix.os != 'windows-latest' && matrix.group == 'base'
         run: cargo nextest run -p lactose-math -p lactose-input -p lactose-input-host -p lactose-net --release --locked

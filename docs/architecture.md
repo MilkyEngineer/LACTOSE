@@ -1612,7 +1612,8 @@ The policy is in section 3.
 - One crate per lane, or one change whose brief names the crates it crosses. Build what the
   next milestone needs; the interface crate is the place for extension points, not the
   implementation.
-- CI budget: a pull request run finishes in fifteen minutes and its cost is recorded per run.
+- CI budget: a pull request run finishes in fifteen minutes, but for the macOS check jobs, which
+  have twenty-five (D153, addendum of 27 December 2026), and its cost is recorded per run.
   Miri, loom and the full SOUR matrix run nightly, and architecture mode on every pull request
   from milestone 4 (section 8.3). Bare-metal performance
   measurements run on a developer M-series Mac and an x86 desktop and are checked in as

@@ -296,8 +296,8 @@ already shows after its first step is not reported twice.
   between them on each platform. Findings: a package in no group, which no check job would
   build or test; a package in two groups, or twice in one; an entry that names no workspace
   package; and a group that names none, which as cargo arguments would select the whole
-  workspace. The group names, `base`, `physics`, `app` and `client`, are fixed in
-  `src/policy.rs`. `boundary` also holds the `check` job of `.github/workflows/ci.yml` to the
+  workspace. The group names, `base`, `net`, `physics`, `app` and `client`, are
+  fixed in `src/policy.rs`. `boundary` also holds the `check` job of `.github/workflows/ci.yml` to the
   table, so the policy job reports a workflow that leaves a group untested on a platform,
   whichever groups the check jobs run. The job's matrix lists each platform's jobs, one a line,
   as `{ os: <platform>, group: <group> }`, with `, with: <groups>` for others in the same job,

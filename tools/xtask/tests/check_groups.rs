@@ -35,7 +35,7 @@ fn run(command: &mut Command, ws: &Path) -> Output {
         .unwrap_or_else(|e| panic!("{command:?}: {e}"))
 }
 
-/// A temporary workspace named `name` of five members, `lactose-one` to `lactose-five`, with
+/// A temporary workspace named `name` of six members, `lactose-one` to `lactose-six`, with
 /// the repository's tier file, its policy with `groups` as the `[check_groups]` table, and
 /// `workflow` as its ci.yml.
 fn scratch(name: &str, groups: &str, workflow: &str) -> PathBuf {
@@ -44,7 +44,7 @@ fn scratch(name: &str, groups: &str, workflow: &str) -> PathBuf {
     if ws.exists() {
         fs::remove_dir_all(&ws).unwrap_or_else(|e| panic!("{}: {e}", ws.display()));
     }
-    let members = ["one", "two", "three", "four", "five"];
+    let members = ["one", "two", "three", "four", "five", "six"];
     let list: Vec<String> = members.iter().map(|name| format!("\"crates/{name}\"")).collect();
     write(
         &ws.join("Cargo.toml"),
@@ -89,7 +89,8 @@ fn boundary(ws: &Path) -> Vec<String> {
 #[test]
 fn a_member_in_no_check_group_fails_boundary_and_prints_no_group() {
     // `lactose-four` is in no group.
-    let groups = "base = [\"lactose-one\"]\nphysics = [\"lactose-two\"]\napp = \
+    let groups = "base = [\"lactose-one\"]\nnet = [\"lactose-six\"]\nphysics = \
+                  [\"lactose-two\"]\napp = \
                   [\"lactose-three\"]\nclient = [\"lactose-five\"]\n";
     let ws = scratch("check-groups-member", groups, &workflow());
     let found = boundary(&ws);
@@ -109,7 +110,7 @@ fn a_member_in_no_check_group_fails_boundary_and_prints_no_group() {
 
 #[test]
 fn a_workflow_that_drops_a_group_on_one_platform_fails_boundary() {
-    let groups = "base = [\"lactose-one\", \"lactose-five\"]\nphysics = \
+    let groups = "base = [\"lactose-one\", \"lactose-five\"]\nnet = [\"lactose-six\"]\nphysics = \
                   [\"lactose-two\"]\napp = [\"lactose-three\"]\nclient = [\"lactose-four\"]\n";
     let workflow = workflow();
     let job = "          - { os: windows-latest, group: client }\n";

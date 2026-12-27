@@ -125,7 +125,9 @@ pub const WORKFLOW: &str = ".github/workflows/ci.yml";
 
 /// The `check` job's keys before the jobs its matrix lists, with no condition or other key.
 const HEAD: &str = "  check:\n    name: check (${{ matrix.os }}, ${{ matrix.group }})\n    \
-     runs-on: ${{ matrix.os }}\n    timeout-minutes: 15\n    strategy:\n      fail-fast: false\n      \
+     runs-on: ${{ matrix.os }}\n    \
+     timeout-minutes: ${{ matrix.os == 'macos-latest' && 25 || 15 }}\n    \
+     strategy:\n      fail-fast: false\n      \
      matrix:\n        include:\n";
 
 /// The line between the matrix's jobs and the steps.
@@ -432,7 +434,7 @@ mod tests {
         // here, only that no name is in the table twice.
         let policy = Policy::parse(include_str!("../ci-policy.toml")).unwrap();
         let names: Vec<&str> = policy.check_groups.iter().map(|group| group.name).collect();
-        assert_eq!(names, ["base", "physics", "app", "client"]);
+        assert_eq!(names, ["base", "net", "physics", "app", "client"]);
         let mut all: Vec<&String> =
             policy.check_groups.iter().flat_map(|group| &group.packages).collect();
         let listed = all.len();
@@ -565,7 +567,7 @@ mod tests {
                 edited("$(cargo xtask group \"$GROUP\" $WITH)", "$(cargo xtask group \"$GROUP\")"),
             ),
         ];
-        let names = ["base", "physics", "app", "client"];
+        let names = ["base", "net", "physics", "app", "client"];
         assert_eq!(misses(&names, workflow), [] as [&str; 0]);
         for (case, text) in &cases {
             assert!(!misses(&names, text).is_empty(), "{case}");
@@ -583,10 +585,10 @@ mod tests {
               the platforms `ubuntu-latest`, `windows-latest`, `macos-latest`"]
         );
         // A group in the policy that no job of the matrix runs, and one the policy lost.
-        let missed = misses(&["base", "physics", "app", "client", "rest"], workflow);
+        let missed = misses(&["base", "net", "physics", "app", "client", "rest"], workflow);
         assert_eq!(missed.len(), PLATFORMS.len(), "{missed:?}");
         assert!(missed.iter().all(|miss| miss.contains("`rest`")), "{missed:?}");
-        let gone = misses(&["base", "physics", "app"], workflow);
+        let gone = misses(&["base", "net", "physics", "app"], workflow);
         assert_eq!(gone.len(), PLATFORMS.len(), "{gone:?}");
         assert!(gone.iter().all(|miss| miss.contains("the group `client`")), "{gone:?}");
     }

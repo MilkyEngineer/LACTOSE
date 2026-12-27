@@ -6857,6 +6857,19 @@ process state; the nightly Miri filters name modules that Miri compiles** (§20,
   and of the client `app` wholly in milestone 4: the client binary arrives at milestone 2 with
   a local world. The status line of `docs/proposals/artist-surfaces.md`. Revision 3.5
   restates each. Section 22's placing of `game-sim` is D152's to replace.
+- Addendum (the owner's ruling, 27 December 2026): *the macOS check jobs have twenty-five minutes,
+  and stay two.* Section 20's fifteen minutes, and the ten of them this entry holds a median to,
+  bind the other jobs as before. The macOS jobs had reached 14.1 and 13.7 minutes, warm, on
+  machines that differ by twice, and the cure this entry names, another split, costs more there
+  than it gains: GitHub gives a job up when no Mac takes it within fifteen minutes, which happened
+  in five of twelve runs and to one macOS job in four, so each job more is one more to run again.
+  A third macOS check job was tried for one push (`e050c32f`), and one of the three got no machine
+  in that run or in the run made again. Every merge is tested on a Mac before its push, so what
+  the push's macOS jobs add is the runner's own differences. What it costs: a run may end ten
+  minutes later. Rules out a third macOS check job while the two stay inside the twenty-five, and
+  a good push failed for a slow machine. With it `[check_groups]` has a fifth group, `net`, the
+  network's three packages: a job of its own on Windows, whose base stood at 8.7 to 10.0, and
+  base's on the other two.
 
 **D154. The Apple interim path until native Metal is MoltenVK; KosmicKrisp is measured beside it on the development Mac, which moves to macOS 27.2.1** (§2 Graphics, §5.1, §12.1, §20, §22, §22.1, `lactose-rhi-vulkan`, `docs/results`)
 - Why: section 22.1 asks for the interim path by milestone 2, and section 22 for a MoltenVK and

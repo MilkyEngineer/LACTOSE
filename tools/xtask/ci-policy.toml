@@ -184,24 +184,25 @@ separate = [
 # in one job of each platform, and its steps hand each job its groups' packages with no
 # condition. A new group is a finding until the workflow runs it on every platform.
 #
-# `physics` is lactose-physics-api and every package whose normal dependencies reach it,
-# directly or through another package, but for those of the next two groups, so that `base`
-# compiles neither the vendored rapier3d-f64 nor the packages built on the physics interface.
-# `app` is lactose-app and every package whose normal dependencies reach it, and `client`, taken
-# out of `app` in the same way, is lactose-app-client and every package whose normal dependencies
-# reach that: they build last and hold most of the test time. `base` is every other package. A
-# new package goes into the group that rule names. The rule balances the builds and the tests
-# (the workflow's header gives the figures); a package that would unbalance them is moved here
-# with its reason.
+# `physics` is lactose-physics-api and every package whose normal dependencies reach it, directly
+# or through another package, but for those of the next two groups, so that `base` compiles
+# neither the vendored rapier3d-f64 nor the packages built on the physics interface. `app` is
+# lactose-app and every package whose normal dependencies reach it, and `client`, taken out of
+# `app` in the same way, is lactose-app-client and every package whose normal dependencies reach
+# that: they build last and hold most of the test time. `net` is the three packages of the
+# network by name, not by a rule: most of `physics` is built on lactose-net-api, and so is
+# lactose-persist, which stays in `base`. `base` is every other package. A new package goes into
+# the group that rule names. The rule balances the builds and the tests (the workflow's header
+# gives the figures); a package that would unbalance them is moved here with its reason.
 [check_groups]
 base = [
   "lactose-core", "lactose-math", "lactose-task", "lactose-reflect", "lactose-reflect-macros",
   "lactose-ecs-macros", "lactose-ecs", "lactose-bundle", "lactose-asset-api", "lactose-io",
-  "lactose-asset", "lactose-input", "lactose-input-host", "lactose-sim", "lactose-net-api",
-  "lactose-net-host", "lactose-persist", "lactose-xtask", "lactose-rhi-api",
-  "lactose-platform", "lactose-render-graph", "lactose-rhi-null", "lactose-rhi-vulkan",
-  "lactose-rhi-metal", "lactose-net",
+  "lactose-asset", "lactose-input", "lactose-input-host", "lactose-sim", "lactose-persist",
+  "lactose-xtask", "lactose-rhi-api", "lactose-platform", "lactose-render-graph",
+  "lactose-rhi-null", "lactose-rhi-vulkan", "lactose-rhi-metal",
 ]
+net = ["lactose-net-api", "lactose-net-host", "lactose-net"]
 physics = [
   "lactose-physics-api", "lactose-physics-rapier", "lactose-anim", "lactose-predict",
   "lactose-cook", "lactose-present-api", "lactose-renderer", "lactose-presentation",

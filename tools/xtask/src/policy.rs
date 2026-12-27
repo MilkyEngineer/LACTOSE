@@ -39,6 +39,7 @@ struct TestTargets {
 #[serde(deny_unknown_fields)]
 struct CheckGroups {
     base: Vec<String>,
+    net: Vec<String>,
     physics: Vec<String>,
     app: Vec<String>,
     client: Vec<String>,
@@ -105,6 +106,7 @@ impl Policy {
             separate_test_targets: raw.test_targets.separate,
             check_groups: vec![
                 CheckGroup { name: "base", packages: raw.check_groups.base },
+                CheckGroup { name: "net", packages: raw.check_groups.net },
                 CheckGroup { name: "physics", packages: raw.check_groups.physics },
                 CheckGroup { name: "app", packages: raw.check_groups.app },
                 CheckGroup { name: "client", packages: raw.check_groups.client },
