@@ -28,7 +28,7 @@ station's count calls `ViewData::cull`, `cull`'s.
 | `pack(scene)` | The assets of a scene that no source holds, as one pack's bytes: what `--pack` writes ("The command line"). `NotFound` for a scene with none |
 | `digests(scene)` | Each source's digest, files and values, in byte order of the names ("Digests") |
 | `Source` | One file: its path below the sources directory, `/`-separated, and its bytes |
-| `Field` | A field's parameters, each a public field ("The field"), with `field_500k()`, `field_5k()`, `streaming()`, `named(name)`, `validate()`, `sources()`, `placements()`, `view(station)`, `digests()` and `cook()` |
+| `Field` | A field's parameters, each a public field ("The field"), with `field_500k()`, `field_5k()`, `streaming()`, `named(name)`, `validate()`, `sources()`, `placements()`, `view(station)`, `digests()`, `cook()` and `cook_scene()` ("The builder") |
 | `Level` | One level of detail of every mesh: its triangles and its switch |
 | `Station` | A name and `ViewData::orbit`'s pose: the pivot, the yaw, the pitch and the boom |
 | `Placement` | One instance: its mesh's index, its simulation `Transform`, its scale, and whether it moves |
@@ -181,6 +181,9 @@ material `field/mesh-NN.0.material`, and their IDs are those names' (`tools/cook
 runs on the directory the command writes (`tools/cook/README.md`, "Sources held in memory"):
 the same names, IDs and versions, with no directory, pool or store. Each mesh and material is
 loaded through its loader. A test that places a scene relies on nothing else of the cook.
+`Field::cook_scene` cooks every source, the scene source among them, and loads nothing: the
+meshes, the materials, each region's block and baseline and the layout, for a test that streams
+the scene's regions through a store.
 
 - **`assets()`**: each asset's `Published` and `CookedAsset`, in byte order of the names.
 - **`handles()`**: each loaded, as an `UntypedHandle`, in the same order: what a region's

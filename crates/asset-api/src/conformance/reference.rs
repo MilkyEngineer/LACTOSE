@@ -763,6 +763,7 @@ impl State {
         let load = self.loads.get_mut(&key).expect("a waiting load is in flight");
         self.stats.in_flight_bytes = load.size;
         self.stats.in_flight_peak = self.stats.in_flight_peak.max(load.size);
+        self.stats.started += 1;
         let header = &load.cooked.header;
         let loader = &self.loaders[&header.kind()];
         let version = AssetVersion::from_bits(key.1).expect("a key holds a version");

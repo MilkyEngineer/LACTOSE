@@ -157,8 +157,8 @@ fn live_bytes(tag: AllocTag) -> u64 {
 
 /// What the binary runs: a world over the cooked directory `packs`, `Anchored` with nothing
 /// pinned, whose atlas `Headless::start` writes from the directory's layout, or `Directed`
-/// with none; under the budgets of a binary that streams about one anchor, which is one
-/// player's number: a server's, for players apart, is a row of `docs/verification.md`.
+/// with none; under the budgets of a binary that streams about one anchor, since it admits one
+/// player. A server's are `StreamBudget::THIRTY_TWO_ANCHORS`.
 fn config(packs: Option<PathBuf>, saves: Option<PathBuf>) -> HeadlessConfig {
     let mut world = WorldConfig::headless().budgeted(Some(live_bytes));
     if packs.is_some() {

@@ -230,6 +230,15 @@ impl StreamBudget {
         region_bytes[AllocTag::Asset as usize] = 8 << 20;
         Self { regions: 64, region_bytes, entering: 1 }
     };
+
+    /// What a binary gives a server's world that thirty-two anchors stream (`README.md`,
+    /// *Budgets*, *A server's numbers*). 144 regions is the number of a grid of twelve a side
+    /// and not of thirty-two anchors: that many apart hold the whole of it and are refused
+    /// none. On a wider grid they ask for more, up to 36 each and 1,152 together, and what
+    /// passes 144 is refused as a value until others leave, so a world of one sets its own
+    /// number. The share of a region and the one region a step are
+    /// [`ONE_ANCHOR`](Self::ONE_ANCHOR)'s.
+    pub const THIRTY_TWO_ANCHORS: Self = Self { regions: 144, ..Self::ONE_ANCHOR };
 }
 
 /// The live bytes the process's allocator charges to a tag: the binary's function over
@@ -440,10 +449,10 @@ pub enum StreamRefusal {
     /// the request waits, and starts again from its first hold once the driver has let
     /// something go: at the first poll called after it has taken back both that release
     /// and one that can have lowered the store's charge, in the poll that started the
-    /// refused hold's task or later. Such a release is that of another region's last
-    /// holds (an unload's, or those of a load that was cancelled, that the sync point
-    /// refused or that failed otherwise than as `Store`), or that of a wider hold that
-    /// failed otherwise than for the store's memory.
+    /// refused hold's task or later. Such a release is that of a region's last holds,
+    /// another's or this one's own from before the refused try (an unload's, or those of a
+    /// load that was cancelled, that the sync point refused or that failed otherwise than as
+    /// `Store`), or that of a wider hold that failed otherwise than for the store's memory.
     ///
     /// The release of holds the store refused for memory is no such release, this
     /// region's own and another's alike: it gives back only what its own try charged. Nor
