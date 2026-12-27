@@ -41,7 +41,7 @@ use lactose_task::{Executor, WorkerClass};
 
 use measured::{Mounted, figure, measured_workers, mounted, short};
 use routes::{CELLS, PLAYERS, Part, Routes, SEED, TICKS};
-use session::{Live, Session, Step};
+use session::{Live, Pace, Session, Step};
 
 /// The process's allocator, which counts live bytes by tag (D150).
 #[global_allocator]
@@ -142,18 +142,18 @@ struct Form {
     ticks: u32,
     /// The steps with nothing asked read at each resident set that is.
     idle: u32,
-    /// The rounds of the walk that lets six regions go, twice each.
+    /// The rounds of the walk that lets six regions go, three times over.
     rounds: u32,
     /// The times one player joins and leaves alone.
     alone: u32,
-    /// Whether the steps are a tick's period apart.
-    paced: bool,
+    /// What stands between two steps.
+    pace: Pace,
 }
 
 /// The record's form.
-const WHOLE: Form = Form { ticks: TICKS, idle: 120, rounds: 20, alone: 20, paced: true };
+const WHOLE: Form = Form { ticks: TICKS, idle: 120, rounds: 20, alone: 20, pace: Pace::Ticks };
 /// `--short`'s: the same routes in half a minute.
-const SHORT: Form = Form { ticks: TICKS / 20, idle: 20, rounds: 2, alone: 2, paced: true };
+const SHORT: Form = Form { ticks: TICKS / 20, idle: 20, rounds: 2, alone: 2, pace: Pace::Ticks };
 
 /// Runs `body` as the headless binary runs its timer root: a task on a frame worker.
 fn on_a_frame_worker<T: Send + 'static>(
@@ -379,14 +379,21 @@ fn share(steps: &[Step]) {
 
 /// Decision 5.10's figure: one player's walk whose every second border lets six regions go in
 /// one step, everything at rest before each. Prints the steps that let them go, the quiet
-/// steps before them and each one's excess over those: over rows as they were cooked, and
-/// then with every one changed, which each unload keeps a record of.
+/// steps before them and each one's excess over those: over rows as they were cooked, then
+/// with every one changed, which each unload keeps a record of, and then on a busy core.
 async fn six_let_go(mut session: Session, form: Form) -> Vec<StreamRefusal> {
     /// The walk, and the regions each leg lets go once it has been walked round.
     const LEGS: [((i32, i32), usize); 4] = [((0, 1), 0), ((2, 1), 6), ((2, 0), 0), ((0, 0), 6)];
     let centre = RegionCell { x: 0, y: 0 };
     session.settle(session.joins(std::iter::once((0, centre)))).await;
-    for (name, changed) in [("six_let_go.as_cooked", false), ("six_let_go", true)] {
+    let busy = if form.pace == Pace::Ticks { Pace::BusyTicks } else { form.pace };
+    let parts = [
+        ("six_let_go.as_cooked", false, form.pace),
+        ("six_let_go", true, form.pace),
+        ("six_let_go.on_a_busy_core", true, busy),
+    ];
+    for (name, changed, pace) in parts {
+        session.pace = pace;
         let (mut before, mut out, mut over) = (Vec::new(), Vec::new(), Vec::new());
         for round in 0..form.rounds + 1 {
             for ((x, y), leaves) in LEGS {
@@ -437,7 +444,7 @@ fn run(
     figure("budget.Asset_bytes_a_region", budget.region_bytes[AllocTag::Asset as usize]);
     bytes("before_the_server", session::live(live_bytes));
     let probe: HostProbe = live_bytes;
-    let server = |mounted: &Mounted| Session::new(&executor, mounted, budget, probe, form.paced);
+    let server = |mounted: &Mounted| Session::new(&executor, mounted, budget, probe, form.pace);
 
     let mut refusals = on_a_frame_worker(&executor, six_let_go(server(&mounted), form));
     // The first server's driver releases what it held on a task of its own.
@@ -470,7 +477,7 @@ fn cost_of_a_servers_regions() {
 // ---- The budgets over the script, in every run of the tests ----
 
 /// The short routes with nothing timed: its steps follow one another at once.
-const QUICK: Form = Form { ticks: TICKS / 20, idle: 2, rounds: 1, alone: 1, paced: false };
+const QUICK: Form = Form { ticks: TICKS / 20, idle: 2, rounds: 1, alone: 1, pace: Pace::None };
 
 /// The whole measurement over a grid of empty regions, so that every push runs its code: the
 /// budgets refuse nothing of it.
@@ -486,7 +493,7 @@ fn refused(more: i32, budget: StreamBudget, resident: usize) -> Vec<StreamRefusa
     let executor = start_executor(Workers::default()).unwrap();
     let name = "server-regions-refused";
     let mounted = mounted(&executor, name, &empty_regions(&cells(more)), simulation_loaders());
-    let mut session = Session::new(&executor, &mounted, budget, live_bytes, false);
+    let mut session = Session::new(&executor, &mounted, budget, live_bytes, Pace::None);
     let refusals = on_a_frame_worker(&executor, async move {
         let routes = Routes::new(SEED, QUICK.ticks);
         let home = |player| (player, routes.place(player, 0).cell());

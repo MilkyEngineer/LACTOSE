@@ -90,6 +90,19 @@ impl Tally {
     }
 }
 
+/// What a session does between two steps.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pace {
+    /// Nothing: the next step follows at once, and no step's clock is read.
+    None,
+    /// It sleeps until the next tick begins, as the headless binary does.
+    Ticks,
+    /// It keeps the core turning until then, as a tick with more in it than this world has
+    /// would: the system clocks a core by how busy it has been, and may move an idle task to
+    /// a slower one.
+    BusyTicks,
+}
+
 /// The server and what its steps are read against.
 pub struct Session {
     executor: Executor,
@@ -98,7 +111,7 @@ pub struct Session {
     /// `None` only while a step has it.
     server: Option<Server>,
     probe: HostProbe,
-    paced: bool,
+    pub pace: Pace,
     next: Instant,
     pub steps: u32,
     loaded: BTreeSet<RegionId>,
@@ -125,7 +138,7 @@ impl Session {
         mounted: &Mounted,
         budget: StreamBudget,
         probe: HostProbe,
-        paced: bool,
+        pace: Pace,
     ) -> Self {
         let atlas = RegionAtlas::from_layout(&mounted.cooked.layout).unwrap();
         let regions = RegionControl::Anchored { atlas: atlas.clone(), pinned: BTreeSet::new() };
@@ -140,7 +153,7 @@ impl Session {
             atlas,
             server: Some(server),
             probe,
-            paced,
+            pace,
             next: Instant::now(),
             steps: 0,
             loaded: BTreeSet::new(),
@@ -223,11 +236,19 @@ impl Session {
         input
     }
 
-    /// One step at the next tick's time, or at once in a run that is not paced. Only the
+    /// One step at the next tick's time, or at once in a run with no pace. Only the
     /// server's own step is timed. A refusal is kept and a failure ends the test.
     pub async fn step(&mut self, input: TickInput) -> Step {
-        if self.paced {
-            self.executor.sleep_until(self.next).await.unwrap();
+        match self.pace {
+            Pace::None => {}
+            Pace::Ticks => self.executor.sleep_until(self.next).await.unwrap(),
+            Pace::BusyTicks => {
+                while Instant::now() < self.next {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+        if self.pace != Pace::None {
             self.next = (self.next + TICK_PERIOD).max(Instant::now());
         }
         self.steps += 1;
@@ -235,8 +256,8 @@ impl Session {
         let start = Instant::now();
         let stepped = server.step(&self.executor, input).await;
         let took = start.elapsed();
-        // A hundred microseconds beside each step that is paced leave the tick idle still.
-        let clock = self.paced.then(multiplies);
+        // A hundred microseconds beside each step of a paced run leave the tick idle still.
+        let clock = (self.pace != Pace::None).then(multiplies);
         let (server, output) = stepped.map_err(Box::new).expect("the step");
         assert!(output.failures.is_empty(), "at {}: {:?}", server.tick().0, output.failures);
         self.refusals.extend(output.refusals);
@@ -291,14 +312,14 @@ impl Session {
             && store.left_running == 0
     }
 
-    /// Steps with `input` and then with nothing until `done`, and returns each step. A run
-    /// that is not paced waits a millisecond between them, for the loads.
+    /// Steps with `input` and then with nothing until `done`, and returns each step. One
+    /// with no pace waits a millisecond between them, for the loads.
     pub async fn until(&mut self, input: TickInput, done: impl Fn(&Self) -> bool) -> Vec<Step> {
         let start = Instant::now();
         let mut steps = vec![self.step(input).await];
         while !done(self) {
             assert!(start.elapsed() < LIMIT, "not done: {:?}", self.server().stream());
-            if !self.paced {
+            if self.pace == Pace::None {
                 let soon = Instant::now() + Duration::from_millis(1);
                 self.executor.sleep_until(soon).await.unwrap();
             }

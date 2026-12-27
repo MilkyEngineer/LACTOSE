@@ -4765,6 +4765,7 @@ mod tests {
             file_stem("tick-100k", "apple-m1", "2026-11-15", true),
             "tick-100k-apple-m1-2026-11-15-short"
         );
+        assert!(find("server-regions").unwrap().run.cut_by_short());
     }
 
     /// A measurement run under each driver writes each driver's files apart, named and
