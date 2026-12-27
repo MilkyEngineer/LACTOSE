@@ -436,6 +436,63 @@ fn a_cancelled_load_counts_once_the_release_of_its_baselines_hold_is_back() {
     a_hundred_polls_hold_nothing(&content, &mut driver);
 }
 
+/// A release that counts, taken back while a refused load is in flight and before the driver
+/// has looked at the refusal, starts that request's next try as a later one would: B's first
+/// hold is refused by the store and kept `Pending` at the gate while C is unloaded.
+#[test]
+fn a_release_taken_back_before_a_refusal_is_looked_at_counts() {
+    let executor = executor();
+    let (content, mut driver, _) = with_c_loaded(&executor);
+    let store = &content.cooked.store;
+    store.set_budgets(budget(store.stats().charged_bytes));
+    content.gate.close(baseline_of(&content, B));
+    driver.request(B, near(1));
+    let mut input = TickInput::default();
+    wait_until(&mut driver, &mut input, || content.gate.naming(baseline_of(&content, B)) == 1);
+    driver.unloaded(export_of(C, &content.baselines[&C]));
+    wait_until(&mut driver, &mut input, || !releases_naming(&content, asset_of(C)).is_empty());
+    // The driver settles but for B's load once the release is taken back.
+    wait(&mut driver, &mut input, 50);
+    assert_eq!(tries_at(&content, B).len(), 1);
+
+    content.gate.open(baseline_of(&content, B));
+    let mut input = TickInput::default();
+    let frame = settle(&mut driver, &mut input);
+    assert_eq!(frame.entered, [B]);
+    let [StreamRefusal::Store { region: B, .. }] = frame.refusals[..] else {
+        panic!("{:?}", frame.refusals);
+    };
+    assert_eq!(tries_at(&content, B).len(), 2, "one try more");
+    accept(&mut driver, &input);
+    a_hundred_polls_hold_nothing(&content, &mut driver);
+}
+
+/// A widening ends with the loaded region a caller's bundle replaces: a try that overlapped
+/// it waits for no release that will not come.
+#[test]
+fn a_widening_of_a_region_a_bundle_replaces_is_over() {
+    let executor = executor();
+    let (content, mut driver, baseline) = with_c_loaded(&executor);
+    driver.request(D, near(1));
+    let mut input = TickInput::default();
+    assert_eq!(settle(&mut driver, &mut input).entered, [D]);
+    accept(&mut driver, &input);
+
+    let closed = content.loads.close();
+    let assets = AssetSet::from_iter([stray()]);
+    driver.widen(ResidentAssets { tick: Tick(1), region: D, assets });
+    let mut input = TickInput::default();
+    wait_until(&mut driver, &mut input, || content.gate.naming(stray()) == 1);
+    driver.accepted(D, Arc::clone(&content.baselines[&D]));
+    drop(closed);
+    settle(&mut driver, &mut input);
+    assert_eq!(content.gate.naming(baseline_of(&content, D)), 0, "D holds nothing");
+
+    a_and_b_refused_overlapping(&content, &mut driver, baseline);
+    let mut input = TickInput::default();
+    assert_eq!(settle(&mut driver, &mut input).entered, [B]);
+}
+
 /// The next of a seeded sequence below `below` (splitmix64).
 fn next(seed: &mut u64, below: usize) -> usize {
     *seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);

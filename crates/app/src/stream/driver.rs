@@ -142,6 +142,8 @@ pub(super) struct Load {
     staged: Option<Staged>,
     table: Option<PinnedTable>,
     try_id: TryId,
+    /// The last poll that took back a release that counts, another region's.
+    let_go: Option<u64>,
 }
 
 /// A region the world loaded.
@@ -178,11 +180,10 @@ pub(super) struct Request {
 /// tried again*).
 struct StoreWait {
     try_id: TryId,
-    /// The poll that started the refused hold's task.
-    failed: u64,
     /// The release of its own holds is taken back.
     released: bool,
-    /// A release that counts was taken back in `failed`'s poll or later.
+    /// A release that counts was taken back in the poll that started the refused hold's
+    /// task, or later.
     let_go: bool,
     /// The other regions' tries its last try overlapped, once its own release is back.
     overlapped: Option<BTreeSet<TryId>>,
@@ -845,6 +846,7 @@ impl Streamer {
                     staged: None,
                     table: None,
                     try_id,
+                    let_go: None,
                 },
             );
             resident += 1;
@@ -883,9 +885,8 @@ impl Streamer {
                 Some(failed) => {
                     request.store = Some(StoreWait {
                         try_id: load.try_id,
-                        failed,
                         released: false,
-                        let_go: false,
+                        let_go: load.let_go.is_some_and(|at| at >= failed),
                         overlapped: None,
                         owed: None,
                     });
@@ -928,10 +929,14 @@ impl Streamer {
                 if other == release.region {
                     continue;
                 }
-                if let Some(wait) = &mut request.store
-                    && wait.failed <= polls
-                {
+                if let Some(wait) = &mut request.store {
                     wait.let_go = true;
+                }
+            }
+            // A load in flight can have been refused already, and says so at a later poll.
+            for (&other, load) in &mut self.state.loads {
+                if other != release.region {
+                    load.let_go = Some(polls);
                 }
             }
         }
@@ -1595,6 +1600,9 @@ impl Streamer {
             }
             if let Some(taking) = held.taking {
                 what.taking(taking);
+            }
+            if let Some(id) = held.widening {
+                self.state.end_try(id, false);
             }
         }
         self.release(region, what, true, None);
