@@ -183,7 +183,12 @@ fn no_client_moves_anothers_inputs() {
             for _ in 0..seed.map_or(0, |_| draws.below(100)) {
                 let samples = (0..=draws.below(8)).map(|_| facing(draws.word() as u16)).collect();
                 forger.input = PacketSequence(draws.word() as u16);
-                forger.input(draws.word() as u32, samples);
+                // Half of them for ticks the queues still take.
+                let newest = match draws.below(2) {
+                    0 => draws.word() as u32,
+                    _ => tick + draws.below(12) as u32,
+                };
+                forger.input(newest, samples);
             }
             end.pump();
             given.push(end.inputs(tick).remove(&player(1)));
