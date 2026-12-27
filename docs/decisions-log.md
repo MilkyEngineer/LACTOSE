@@ -13791,6 +13791,42 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   failure is recorded for it, which now names that failure. Of decision 5.9, nothing in its
   text: its second finding is made, for the asset table and for the solver's history, and
   *Criterion 4's control* states what the test fixes in answer.
+- Addendum (lane `release-order`, 27 December 2026): *a refused try ends with the last of its
+  releases, whatever the order the store takes them in; the rule of *Budgets* stands, and the driver
+  now keeps it.*
+  - *What was wrong.* A load releases its first hold, of its baseline alone, by a task of its own
+    once its set's hold is taken, and a hold raised or replaced likewise. The driver read a refused
+    try as over, and a cancelled load as let go, at the release it ended with, while an earlier one
+    could still wait to reach the store. The next owed try then met that baseline's charge and was
+    refused, and it overlapped nothing: a region that fits stayed out, the driver `settled`, until
+    the driver let something else go. A lockstep session refuses nothing for memory and meets none
+    of it.
+  - *How it was found.* `a_request_owed_again_starts_behind_one_owed_before_it` failed once in a
+    workspace run and then twice in 12,000 runs, forty at a time. The two logs of the store's calls
+    showed the refusal, and a gate that keeps the one release from the store made it certain.
+  - *What holds it.* A region's releases are taken back in the order they started, one that has not
+    ended keeping back those after it, so what the last of them says stands once all before it are
+    back. No count by try is kept: a region's earlier release is a part of what its later one gives
+    back, whichever of its tries it was of. Each case has a test by a gate, in
+    `crates/app/tests/stream/retries.rs`: the baseline's hold, a raised hold, a widening's replaced
+    hold and a cancelled load, and one over sixteen seeded orders of every release.
+  - *Two more of the same rule, found by reading.* A release that counts, taken back between the
+    start of a refused hold's task and the poll that read its refusal, was forgotten, though the
+    rule counts one from the poll that started the task. And a caller's bundle over a loaded region
+    left that region's widening open for ever, so that a refused try that overlapped it was never
+    owed another. The first can be met by any binary whose store has a memory budget; the second
+    needs `Streamer::accepted` for a loaded region that no `unloaded` came before, which no step of
+    a world makes. Each has its test.
+  - *Ruled in the review: a release that counts, counts for every request, its own region's among
+    them.* The rule counted the release of another region's last holds alone. So a region that fits
+    stayed out where its own unload had charged what kept it out: a resident names an asset and
+    goes, another names a second and is refused for want of room, the region unloads and is asked
+    for again, and its new try is refused before the unload's release is back. A server's steps
+    reach that: a player who goes three regions off and returns by two. Such a release comes of an
+    unload, or of a load that was cancelled or failed otherwise than for memory, and never of the
+    refused try itself, so it starts one try more at the most and there is no loop. A region refused
+    alone is still owed none by its own refused try. Tests hold both places the driver marks it, a
+    request that waits and a load in flight, and the steps of a world.
 
 **D176. `tools/cook` cooks meshes, materials and textures from glTF under one rule from a source to its kinds: what a source holds read from the source alone, each kind's bytes a function of its own reading, names that are IDs, and a cycle check before the pack; levels of detail marked on the glTF mesh, clusters filled in the source's order with no vertex shared, weights that sum to 255, a skinned mesh's radius its skin's reach; and textures from PNG alone, decoded by `png` 0.18.1, with JPEG refused** (§5.1, §12.4, §12.5, §14, `tools/cook`, `lactose-renderer`, `Cargo.toml`, `docs/verification.md`)
 - Why: the milestone 3 plan's row `cook-mesh`, under its decision 5.8 (authored levels of

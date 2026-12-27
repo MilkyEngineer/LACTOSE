@@ -20,18 +20,19 @@ use lactose_app::{
 };
 use lactose_asset::{PackBuilder, RegionBaseline, Storage, Store};
 use lactose_asset_api::{
-    Asset, AssetCatalog, AssetFailure, AssetId, AssetKind, AssetResidency, AssetSet, AssetVersion,
-    Budgets, CookedAsset, ErasedLoader, HoldId, LoadPriority, Loader, MemoryBudget, PinnedTable,
-    PublishedAssets, Readiness, ResidencyStats, UntypedHandle, VersionTable,
+    Asset, AssetCatalog, AssetFailure, AssetId, AssetKind, AssetRef, AssetResidency, AssetSet,
+    AssetVersion, Budgets, CookedAsset, ErasedLoader, HoldId, LoadPriority, Loader, MemoryBudget,
+    PinnedTable, PublishedAssets, Readiness, ResidencyStats, UntypedHandle, VersionTable,
 };
 use lactose_bundle::{Baseline, ComponentData, LayoutEntry, RegionLayout, RegionLayoutLoader};
-use lactose_core::{AllocTag, ComponentKey, Error, ErrorKind, Result, Tick};
+use lactose_core::{AllocTag, ComponentKey, Error, ErrorKind, Result, StableKey, Tick};
 use lactose_ecs::{
     ClaimedBy, InRegion, OwnedBy, PredictedOrigin, RegionConfig, RegionId, RegionMode,
     WorldBuilder, WorldKind,
 };
 use lactose_io::{Io, IoConfig};
 use lactose_persist::{Migrations, SchemaTable};
+use lactose_present_api::{MeshAsset, MeshInstance};
 use lactose_reflect::Registry;
 use lactose_sim::{RegionExport, RegionUrgency, ResidentAssets, TickInput};
 use lactose_task::{Executor, WorkerClass};
@@ -81,11 +82,12 @@ struct Gated {
     held_back: u64,
     /// The `release` calls made.
     releases: u64,
-    /// Where set, a `release` call of a hold whose set names this asset waits inside the
-    /// gate before it reaches the store, as `holding` keeps a `hold` call; the calls
-    /// waiting now.
-    releasing: Option<AssetId>,
-    releases_held_back: u64,
+    /// Where set, a `release` call of these holds waits inside the gate before it reaches
+    /// the store, as `holding` keeps a `hold` call; the holds whose calls wait now; and
+    /// those whose calls wait for nothing.
+    releasing: Option<Kept>,
+    releases_held_back: BTreeSet<u64>,
+    let_by: BTreeSet<u64>,
     /// Each `hold` call's set as it reached the store, and each `release` call's hold's
     /// set, in call order: `true` for a hold.
     log: Vec<(bool, AssetSet)>,
@@ -104,6 +106,26 @@ struct Gated {
     steps: Vec<(&'static str, Option<String>)>,
     /// The `pinned` and `newest` calls, in call order.
     looks: Vec<Look>,
+}
+
+/// Whose `release` calls a [`Gate`] keeps waiting.
+#[derive(Clone, Debug)]
+enum Kept {
+    /// The holds whose set names this asset.
+    Naming(AssetId),
+    /// The holds of exactly this set.
+    Of(AssetSet),
+    Every,
+}
+
+impl Kept {
+    fn keeps(&self, set: &AssetSet) -> bool {
+        match self {
+            Self::Naming(asset) => set.contains(*asset),
+            Self::Of(exactly) => set == exactly,
+            Self::Every => true,
+        }
+    }
 }
 
 /// The `hold` calls held back at a [`Gate`]: dropping it lets them in.
@@ -202,16 +224,23 @@ impl Gate {
         self.state().releases
     }
 
-    /// Keeps every `release` call of a hold that names `asset` waiting from now until the
-    /// guard is dropped, a failed assertion included.
-    fn hold_releases_back(&self, asset: AssetId) -> ReleasesBack<'_> {
-        self.state().releasing = Some(asset);
+    /// Keeps every `release` call of the holds `kept` names waiting from now until the
+    /// guard is dropped, a failed assertion included. Each keeps the worker it runs on.
+    fn hold_releases_back(&self, kept: Kept) -> ReleasesBack<'_> {
+        self.state().releasing = Some(kept);
         ReleasesBack(self)
     }
 
-    /// The `release` calls waiting at the gate now.
-    fn releases_held_back(&self) -> u64 {
-        self.state().releases_held_back
+    /// The holds whose `release` calls wait at the gate now, in the order the store gave
+    /// them.
+    fn releases_held_back(&self) -> Vec<u64> {
+        self.state().releases_held_back.iter().copied().collect()
+    }
+
+    /// Lets the `release` call of `hold` in, the others kept as they are.
+    fn let_by(&self, hold: u64) {
+        self.state().let_by.insert(hold);
+        self.opened.notify_all();
     }
 
     /// Answers the next look that meets [`BeforeAmendment`]'s case as it says.
@@ -353,18 +382,20 @@ impl AssetResidency for Gate {
         let mut state = self.state();
         step_on_thread(&mut state, "release");
         let set = state.sets.remove(&hold.to_bits()).map(|(set, _)| set);
+        let id = hold.to_bits();
         let gated = |state: &Gated| {
-            state.releasing.is_some_and(|asset| set.as_ref().is_some_and(|set| set.contains(asset)))
+            let kept = state.releasing.as_ref().zip(set.as_ref());
+            !state.let_by.contains(&id) && kept.is_some_and(|(kept, set)| kept.keeps(set))
         };
         if let Some(set) = &set {
             state.log.push((false, set.clone()));
         }
         state.releases += 1;
-        state.releases_held_back += 1;
+        state.releases_held_back.insert(id);
         while gated(&state) {
             state = self.opened.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
-        state.releases_held_back -= 1;
+        state.releases_held_back.remove(&id);
         drop(state);
         self.inner.release(hold)
     }
@@ -525,6 +556,11 @@ fn stray() -> AssetId {
     AssetId::from_name("stream_test/stray")
 }
 
+/// A second such asset.
+fn spare() -> AssetId {
+    AssetId::from_name("stream_test/spare")
+}
+
 /// An asset no pack names, one for each region: what a resident names that the store
 /// cannot give.
 fn missing(region: RegionId) -> AssetId {
@@ -613,8 +649,7 @@ fn unloadable() -> AssetId {
 /// over the pack is behind a [`Gate`], its index fixed before anything is asked of it and
 /// its memory budget unbounded, as `Lockstep` asks. Each `asset_of`, `shared` and `stray`
 /// is a blob of the kind `stream_test/blob`, [`BLOB_BYTES`] long, whose loader waits for
-/// [`Content::loads`] before it returns. Schemas of a registry of the components every
-/// world maintains.
+/// [`Content::loads`] before it returns. Schemas of [`registry`].
 fn content(regions: &[RegionId]) -> Content {
     content_naming(regions, &[])
 }
@@ -624,7 +659,7 @@ fn content_naming(regions: &[RegionId], naming: &[(RegionId, AssetId)]) -> Conte
     let schemas = Arc::new(SchemaTable::from_registry(&registry()).unwrap());
     let migrations = Arc::new(Migrations::new());
     let mut assets: Vec<(AssetId, CookedAsset)> = Vec::new();
-    for id in [shared(), stray()] {
+    for id in [shared(), stray(), spare()] {
         assets.push((id, blob()));
     }
     for tag in [1, 2] {
@@ -1039,21 +1074,36 @@ fn the_highest_count_is_the_one_a_start_was_compared_at() {
     assert_eq!((stats.resident, stats.resident_peak), (0, 1));
 }
 
-/// The components every world maintains, and no other.
+/// The components every world maintains, and the one a resident names an asset by.
 fn registry() -> Registry {
     let mut registry = Registry::new();
     registry.register::<InRegion>().unwrap();
     registry.register::<OwnedBy>().unwrap();
     registry.register::<ClaimedBy>().unwrap();
     registry.register::<PredictedOrigin>().unwrap();
+    registry.register::<MeshInstance>().unwrap();
     registry
+}
+
+/// What a resident that names `asset` carries.
+fn mesh(asset: AssetId) -> MeshInstance {
+    MeshInstance::new(AssetRef::<MeshAsset>::new(asset))
 }
 
 /// An empty world's export of `region` over `baseline`.
 fn export_of(region: RegionId, baseline: &Baseline) -> RegionExport {
+    export_naming(region, baseline, None)
+}
+
+/// [`export_of`], a resident of the region naming `named`.
+fn export_naming(region: RegionId, baseline: &Baseline, named: Option<AssetId>) -> RegionExport {
     let mut world = WorldBuilder::new(WorldKind::Server, Arc::new(registry())).build().unwrap();
     world.create_region(RegionConfig { id: region, seed: 1, mode: RegionMode::Frozen }).unwrap();
     world.load_region(region, baseline, None).unwrap();
+    if let Some(asset) = named {
+        let key = StableKey::Net(world.allocate_net_id().unwrap());
+        world.spawn(key, region, (mesh(asset),)).unwrap();
+    }
     RegionExport { region, rows: world.export_region(region).unwrap() }
 }
 

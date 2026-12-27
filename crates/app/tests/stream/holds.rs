@@ -45,10 +45,10 @@ fn a_region_requested_while_a_release_waits_in_the_store_is_held_and_enters() {
     assert_eq!(settle(&mut driver, &mut input).entered, [B]);
     accept(&mut driver, &input);
 
-    let releases = content.gate.hold_releases_back(asset_of(B));
+    let releases = content.gate.hold_releases_back(Kept::Naming(asset_of(B)));
     driver.unloaded(export_of(B, &content.baselines[&B]));
     let mut input = TickInput::default();
-    wait_until(&mut driver, &mut input, || content.gate.releases_held_back() > 0);
+    wait_until(&mut driver, &mut input, || !content.gate.releases_held_back().is_empty());
     let holds = content.gate.holds();
     driver.request(A, near(1));
     let mut input = TickInput::default();
@@ -62,12 +62,12 @@ fn a_region_requested_while_a_release_waits_in_the_store_is_held_and_enters() {
     let (entered, held, waiting) = (
         input.loaded.contains_key(&A),
         content.gate.holds() - holds,
-        content.gate.releases_held_back(),
+        !content.gate.releases_held_back().is_empty(),
     );
     drop(releases);
     assert!(entered, "A entered while B's release waited");
     assert!(held >= 2, "A's baseline and its set held: {held}");
-    assert!(waiting > 0, "B's release still waited in the store");
+    assert!(waiting, "B's release still waited in the store");
     accept(&mut driver, &input);
     settle(&mut driver, &mut TickInput::default());
     drop(driver);
