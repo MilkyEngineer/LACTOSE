@@ -1949,11 +1949,11 @@ impl<'a> Step<'a> {
 
     /// Ends the load `key`: publishes it or records its failure, in one step with the move
     /// of the generation, and queues what waited for it. A load that reads again from a
-    /// newer source with the same header does not end, unless a budget refuses it there. One whose newer source has another
-    /// header (another kind or dependency list: damage the version's hash caught) ends,
-    /// and is renewed at once, as rule 2 asks: a load of the newer entry at the ended
-    /// load's priority, keeping its place for `Settled`, accepted before what waited for
-    /// it looks again.
+    /// newer source with the same header does not end, unless a budget refuses it there.
+    /// One whose newer source has another header (another kind or dependency list: damage
+    /// the version's hash caught) ends, and is renewed at once, as rule 2 asks: a load of
+    /// the newer entry at the ended load's priority, keeping its place for `Settled`,
+    /// accepted before what waited for it looks again.
     fn end(&mut self, key: Key, ending: Ending) {
         let renewed = match self.newer_source(key, &ending) {
             None => None,

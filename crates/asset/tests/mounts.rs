@@ -910,6 +910,19 @@ fn a_load_read_again_is_charged_what_the_newer_entry_states() {
             assert_eq!(now.charged_bytes, 0, "neither length, nor what it declared");
             store.release(hold).unwrap();
         }
+
+        // A reading no longer than the one it replaces asks for nothing more, so a memory
+        // budget narrowed below what is charged already does not refuse it.
+        let memory = MemoryBudget { resident_bytes: 3 };
+        for damaged in [&b"ten bytes?"[..], b"thirteen byte"] {
+            let budgets = Budgets { memory, ..Budgets::UNBOUNDED };
+            let (store, hold, ..) = read_again(&env, damaged, on_table, budgets);
+            let answer = store.pinned(hold).expect("a live hold").map(|_| ());
+            assert_eq!(answer, Readiness::Ready(()), "{} bytes stated", damaged.len());
+            let now = stats(&store);
+            assert_eq!((now.charged_bytes, now.resident_bytes), (14, 14));
+            store.release(hold).unwrap();
+        }
     }
     env.shutdown();
 }
