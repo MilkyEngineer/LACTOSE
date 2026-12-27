@@ -39,6 +39,7 @@ what each of them writes: a change that breaks it is a signature change to list.
 | `Encoding` | How a stored range is decoded as part of the same request: `Zstd { decoded_len }`, the exact decoded length from the index that named the range; `#[non_exhaustive]` for a platform's own format |
 | `Open`, `ReadAt`, `ReadFile`, `Replace`, `ReadDir`, `CreateDirAll` | The futures, one per request: `Send + Sync + Unpin + 'static`, submitted at the first poll, cancelled by drop; each resolves to all of what was asked or an error. `Replace` resolves to `Result<(), ReplaceFailed>`, every other to `lactose_core::Result` |
 | `ReplaceFailed` | A failed replace: `error`, and `bytes`, the bytes it was given, handed back unchanged and uncopied for a retry; `#[non_exhaustive]`, converts into its `Error` with `?` |
+| `DurabilityUnknown` | The source of the error of a replace that failed after its rename: the new content is in place and may not outlast a loss of power. `DurabilityUnknown::is_cause_of(&error)` asks it of a `ReplaceFailed`'s error or of the `Error` it converted into |
 | `DirEntry`, `EntryKind` | One entry of a listing: its own name and its own kind (`File`, `Directory`, `Other`), sorted by name |
 | `MAX_READ_BYTES` | 1 GiB, the most one request may ask for, stored, decoded or whole-file; above it `ResourceExhausted` before any allocation |
 
@@ -231,12 +232,14 @@ runs, the span constructors.
   failure syncing the directory after the rename resolves `Io` with the new content in
   place and its durability unknown; writing the same bytes again is the remedy. Every
   failure after the rename is `Io`, so `NotFound` and `StorageFull` always mean `path` is
-  untouched. The kinds: `StorageFull` when the disk or quota fills during the creation,
-  the write or the sync; `NotFound` when `path`'s directory does not exist, which callers
-  prevent with `Io::create_dir_all` at startup rather than retry; `Io` for a permission
-  failure, for a `path` that is a directory or names no file, on Windows for a `path`
-  another process holds open without delete sharing, and for any failure after the
-  rename. A cross-volume rename cannot happen.
+  untouched. `Io` is also the kind of failures before it, so what tells the two apart is
+  the error's source, a `DurabilityUnknown` after the rename and never before it
+  (`DurabilityUnknown::is_cause_of`). The kinds: `StorageFull` when the disk or quota
+  fills during the creation, the write or the sync; `NotFound` when `path`'s directory
+  does not exist, which callers prevent with `Io::create_dir_all` at startup rather than
+  retry; `Io` for a permission failure, for a `path` that is a directory or names no
+  file, on Windows for a `path` another process holds open without delete sharing, and
+  for any failure after the rename. A cross-volume rename cannot happen.
 - A `Replace` dropped before it started never touches the disk. One dropped after it
   started runs every step, so the path is replaced or left as it was and the temporary is
   cleaned up; the drop only discards the result.
@@ -518,8 +521,9 @@ them. Each row ends with the tests that hold it.
   and leaves its target (Unix). Through the pool, the steps come in order: the temporary
   is created empty, written, then synced while the path still holds the previous content;
   the directory is synced after the rename, with the path holding the new content (the
-  sync functions themselves tell a test hook). A failure after the rename is `Io` (forced
-  with a test hook in place of the directory sync). Durability across a power loss is
+  sync functions themselves tell a test hook). A failure after the rename is `Io` with a
+  `DurabilityUnknown` as its source, and one before it leaves the path and has none (each
+  forced through the hook a replace asks before either sync). Durability across a power loss is
   `docs/verification.md`'s row, not a test. `tests/requests.rs`:
   `a_replace_is_seen_whole_after_ok_and_by_the_next_read_file`,
   `a_replace_of_a_path_that_is_a_directory_fails_with_its_bytes_and_leaves_nothing`,
@@ -533,7 +537,12 @@ them. Each row ends with the tests that hold it.
   `replaces_through_two_pools_or_two_spellings_both_land`,
   `a_temporary_name_already_taken_is_skipped`; `src/backend/blocking.rs`:
   `the_temporary_pattern_is_any_name_sixteen_hex_digits_and_tmp`,
-  `a_failure_after_the_rename_is_io_with_the_new_content_in_place`.
+  `a_failure_after_the_rename_is_io_with_the_new_content_in_place`,
+  `a_failure_before_the_rename_leaves_the_path_and_no_temporary`. The feature `test-hooks`
+  gives another crate's tests the same hook, `hooks::fail_next_replace` (`src/hooks.rs`), for
+  the paths of its own that no test can have the system take: `lactose-app`'s full disk and
+  failed directory sync. Only dev-dependencies turn it on, and without it a replace asks
+  nothing.
 - **Directories.** A listing is sorted, kinds are the entries' own, a symbolic link is
   `Other`, a `.tmp` is listed; `create_dir_all` creates the chain and is idempotent.
   `tests/requests.rs`: `a_listing_is_sorted_by_name_with_each_entry_s_own_kind` (the link on
