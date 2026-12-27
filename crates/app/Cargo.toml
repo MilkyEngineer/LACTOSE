@@ -121,5 +121,11 @@ path = "tests/integration.rs"
 name = "proof"
 path = "tests/proof/main.rs"
 
+# A binary of its own ([test_targets] in tools/xtask/ci-policy.toml): it installs the
+# allocator that counts bytes by tag, the driver's reading of host memory.
+[[test]]
+name = "server_regions"
+path = "tests/server_regions.rs"
+
 [lints]
 workspace = true

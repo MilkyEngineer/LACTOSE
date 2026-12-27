@@ -39,9 +39,7 @@ fn the_sources_cook_alike_from_the_directory_and_in_memory() {
     executor.shutdown();
     let published = published.expect("the directory cooks");
 
-    let held: BTreeMap<String, Vec<u8>> =
-        Field::field_500k().sources().unwrap().into_iter().map(|s| (s.path, s.bytes)).collect();
-    let in_memory = cook_in_memory(&held).expect("the sources cook in memory");
+    let in_memory = Field::field_500k().cook_scene().expect("the sources cook in memory");
     let in_memory: Vec<_> = in_memory.into_iter().map(|(published, _)| published).collect();
     assert_eq!(in_memory, published);
     for asset in &published {

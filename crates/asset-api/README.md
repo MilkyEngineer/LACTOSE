@@ -42,7 +42,7 @@ cooker are written against this surface.
 | `Readiness<T>`, `AssetFailure` | The values that cross the store |
 | `LoadPriority` | The order in which waiting loads start |
 | `MemoryBudget`, `IoBudget`, `Budgets` | The two limits a store applies, in bytes: what is resident and accepted, and what is in flight |
-| `ResidencyStats` | What a store charges, has refused, has cancelled and has unloaded, as one reading |
+| `ResidencyStats` | What a store charges, has refused, has started, has cancelled and has unloaded, and what cancelled loads left running, as one reading |
 | `conformance` (feature) | The suite every store must pass: `Harness` and `run` for the two earlier traits, `ResidencyHarness` and `run_residency` for the third; and `ReferenceStore` |
 
 Nothing is hidden: the crate has no `#[doc(hidden)]` item. What a `VersionCheck` holds is
@@ -599,10 +599,12 @@ waiting load larger than the whole new window, so that no accepted load waits fo
 generation moves with each failure it records and not otherwise.
 
 **The reading.** `stats` is one consistent reading, of the state after some whole step.
-`resident_bytes`, `charged_bytes`, `in_flight_bytes` and `holds` are gauges, which rise and
-fall with the state; the four counts are of the store's whole life, and the two peaks are the
-highest values their gauges have had, and neither ever falls. They change with steps that
-leave every other answer alone, so the generation does not say when to read them again.
+`resident_bytes`, `charged_bytes`, `in_flight_bytes`, `holds` and `left_running` are gauges,
+which rise and fall with the state; the five counts are of the store's whole life, and the three
+peaks are the highest values their gauges have had, and neither ever falls. They change with
+steps that leave every other answer alone, so the generation does not say when to read them
+again. `left_running` is what no budget sees: a started load that was cancelled has left the
+window, and its task has not ended.
 
 ### Lookups and steps
 

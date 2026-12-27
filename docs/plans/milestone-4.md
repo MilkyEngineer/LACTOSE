@@ -159,14 +159,14 @@ condition that the owner's ruling on the M1's gate has since failed.
 | 204 | The prediction world's copy of the local player | `client-worlds`, `client-bin` | The shadowing for extract and the slot table, by test and in the window test |
 | 205 | `cargo xtask boundary`'s check of what a world registers | `net-facade`, `net-api-m4` | Where the client's `impl StagedState` sits, decided in the facade: the replicated world's hook is a shipped type, which `net-api-m4` builds (decision 5.17) |
 | 232 | A frame that waits, for a region | This plan | Re-gated to 5: no shown server with clients is built (decision 5.11) |
-| 288 | A step of the store is setup and teardown | `server-regions` | The part at 4 is a region whose own rows pass a frame. A load that enters over several steps is decided from that lane's measure, beside the record's 200 ms to apply a region of 100,000 rows and 39 ms to let it go. This plan's worlds hold regions of a few hundred rows, where the row puts a frame at about 4,300 |
+| 288 | A step of the store is setup and teardown | `server-regions` | Stated by arithmetic (row 288); no content of this plan holds such a region. The part at 4 is a region whose own rows pass a frame. A load that enters over several steps is decided from that lane's measure, beside the record's 200 ms to apply a region of 100,000 rows and 39 ms to let it go. This plan's worlds hold regions of a few hundred rows, where the row puts a frame at about 4,300 |
 | 289 | `AssetResidency::pinned` builds a hold's table | `session-ci` | As row 85 |
 | 292 | A hold is on an `AssetSet` and follows the current version | `table-hold` | Whether `AssetResidency` gains a hold on an exact `VersionTable`, decided by the first caller |
 | 298 | A light bin's overflow has no counter | `bin-report` | The renderer's report of the bins a frame listed more than 31 lights in, beside the cull's, which D194 asks of this plan (decision 5.12) |
 | 302 | A streamed region's bodies leave the solver | `predict-budget` | Section 15.5's fourth test for one region, in the traversal |
-| 317 | What outlives a region under no budget (D194) | `server-regions` | Read on a ten-minute server with thirty-two anchors |
-| 318 | The host budget against what is no region's (D194) | `server-regions` | The server's share, set by the binary that sets the tag |
-| 319 | The regions budget for more than one anchor (D194) | `server-regions` | The server's two numbers |
+| 317 | What outlives a region under no budget (D194) | `server-regions` | Read on a ten-minute server with thirty-two anchors: nothing grows with the ticks. The records are bounded by the layout's regions and by 84 bytes for each join there has been, so the row stays open for `net-scene`, whose applier decides what of a player stays after a leave |
+| 318 | The host budget against what is no region's (D194) | `server-regions` | The server's share, 8 MiB of `Asset`, one anchor's |
+| 319 | The regions budget for more than one anchor (D194) | `server-regions` | The server's two numbers: 144 regions, the whole of `field-500k`'s grid, and one a step |
 | 321 | The step in which regions leave, and a step on a device (D194) | `server-regions` | The bound on the regions a tick lets go, or the figure that shows none is needed (decision 5.10) |
 
 Row 100, `lactose-predict` is implemented, is Done, and its text leaves milestone 4 one choice:
@@ -1651,6 +1651,13 @@ go takes 39.2 ms at the median and 47.0 ms at the worst, and the step that appli
 So the bound stays in the lane's scope and the lane is briefed at nine runs, as section 3
 counts it. That figure is one region's, on a headless world with one anchor. The figure that
 decides, six regions of `field-500k` on a server, is still the lane's own.
+
+The lane read it on 27 December 2026 (row 321), before lane `region-walk`. At the server's own
+pace six regions take 14.6 ms at the median in a world of 36 regions and 20.9 in one of 120, and
+the foreground task role of decision 5.1 does not change that: 9 of those 60 steps kept to a
+performance core, and that core was clocked down. On a performance core kept busy they take 3.2
+and 5.4 ms. The worst tick's count is not six: it is 7 on the routes, which is the seed's and the
+lowest of 200, others reaching 17; 25 as a lone player leaves; and 144 as all leave at once.
 
 What would change it: the lane's figure at or under 4 ms, which closes row 321 with no bound
 and saves the third round.
@@ -3416,7 +3423,8 @@ Milestone 4 exits when these have happened, in this order.
 - That `walkers` holds thirty-two input-driven characters. `game-sim` has no player's character,
   and `net-scene` builds the first.
 - That a server steps `field-500k` for `server-regions`' measure. The plan read that scene's
-  parameters and not who moves its rows.
+  parameters and not who moves its rows. It does, in the lane; no system of the scene moves a
+  row, so the measure changes each row with a place once before it reads an unload.
 - The shortage of hosted macOS runners is the coordinator's record of recent pushes, in no file.
   Row 323 records one run that was given every job, at `40a579d7`.
 - Of the decisions log, D194's addendum and D195 to D197 were read whole, and at `2337c537`

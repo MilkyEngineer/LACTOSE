@@ -2969,9 +2969,42 @@ D175" names what holds it.
     under its `regions`. That is so by either way there is to jump, a `StreamingTarget` until
     the ring is loaded and then the move, or a leave with a join elsewhere. It passes the
     number only where it crosses a border or jumps again while the jump is under way: a region
-    refused then loads once the diffs of those that left have ended. The headless server is
-    given the same numbers, and what a server of players apart needs is a row of
-    `docs/verification.md`.
+    refused then loads once the diffs of those that left have ended. The headless binary, which
+    admits one player, is given the same numbers.
+  - *A server's numbers* are `StreamBudget::THIRTY_TWO_ANCHORS`, which a server that admits
+    thirty-two players sets as `WorldConfig::stream`'s `budget` after `budgeted`. Each is from
+    a figure of the measurement `server-regions` (`docs/results/README.md`), read over
+    `field-500k` on an Apple M1 in the lane that made it, as steering for the record. Two
+    paces are read, both in a process that holds the foreground task role. At a server's own,
+    asleep between its ticks, most steps run on an efficiency core at about 1 GHz, and one
+    that runs on a performance core mostly finds it clocked down to about the same. On a busy
+    core, kept turning between the ticks, every step runs on a performance core at 3.0 GHz:
+    - `regions` is 144, the whole of a grid of twelve regions a side. Players apart hold all
+      of it (`routes.apart.regions_most`), and a grid of that size is refused none of it
+      however they stand. A region resident costs a server 142 KB of host memory, 108 KB
+      `Untagged` and 34 KB `Asset`, and of a step 2.2 µs on a busy core and 14 µs at the
+      server's own pace: 0.3 and 2.0 ms for all of them. It is a grid's number more than a
+      player's: on a wider one thirty-two players apart keep up to 36 each, 1,152, whose share
+      of a step is 2.6 ms on a busy core and the whole tick at the server's own pace, so a
+      wider world reads it again first.
+    - `region_bytes` keeps one anchor's 8 MiB of `AllocTag::Asset`, and no other tag has a
+      share. The share is asked as a load starts, of what is live by the regions resident and
+      one. At no start of the measurement was that over 40 KB (`least_share_a_region`), since
+      content that many regions hold is spread over them. It is most with few regions in and
+      much content alive, which is the first player back after everyone has left: until the
+      content of those who left is freed, more than 8 MiB of it in all refuses that player's
+      first region, once and as a value, and the region loads when it is.
+    - `entering` stays one a step. The step that takes a region in is 1.5 ms at the median on
+      a busy core and 5.5 on the routes at the server's own pace. Thirty-two players who join
+      in one tick have the whole grid after 148 ticks. Each player's own region is asked for
+      first and mostly enters among the first, but not always: 43 regions have been in before
+      the last player's own. On the routes no region entered later than 22 ticks after it was
+      asked for, where a player at 16 m a second takes 960 to cross one.
+
+    The store's `Budgets::STREAMED` is not raised with them. Its 96 MiB are 699 KB of cooked
+    content for each of 144 regions, and `field-500k`'s are 26. Content whose regions all
+    carry the 1 MiB of collision `REGION_COLLISION_BYTES` allows passes it at 96 regions, and
+    the store then refuses the rest (`StreamRefusal::Store`).
   - *A recorded session's.* It is a `Lockstep` world with no probe, which every build of a
     world refuses otherwise (`InvalidData`, *Determinism*), over a store whose memory is
     unbounded. So `resident_bytes` and `region_bytes` do not hold in it, and `entering` does
@@ -5263,6 +5296,7 @@ row is still owed. The third is what its brief holds it to beside the tests.
 | A save through a file whose regions never loaded are carried, resumed, and equal to the session that went on | *Saves*, *A start from a save* | `a_save_through_a_file_whose_regions_never_loaded_carries_them_and_resumes_equal` (`tests/proof/store.rs`) |
 | In `lactose-app-client`'s tests, with no device: the cooked block of a region of `field-500k`, as the driver offers it to the scene from a store with the client's loaders, equals, byte for byte, `StaticBlock::encode` of the block `lactose-scene-gen`'s builder makes of that region's placements (D178): `tests/streaming.rs`, `a_cooked_block_through_the_store_equals_the_builders`, over three regions, the layout's first, middle and last. The cook's half, every region against the builder, is `lactose-scene-gen`'s `region::each_region_of_field_500k_cooks_to_the_builders_block`. That a region admitted, released and admitted again draws the same pixels, the frame read back, is `lactose-renderer`'s `device::recovery::a_region_released_and_admitted_again_draws_what_it_drew` (`tests/device/recovery.rs`), on Metal and on the Vulkan step (`docs/verification.md`, the row on a held region whose set widens) | *The scene* | `a_cooked_block_through_the_store_equals_the_builders` (`lactose-app-client`, `tests/streaming.rs`) |
 | One anchor under `StreamBudget::ONE_ANCHOR` is refused no region across a walk of five borders and one jump, by either way there is to jump, and the driver's count comes to 61 and no more | *Budgets*, *The numbers* | `one_anchor_is_refused_nothing_across_a_walk_and_a_jump`, `an_anchor_that_joins_as_one_leaves_is_refused_nothing` (`tests/proof/one_anchor.rs`) |
+| Thirty-two scripted players under `StreamBudget::THIRTY_TWO_ANCHORS` are refused no region apart, together or between the two; a grid of one region more is refused that one, once, and a share below what the regions hold refuses a start, each as a value from a server that steps on | *Budgets*, *A server's numbers* | `the_servers_budgets_refuse_nothing_over_the_short_routes`, `one_region_more_than_the_servers_budget_is_refused_as_a_value`, `a_share_below_what_the_regions_hold_is_refused_as_a_value` (`tests/server_regions.rs`) |
 | A region's share of `AllocTag::Asset` refuses through a binary's own probe over the allocator it installs, and the binary's own share refuses the same world nothing | *Budgets* | `the_share_of_a_region_refuses_through_the_binarys_probe`, `the_binarys_own_budgets_refuse_nothing_of_two_players_regions` (`lactose-app-headless`, `src/main.rs`) |
 | The store's budgets are set before the first load, the layout's: a byte under its size refuses it and its size does not; a `Lockstep` world with a finite memory budget is refused before anything is started | *Budgets*, *What `Lockstep` asks of the store* | `headless_start_sets_the_budgets_before_the_layouts_load`, `headless_start_refuses_a_memory_budget_under_lockstep` (`tests/headless.rs`); `a_runs_store_has_its_budgets_before_the_layouts_load`, `a_run_over_packs_is_budgeted_and_a_lockstep_one_is_refused` (`lactose-app-client`, `src/run.rs`) |
 | Every test of `tests/` that implements `Cooked` today, over a store | "What `stream-impl` changes" | `tests/packed.rs` cooks the proof's content into a pack; `tests/proof`, `tests/headless.rs`, `tests/spike.rs`, `tests/shown.rs`, `tests/frame` and `tests/cost.rs` run over it or over `CookedWorld::empty()` |

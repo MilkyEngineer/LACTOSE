@@ -21,7 +21,6 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,10 +28,10 @@ use std::time::{Duration, Instant};
 use game_sim::Counter;
 use lactose_anim::{ClipLoader, Skeleton, SkeletonLoader, StateMachineLoader};
 use lactose_app::{
-    CookedWorld, Server, Start, StoredRegion, StreamStats, TICK_PERIOD, Workers, WorldConfig,
-    build_server, simulation_loaders, start_executor,
+    Server, Start, StoredRegion, StreamStats, TICK_PERIOD, Workers, WorldConfig, build_server,
+    simulation_loaders, start_executor,
 };
-use lactose_asset::{PackBuilder, RegionBaseline, RegionBaselineLoader, Storage, Store};
+use lactose_asset::{RegionBaseline, RegionBaselineLoader, Store};
 use lactose_asset_api::{
     Asset, AssetCatalog, AssetId, AssetKind, AssetRef, AssetResidency, AssetSet, AssetVersion,
     Budgets, CookedAsset, ErasedLoader, HoldId, LoadPriority, Loader, PublishedAssets, Readiness,
@@ -44,7 +43,6 @@ use lactose_bundle::{
 use lactose_core::{EntityRef, NetId, PlayerId, Result, StableKey};
 use lactose_ecs::{OwnedBy, RegionId, RegionMode, RegionRows, World, document_schema};
 use lactose_input::player_entity;
-use lactose_io::{Io, IoConfig};
 use lactose_math::{Scalar, Vec3};
 use lactose_persist::{Migrations, RegionRecords};
 use lactose_physics_api::{CollisionMeshLoader, Physics, Transform, collision_asset};
@@ -56,8 +54,8 @@ use lactose_sim::{
 };
 use lactose_task::{Executor, WorkerClass};
 
-use crate::cost::{figure, measured_workers, short};
 use crate::headless::GAME;
+use crate::measured::{figure, measured_workers, mounted, short};
 
 // ---- The scene ----
 
@@ -140,60 +138,6 @@ fn mesh(index: u32) -> MeshInstance {
 /// a `MeshInstance`.
 fn row(id: NetId, placement: &Placement) -> BaselineRow {
     BaselineRow { id, components: vec![data(placement.transform), data(mesh(placement.mesh))] }
-}
-
-/// The directory of one test's pack, removed when dropped, so by a test that panics as well.
-struct PackDir(PathBuf);
-
-impl Drop for PackDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// A store over one pack, with its layout loaded.
-struct Mounted {
-    store: Arc<Store>,
-    cooked: CookedWorld,
-    _io: Io,
-    /// Last, so that what reads the pack is dropped before it is removed.
-    _dir: PackDir,
-}
-
-/// Mounts a pack of `assets`, a [`RegionLayout`] among them, in a store built with `loaders`
-/// on `executor`. The pack's directory is named after `name` and this process.
-fn mounted(
-    executor: &Executor,
-    name: &str,
-    assets: &[(AssetId, CookedAsset)],
-    loaders: Vec<ErasedLoader>,
-) -> Mounted {
-    let mut pack = PackBuilder::new();
-    for (id, cooked) in assets {
-        pack.add(*id, cooked, Storage::Raw).unwrap();
-    }
-    let pack = pack.finish().unwrap();
-    let platform = executor.platform().as_ref();
-    let io = Io::start(platform, IoConfig::for_platform(platform)).unwrap();
-    let dir = PackDir(
-        PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join("cycle")
-            .join(format!("{name}-{}", std::process::id())),
-    );
-    executor.block_on(io.create_dir_all(dir.0.clone())).unwrap();
-    let path = dir.0.join("content.pack");
-    executor.block_on(io.replace(path.clone(), pack)).unwrap();
-    let store = Arc::new(Store::new(executor.clone(), io.clone(), loaders).unwrap());
-    store.set_budgets(Budgets::STREAMED);
-    executor.block_on(store.mount(path)).unwrap();
-    store.request_newest(RegionLayout::ID, LoadPriority(255));
-    executor.block_on(store.settled());
-    let Readiness::Ready(layout) = store.newest(RegionLayout::ID) else {
-        panic!("the layout is published");
-    };
-    let layout = layout.downcast::<RegionLayout>().unwrap();
-    let cooked = CookedWorld { store: Arc::clone(&store) as Arc<dyn AssetResidency>, layout };
-    Mounted { store, cooked, _io: io, _dir: dir }
 }
 
 /// What the scene cooks to, and the subject's baseline among it.
@@ -722,7 +666,7 @@ fn cost_of_a_region_cycle() {
     let workers = Workers { frame_workers: Some(measured_workers()), ..Workers::default() };
     let executor = start_executor(workers).unwrap();
     let loads = Loads::default();
-    let mounted = mounted(&executor, "region-cycle", &scene.assets, clocked_loaders(&loads));
+    let mounted = mounted(&executor, "cycle/region-cycle", &scene.assets, clocked_loaders(&loads));
     let store = &*mounted.store;
     let atlas = RegionAtlas::from_layout(&mounted.cooked.layout).unwrap();
     let pinned: BTreeSet<_> = (0..NEIGHBOURS).map(|n| RegionId(2 + n)).collect();
@@ -1032,7 +976,7 @@ fn a_call_is_timed_where_it_runs_and_not_while_it_waits() {
 
     let layout = RegionLayout::from_entries([]).unwrap().cook();
     let loads = Loads::default();
-    let mounted = mounted(&executor, "clock", &[layout], clocked_loaders(&loads));
+    let mounted = mounted(&executor, "cycle/clock", &[layout], clocked_loaders(&loads));
     let version = mounted.cooked.layout.version();
     mounted.store.unload(RegionLayout::ID, version);
     let task = busy();
