@@ -2985,8 +2985,11 @@ D175" names what holds it.
     `field-500k` on an Apple M1 in the lane that made it, as steering for the record. Two
     paces are read, both in a process that holds the foreground task role. At a server's own,
     asleep between its ticks, most steps run on an efficiency core at about 1 GHz, and one
-    that runs on a performance core mostly finds it clocked down to about the same. On a busy
-    core, kept turning between the ticks, every step runs on a performance core at 3.0 GHz:
+    that runs on a performance core mostly finds it clocked down to about the same. The system
+    decides that and may decide otherwise: one run of the same measurement had its steps on a
+    performance core at 3.0 GHz to the end, and one until its routes had begun. What is said
+    here of a server's own pace is of the slow clock. On a busy core, kept turning between the
+    ticks, every step runs on a performance core at 3.0 GHz:
     - `regions` is 144, the whole of a grid of twelve regions a side. Players apart hold all
       of it (`routes.apart.regions_most`), and a grid of that size is refused none of it
       however they stand. A region resident costs a server 142 KB of host memory, 108 KB
@@ -3008,6 +3011,12 @@ D175" names what holds it.
       first and mostly enters among the first, but not always: 43 regions have been in before
       the last player's own. On the routes no region entered later than 22 ticks after it was
       asked for, where a player at 16 m a second takes 960 to cross one.
+    - What leaves has no number here: the lifecycle lets one region go a tick
+      (`crates/sim/README.md`, *One region a tick*), which is a count and no time. At the
+      server's own pace that step is 4.7 ms at the median in a world of 36 regions and 7.1 in
+      one of 120, 10.4 at the worst, where six in one step were 14.6 and 20.9. On a busy core
+      it is 1.1 to 1.3 and 2.4 to 2.8. On the routes a region stayed 2 ticks at the median
+      after nothing kept it and 12 at the most, and the whole grid leaves in 144.
 
     The store's `Budgets::STREAMED` is not raised with them. Its 96 MiB are 699 KB of cooked
     content for each of 144 regions, and `field-500k`'s are 26. Content whose regions all

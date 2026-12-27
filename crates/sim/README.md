@@ -469,6 +469,9 @@ server it is the default and does nothing.
 world's kind, since a step that let six of a few hundred rows go passed a quarter of a server's
 tick (D194). The lowest `RegionId` goes. The others stay loaded in the mode every region outside
 the activation radius has, `Frozen`, and are exported at their own unload and not before.
+The rule bounds a count and promises no time: what one region's unload costs follows its rows
+and the world it leaves, and on a core the system has clocked down it passes that quarter by
+itself (`crates/app/README.md`, *A server's numbers*).
 
 - *Judged anew.* Which regions wait is recorded nowhere: the next tick reads its own anchors,
   targets, held joins and pinned regions and lets the lowest of what they do not keep go. One
