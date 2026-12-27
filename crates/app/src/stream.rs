@@ -230,6 +230,13 @@ impl StreamBudget {
         region_bytes[AllocTag::Asset as usize] = 8 << 20;
         Self { regions: 64, region_bytes, entering: 1 }
     };
+
+    /// What a binary gives a server's world that thirty-two anchors stream (`README.md`,
+    /// *Budgets*, *A server's numbers*). 144 regions, a grid of twelve a side, all of which
+    /// that many players apart hold: they are refused none of it, and what a step costs over
+    /// all of it has been read (`docs/results`, `server-regions`). The share of a region and
+    /// the one region a step are [`ONE_ANCHOR`](Self::ONE_ANCHOR)'s, which hold there too.
+    pub const THIRTY_TWO_ANCHORS: Self = Self { regions: 144, ..Self::ONE_ANCHOR };
 }
 
 /// The live bytes the process's allocator charges to a tag: the binary's function over
