@@ -2641,7 +2641,7 @@ mod tests {
                     (8, Some(key)) if rng.below(2) == 0 => {
                         world.insert(key, ClaimedBy { player: PlayerId(1) }).unwrap();
                     }
-                    (8, Some(key)) => drop(world.insert(key, Marked(1)).unwrap()),
+                    (8, Some(key)) => world.insert(key, Marked(1)).unwrap(),
                     (9..=11, Some(key)) => world.move_to_region(key, region).unwrap(),
                     (12, Some(key)) => world.despawn(key).unwrap(),
                     (13, _) if rng.below(4) == 0 => {
