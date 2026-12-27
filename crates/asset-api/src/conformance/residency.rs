@@ -16,6 +16,8 @@
 //! fails the check that closed it, and a load that never comes fails the check that
 //! waits for it.
 
+mod table;
+
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -81,7 +83,7 @@ pub trait ResidencyHarness: Harness {
 ///
 /// Panics on the first violated requirement.
 pub fn run_residency<H: ResidencyHarness>(make: impl Fn(Vec<ErasedLoader>) -> H) {
-    let checks: [fn(&H, &Gate); 33] = [
+    let checks: [fn(&H, &Gate); 41] = [
         a_hold_publishes_its_set,
         a_release_unloads_what_only_it_kept,
         unloaded_content_is_dropped_with_its_last_handle,
@@ -115,6 +117,14 @@ pub fn run_residency<H: ResidencyHarness>(make: impl Fn(Vec<ErasedLoader>) -> H)
         a_withdrawn_load_only_a_claim_wanted_runs_on_unnamed,
         a_version_current_again_asks_for_its_dependencies,
         a_hold_is_pending_while_a_load_of_its_own_is_in_flight,
+        table::a_hold_on_a_table_requests_each_entry_and_claims_none,
+        table::a_hold_on_a_table_answers_as_its_tables_pin,
+        table::a_hold_on_a_table_keeps_the_versions_it_names,
+        table::a_hold_on_a_table_follows_nothing,
+        table::a_table_holds_load_waits_at_the_versions_the_index_names,
+        table::a_table_holds_own_loads_are_those_of_its_entries,
+        table::a_table_holds_answer_stands_while_the_generation_does,
+        table::holds_share_the_versions_their_tables_name,
     ];
     for check in checks {
         let gate = Arc::new(Gate::default());

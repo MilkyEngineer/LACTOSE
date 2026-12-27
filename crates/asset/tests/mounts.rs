@@ -13,12 +13,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Waker};
 
 use common::capture::capture;
-use common::format::{dependency_count, entry_at, reseal};
+use common::format::{RawEntry, dependency_count, entry_at, index, reseal, seal};
 use common::*;
 use lactose_asset::{Storage, Store};
 use lactose_asset_api::{
-    AssetCatalog, AssetFailure, AssetId, AssetRef, AssetResidency, AssetSet, AssetVersion,
-    CookedAsset, LoadPriority, PinnedTable, PublishedAssets, Readiness,
+    AssetCatalog, AssetFailure, AssetId, AssetRef, AssetResidency, AssetSet, AssetVersion, Budgets,
+    CookedAsset, HoldId, IoBudget, LoadPriority, MemoryBudget, PinnedTable, PublishedAssets,
+    Readiness,
 };
 use lactose_core::ErrorKind;
 
@@ -764,6 +765,165 @@ fn a_hold_is_pending_through_the_renewal_of_its_own_load() {
     let table = store.pinned(hold).and_then(Readiness::ready).expect("the renewal is published");
     assert_eq!(table.table().get(a), Some(version));
     store.release(hold).unwrap();
+    env.shutdown();
+}
+
+/// The same of a hold on a table (`lactose-asset-api`'s `README.md`, "Residency", *Its own
+/// loads*): its own load renewed is its own in that one's place, so `pinned` is `Pending`
+/// where `get` answers the ended load's failure, and then `Ready`.
+#[test]
+fn a_table_hold_is_pending_through_the_renewal_of_its_own_load() {
+    let env = Env::with_background_workers("mounts_renew_table_hold", 3);
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let (held, a, extra) = (id("held"), id("renewed"), id("extra"));
+    let (first, second, version) = renewed_packs(&env, a, held, extra);
+
+    env.mount(&store, first).unwrap();
+    gate.hold(b"hold");
+    gate.hold(b"extra");
+    let hold = store.hold_table(&table_of([(a, version)]), NOW);
+    gate.wait_entered(b"hold");
+    env.mount(&store, second).unwrap();
+    gate.open(b"hold");
+    // The renewal asks for `extra`, which only the intact header declares.
+    gate.wait_entered(b"extra");
+    assert!(caught(&store.get(a, version), a, version), "the ended load's failure");
+    let answer = store.pinned(hold).expect("a live hold");
+    assert!(matches!(answer, Readiness::Pending), "the renewal is the table hold's own");
+    gate.open(b"extra");
+    env.settle(&store);
+    let table = store.pinned(hold).and_then(Readiness::ready).expect("the renewal is published");
+    assert_eq!(table.table().get(a), Some(version));
+    store.release(hold).unwrap();
+    assert_eq!(stats(&store).charged_bytes, 0, "the release gives back all it charged");
+    env.shutdown();
+}
+
+/// A pack of `assets` whose entry for `a` stores `bytes` in place of its content, with
+/// their length, under the version and the header of the content.
+fn storing(assets: &[(AssetId, CookedAsset)], a: AssetId, bytes: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    let mut entries = Vec::new();
+    for (id, cooked) in assets {
+        let content = if *id == a { bytes } else { &cooked.bytes };
+        let (offset, len) = (payload.len() as u64, content.len() as u64);
+        let version = cooked.version().to_bits();
+        entries.push(RawEntry {
+            kind: cooked.header.kind().0,
+            format: cooked.header.format_version(),
+            dependencies: cooked.header.dependencies().iter().map(|id| id.to_bits()).collect(),
+            ..RawEntry::raw(id.to_bits(), version, offset, len)
+        });
+        payload.extend_from_slice(content);
+    }
+    seal(&payload, &index(entries.len() as u32, &entries))
+}
+
+/// Has `a`'s load, held under a hold on a set or on a table, fail its version check on
+/// `damaged` and wait for its held dependency; then sets `budgets`, mounts an intact copy
+/// and lets the dependency end. Returns the store, settled, and the hold.
+fn read_again(
+    env: &Env,
+    damaged: &[u8],
+    on_table: bool,
+    budgets: Budgets,
+) -> (Store, HoldId, AssetId, AssetVersion) {
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let (a, held) = (id("again"), id("held"));
+    let intact = text(b"ten bytes!", [held]);
+    let version = intact.version();
+    let small = (id("small"), text(b"s", []));
+    let assets = sorted(vec![(a, intact.clone()), (held, gated(b"hold", [])), small]);
+    env.mount(&store, env.write(storing(&assets, a, damaged))).unwrap();
+    gate.hold(b"hold");
+    let hold = if on_table {
+        store.hold_table(&table_of([(a, version)]), NOW)
+    } else {
+        store.hold(&set(&[a]), NOW)
+    };
+    gate.wait_entered(b"hold");
+    eventually("the damaged read ends", || stats(&store).in_flight_bytes == 4);
+    store.set_budgets(budgets);
+    env.mount(&store, env.pack(&[(a, intact)], Storage::Raw)).unwrap();
+    gate.open(b"hold");
+    env.settle(&store);
+    (store, hold, a, version)
+}
+
+/// Rule 2 onto the same header asks the window again (`README.md`, "Residency", *The window
+/// and the pool*): a load larger than a window narrowed while it waited for its dependency
+/// is refused in the step that would read it again, and holds nothing back.
+#[test]
+fn a_load_read_again_under_a_narrowed_window_is_refused() {
+    let env = Env::with_background_workers("mounts_again_window", 3);
+    for on_table in [false, true] {
+        let narrow = Budgets { io: IoBudget { in_flight_bytes: 5 }, ..Budgets::UNBOUNDED };
+        let (store, hold, a, version) = read_again(&env, b"ten bytes?", on_table, narrow);
+        let refused =
+            AssetFailure { id: a, version: Some(version), kind: ErrorKind::ResourceExhausted };
+        let answer = store.pinned(hold).expect("a live hold").map(|_| ());
+        assert_eq!(answer, Readiness::Failed(refused), "on a table: {on_table}");
+        let now = stats(&store);
+        assert_eq!((now.refused_in_flight, now.refused_resident), (1, 0));
+        assert_eq!((now.in_flight_bytes, now.charged_bytes), (0, 0), "and what it declared");
+
+        // What waits behind it runs, and a wider window has room for a retry.
+        store.request_newest(id("small"), NOW);
+        env.settle(&store);
+        assert!(store.newest(id("small")).ready().is_some());
+        store.set_budgets(Budgets::UNBOUNDED);
+        store.request(a, version, NOW);
+        env.settle(&store);
+        assert!(store.pinned(hold).and_then(Readiness::ready).is_some());
+        store.release(hold).unwrap();
+    }
+    env.shutdown();
+}
+
+/// The load that reads again is of the newer entry's length, in the charge, in the window
+/// and against both budgets, whatever length the damaged entry stated.
+#[test]
+fn a_load_read_again_is_charged_what_the_newer_entry_states() {
+    let env = Env::with_background_workers("mounts_again_length", 3);
+    let (window, memory) = (
+        Budgets { io: IoBudget { in_flight_bytes: 5 }, ..Budgets::UNBOUNDED },
+        Budgets { memory: MemoryBudget { resident_bytes: 9 }, ..Budgets::UNBOUNDED },
+    );
+    for on_table in [false, true] {
+        let (store, hold, ..) = read_again(&env, b"x", on_table, Budgets::UNBOUNDED);
+        assert!(store.pinned(hold).and_then(Readiness::ready).is_some());
+        let now = stats(&store);
+        assert_eq!((now.charged_bytes, now.resident_bytes), (14, 14), "ten bytes and four");
+        store.release(hold).unwrap();
+        assert_eq!(stats(&store).charged_bytes, 0);
+
+        for (budgets, counts) in [(window, (1, 0)), (memory, (0, 1))] {
+            let (store, hold, a, version) = read_again(&env, b"x", on_table, budgets);
+            let kind = ErrorKind::ResourceExhausted;
+            let refused = AssetFailure { id: a, version: Some(version), kind };
+            let answer = store.pinned(hold).expect("a live hold").map(|_| ());
+            assert_eq!(answer, Readiness::Failed(refused), "on a table: {on_table}");
+            let now = stats(&store);
+            assert_eq!((now.refused_in_flight, now.refused_resident), counts);
+            assert_eq!(now.charged_bytes, 0, "neither length, nor what it declared");
+            store.release(hold).unwrap();
+        }
+
+        // A reading no longer than the one it replaces asks for nothing more, so a memory
+        // budget narrowed below what is charged already does not refuse it.
+        let memory = MemoryBudget { resident_bytes: 3 };
+        for damaged in [&b"ten bytes?"[..], b"thirteen byte"] {
+            let budgets = Budgets { memory, ..Budgets::UNBOUNDED };
+            let (store, hold, ..) = read_again(&env, damaged, on_table, budgets);
+            let answer = store.pinned(hold).expect("a live hold").map(|_| ());
+            assert_eq!(answer, Readiness::Ready(()), "{} bytes stated", damaged.len());
+            let now = stats(&store);
+            assert_eq!((now.charged_bytes, now.resident_bytes), (14, 14));
+            store.release(hold).unwrap();
+        }
+    }
     env.shutdown();
 }
 

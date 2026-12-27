@@ -34,7 +34,7 @@ use std::task::Waker;
 
 use lactose_asset_api::{
     AssetFailure, AssetId, AssetKind, AssetSet, AssetVersion, Budgets, ErasedLoader, HoldId,
-    LoadPriority, UntypedHandle,
+    LoadPriority, UntypedHandle, VersionTable,
 };
 use lactose_core::{Error, ErrorKind, Result};
 use lactose_io::File;
@@ -42,7 +42,7 @@ use lactose_task::Task;
 
 use crate::map::SharedMap;
 use crate::pack::Entry;
-use crate::published::{Answer, AssetEntry, HeldSet, Published};
+use crate::published::{Answer, AssetEntry, Held, LiveHold, Published};
 use crate::trace::{LoadTrace, Trace};
 
 /// The loaders, one per kind, fixed for the store's life.
@@ -108,7 +108,8 @@ pub(crate) enum Cause {
     Source,
     /// A declared dependency failed: this one, the lowest that did.
     Dependency(AssetId),
-    /// A budget refused the load when it was accepted.
+    /// A budget refused the load, when it was accepted, while it waited for the window or
+    /// when it would have read again.
     Refused,
 }
 
@@ -175,13 +176,14 @@ impl Load {
 type Queued = (Reverse<LoadPriority>, u64, Key);
 
 struct Hold {
-    set: Arc<AssetSet>,
+    on: Held,
     priority: LoadPriority,
     /// The loads in flight that are the hold's own (`lactose-asset-api`'s `README.md`,
-    /// "Residency", *A hold's own loads*).
+    /// "Residency", *A hold's own loads* and *A hold on a table*).
     own: BTreeSet<Key>,
     /// What the set reaches through current versions, and of that what it lacks, as of
     /// the last change to a current version a step has followed (`Step::follow_currents`).
+    /// Both empty for good for a hold on a table, which has no set.
     reached: BTreeSet<AssetId>,
     lacked: BTreeSet<AssetId>,
 }
@@ -248,7 +250,9 @@ impl Default for Limits {
 }
 
 /// What reaches a load, a resident version or an asset from the claims and holds: the
-/// highest priority among what wants it, and whether a hold reaches it.
+/// highest priority among what wants it, and whether a hold on a set reaches it, which is
+/// what follows it. A hold on a table follows nothing, so what only one of those reaches is
+/// reached and not held.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Reach {
     priority: LoadPriority,
@@ -274,7 +278,7 @@ impl Reach {
 struct Incoming {
     /// Each priority passed on, ascending, with how many pass it; no count is zero.
     priorities: Vec<(LoadPriority, u32)>,
-    /// How many of them a hold reaches.
+    /// How many of them a hold on a set reaches.
     held: u32,
 }
 
@@ -345,6 +349,19 @@ fn forget_reach(reached_by: &mut BTreeMap<AssetId, BTreeSet<HoldId>>, id: AssetI
     holds.remove(&hold);
     if holds.is_empty() {
         reached_by.remove(&id);
+    }
+}
+
+/// `hold` names `at` no more, whether an asset or a version.
+fn forget_hold<T: Ord>(
+    held: &mut BTreeMap<T, BTreeSet<(LoadPriority, HoldId)>>,
+    at: T,
+    hold: (LoadPriority, HoldId),
+) {
+    let holds = held.get_mut(&at).expect("what a live hold names has its holds");
+    holds.remove(&hold);
+    if holds.is_empty() {
+        held.remove(&at);
     }
 }
 
@@ -453,8 +470,8 @@ pub(crate) struct State {
     /// resident and declares it.
     resident: BTreeSet<Key>,
     declarers: BTreeMap<AssetId, BTreeSet<AssetId>>,
-    /// Assets a request follows, for the store's life. A hold follows what it reaches
-    /// (`asset_reach`).
+    /// Assets a request follows, for the store's life. A hold on a set follows what it
+    /// reaches (`asset_reach`).
     claim_followed: BTreeSet<AssetId>,
     loads: BTreeMap<Key, Load>,
     /// The loads that wait for the window, in the order they start in.
@@ -478,22 +495,25 @@ pub(crate) struct State {
     /// The standing claims, each at the highest priority a request placed it with.
     claims: BTreeMap<Key, LoadPriority>,
     holds: BTreeMap<HoldId, Hold>,
-    /// For each asset a live hold names, those holds, by priority.
+    /// For each asset a live hold's set names, those holds, by priority; and for each
+    /// version a live hold's table names, those holds.
     held: BTreeMap<AssetId, BTreeSet<(LoadPriority, HoldId)>>,
+    held_versions: BTreeMap<Key, BTreeSet<(LoadPriority, HoldId)>>,
     /// For each asset a live hold's set reaches, those holds; and for each load in flight
     /// that is a hold's own, those holds.
     reached_by: BTreeMap<AssetId, BTreeSet<HoldId>>,
     owners: BTreeMap<Key, BTreeSet<HoldId>>,
-    /// What reaches each wanted load and each kept version: its claim, and its asset's
-    /// reach where it is the asset's current version or the load of its named version.
+    /// What reaches each wanted load and each kept version: its claim, the holds whose
+    /// tables name it, and its asset's reach where it is the asset's current version or the
+    /// load of its named version.
     /// Changed only through `put_reach`, which keeps `incoming`.
     reach: BTreeMap<Key, Reach>,
     /// For each asset, what the reached loads and current versions that declare it pass
     /// on (`contribution`), counted. Kept wherever a reach, a load, what a renaming asked
     /// of a load, or a current version changes, through `tally`.
     incoming: BTreeMap<AssetId, Incoming>,
-    /// What reaches each asset a live hold names or a reached load or current version
-    /// declares: the holds that name it, and what those dependants pass on.
+    /// What reaches each asset a live hold's set names or a reached load or current version
+    /// declares: the holds whose sets name it, and what those dependants pass on.
     asset_reach: BTreeMap<AssetId, Reach>,
     last_hold: u64,
     limits: Limits,
@@ -558,10 +578,22 @@ impl State {
         self.loads.contains_key(&key).then_some(key)
     }
 
-    /// The mounted pack with the latest place that holds exactly `version` of `id`: one
-    /// search of each mounted pack's index, for an exact request and for a load that
-    /// failed for its source.
+    /// The mounted pack with the latest place that holds exactly `version` of `id`, for an
+    /// exact request, a hold on a table and a load that failed for its source: one map
+    /// search for the named version, and for another one search of each mounted pack's
+    /// index.
+    ///
+    /// The named entry is the one the search would find first: `named` holds the latest
+    /// place that has the asset at any version, so no later pack has it at this one, and
+    /// both steps that change the mount order bring `named` to it before they ask for
+    /// anything.
     fn source(&self, id: AssetId, version: AssetVersion) -> Option<Source> {
+        let named = self.named(id).filter(|named| named.entry().version == version);
+        named.or_else(|| self.search(id, version))
+    }
+
+    /// `source` by the packs' indexes alone, latest place first.
+    fn search(&self, id: AssetId, version: AssetVersion) -> Option<Source> {
         self.places.iter().enumerate().rev().find_map(|(place, at)| {
             let pack = at.pack.as_ref()?;
             let index = pack.find(id).filter(|&index| pack.entries[index].version == version)?;
@@ -595,19 +627,24 @@ impl State {
         holds.filter(|held| held.lacked.contains(&id)).map(|held| held.priority).max()
     }
 
-    /// Whether a request follows `id`, or a live hold names or reaches it.
+    /// Whether a request follows `id`, or a live hold's set names or reaches it.
     fn followed(&self, id: AssetId) -> bool {
         self.claim_followed.contains(&id) || self.asset_reach.get(&id).is_some_and(|r| r.held)
     }
 
-    /// What the live holds that name `id` give it.
+    /// What the live holds whose sets name `id` give it.
     fn held_reach(&self, id: AssetId) -> Option<Reach> {
         let &(priority, _) = self.held.get(&id)?.last()?;
         Some(Reach { priority, held: true })
     }
 
-    fn claim_reach(&self, key: Key) -> Option<Reach> {
-        self.claims.get(&key).map(|&priority| Reach { priority, held: false })
+    /// What names the version `key` itself gives it: its claim, and the live holds whose
+    /// tables name it.
+    fn named_reach(&self, key: Key) -> Option<Reach> {
+        let claimed = self.claims.get(&key).copied();
+        let held = self.held_versions.get(&key).and_then(|holds| holds.last());
+        let priority = claimed.max(held.map(|&(priority, _)| priority))?;
+        Some(Reach { priority, held: false })
     }
 
     /// Whether `key` is a load in flight or a resident version.
@@ -781,6 +818,9 @@ pub(crate) struct Step<'a> {
     /// The failures the step recorded where `newest` answers them: of the version the
     /// index names, or of the asset where the index names none.
     failed: BTreeSet<(AssetId, Option<u64>)>,
+    /// The hold on a table the step took, until its end makes the loads in flight of what
+    /// the table names the hold's own.
+    taken: Option<(HoldId, Arc<VersionTable>)>,
 }
 
 impl<'a> Step<'a> {
@@ -802,6 +842,7 @@ impl<'a> Step<'a> {
             asked: BTreeSet::new(),
             asked_at_end: BTreeSet::new(),
             failed: BTreeSet::new(),
+            taken: None,
         }
     }
 
@@ -935,21 +976,31 @@ impl<'a> Step<'a> {
         self.raised.push(Seed::Node(key));
     }
 
-    /// `PublishedAssets::request`: a claim on the version, and a load of it unless it is
-    /// resident or loading.
-    pub(crate) fn exact(&mut self, id: AssetId, version: AssetVersion, priority: LoadPriority) {
+    /// `PublishedAssets::request` (with a claim on the version), and what a hold on a table
+    /// asks for each entry (without one): a load of the version unless it is resident or
+    /// loading.
+    pub(crate) fn exact(
+        &mut self,
+        id: AssetId,
+        version: AssetVersion,
+        priority: LoadPriority,
+        cause: &'static str,
+        claim: bool,
+    ) {
         let key = key(id, version);
-        self.claim(key, priority);
+        if claim {
+            self.claim(key, priority);
+        }
         if self.state.published.resident(key).is_some() || self.state.loads.contains_key(&key) {
             return;
         }
         match self.state.source(id, version) {
             Some(source) => {
-                self.accept(&source, priority, "exact", None, true);
+                self.accept(&source, priority, cause, None, claim);
                 self.ask_dependencies();
             }
             None => {
-                let load = LoadTrace::new(id, Some(version), None, priority, "exact");
+                let load = LoadTrace::new(id, Some(version), None, priority, cause);
                 let failure =
                     AssetFailure { id, version: Some(version), kind: ErrorKind::NotFound };
                 self.forget_failed_for(key);
@@ -1359,9 +1410,9 @@ impl<'a> Step<'a> {
     }
 
     /// The index names another version of `id`, or none, where it named `earlier`: the
-    /// renaming rule for a load of `earlier` that a hold or a dependant wanted, which is
-    /// asked for again at its priority, with no claim. The keeping cancels the old load
-    /// unless a claim wants it.
+    /// renaming rule for a load of `earlier` that a hold on a set or a dependant wanted,
+    /// which is asked for again at its priority, with no claim. The keeping cancels the old
+    /// load unless a claim or a hold on a table wants it.
     fn renamed(&mut self, id: AssetId, earlier: Option<AssetVersion>) {
         // The asset reaches the load of the version named now, and no longer the earlier.
         if let Some(load) = self.state.named_load(id) {
@@ -1371,12 +1422,19 @@ impl<'a> Step<'a> {
         if !self.state.loads.contains_key(&old) {
             return;
         }
-        // The renamed load is no hold's own from here, whatever keeps it going; the load
-        // the renaming accepts or finds in flight in its place is, for each hold it was.
-        let owners = self.disown(old);
+        // The renamed load is the own load of no hold on a set from here, whatever keeps it
+        // going; the load the renaming accepts or finds in flight in its place is, for each
+        // hold it was. A hold on a table names its versions itself: the load stays its own.
+        let (tables, sets): (Vec<HoldId>, Vec<HoldId>) = self
+            .disown(old)
+            .into_iter()
+            .partition(|hold| matches!(self.state.holds[hold].on, Held::Table(_)));
+        for hold in tables {
+            self.own(hold, old);
+        }
         self.ask_renamed(id, old);
         if let Some(replacement) = self.state.named_load(id) {
-            for hold in owners {
+            for hold in sets {
                 self.own(hold, replacement);
             }
         }
@@ -1388,7 +1446,8 @@ impl<'a> Step<'a> {
         self.lowered.push(Seed::Node(old));
         let Some(version) = self.state.named_version(id) else {
             // Named by no pack, with no current version: `newest` answers the failure a
-            // request would record, whatever wanted the load. One a claim wants goes on.
+            // request would record, whatever wanted the load. One a claim or a hold on a
+            // table wants goes on.
             if self.state.published.current(id).is_none() {
                 self.newest_once(id, priority, "rename", false);
             }
@@ -1436,6 +1495,7 @@ impl<'a> Step<'a> {
             self.newest(id, priority, "lacked", false);
         }
         self.own_what_came_to_lack();
+        self.own_what_the_table_names();
         #[cfg(feature = "test-hooks")]
         if self.state.check {
             self.check_keeping();
@@ -1511,9 +1571,31 @@ impl<'a> Step<'a> {
 
     /// Rule 2 onto an entry with the same header: the load waits for the window again, as
     /// the same load, to read from `source`. Its dependencies, and so its waits, stay as
-    /// they are.
-    fn read_again(&mut self, key: Key, source: Source) {
+    /// they are. Returns false, with the load refused in place of its own failure, where
+    /// the budgets have no room for what it would read: they may have narrowed since it was
+    /// accepted, while it waited for a dependency outside the queue `set_budgets` looks
+    /// through, and a load larger than the window would wait at the head of the queue for
+    /// ever.
+    fn read_again(&mut self, key: Key, source: Source) -> bool {
+        let Limits(budgets) = self.state.limits;
+        // The entry may state another length than the one that failed, under one version.
+        let (old, size) = (self.state.loads[&key].size, source.entry().decoded_len);
+        let stats = &mut self.out().stats;
+        let charged = (stats.charged_bytes - old).saturating_add(size);
+        if size > old && charged > budgets.memory.resident_bytes {
+            stats.refused_resident += 1;
+            self.refuse(key, "the memory budget refused the load");
+            return false;
+        }
+        if size > budgets.io.in_flight_bytes {
+            stats.refused_in_flight += 1;
+            self.refuse(key, "the load is larger than the whole window");
+            return false;
+        }
+        stats.charged_bytes = charged;
+        stats.charged_peak = stats.charged_peak.max(charged);
         let load = self.state.loads.get_mut(&key).expect("a load reading again is in flight");
+        load.size = size;
         let own = std::mem::replace(&mut load.own, Own::Waiting);
         load.entry = source.entry().clone();
         load.place = source.place;
@@ -1522,6 +1604,16 @@ impl<'a> Step<'a> {
         self.effects.tasks.extend(load.task.take());
         self.effects.dropped.push(Box::new(own));
         self.state.waiting.insert(queued);
+        true
+    }
+
+    /// A budget refuses the accepted load `key`, which is not in the window: its steps 3
+    /// and 4 end with that failure.
+    fn refuse(&mut self, key: Key, message: &'static str) {
+        let error = Error::new(ErrorKind::ResourceExhausted, message);
+        let load = self.state.loads.get_mut(&key).expect("a refused load is in flight");
+        let own = std::mem::replace(&mut load.own, Own::Done(Err((error, Cause::Refused))));
+        self.effects.dropped.push(Box::new(own));
     }
 
     fn dep_state(&self, dependency: AssetId) -> DepState {
@@ -1857,17 +1949,19 @@ impl<'a> Step<'a> {
 
     /// Ends the load `key`: publishes it or records its failure, in one step with the move
     /// of the generation, and queues what waited for it. A load that reads again from a
-    /// newer source with the same header does not end. One whose newer source has another
-    /// header (another kind or dependency list: damage the version's hash caught) ends,
-    /// and is renewed at once, as rule 2 asks: a load of the newer entry at the ended
-    /// load's priority, keeping its place for `Settled`, accepted before what waited for
-    /// it looks again.
+    /// newer source with the same header does not end, unless a budget refuses it there.
+    /// One whose newer source has another header (another kind or dependency list: damage
+    /// the version's hash caught) ends, and is renewed at once, as rule 2 asks: a load of
+    /// the newer entry at the ended load's priority, keeping its place for `Settled`,
+    /// accepted before what waited for it looks again.
     fn end(&mut self, key: Key, ending: Ending) {
         let renewed = match self.newer_source(key, &ending) {
             None => None,
             Some(source) if source.entry().header == self.state.loads[&key].entry.header => {
-                self.read_again(key, source);
-                return;
+                if self.read_again(key, source) {
+                    return;
+                }
+                None
             }
             Some(source) => Some((source, self.state.loads[&key].priority)),
         };
@@ -2036,7 +2130,7 @@ impl<'a> Step<'a> {
                     if !self.state.is_node(key) {
                         continue;
                     }
-                    let mut reach = self.state.claim_reach(key);
+                    let mut reach = self.state.named_reach(key);
                     if self.state.attached(key) {
                         reach = Reach::join(reach, self.state.asset_reach.get(&key.0).copied());
                     }
@@ -2137,7 +2231,7 @@ impl<'a> Step<'a> {
             }
         }
         for &key in &nodes {
-            let mut reach = state.claim_reach(key);
+            let mut reach = state.named_reach(key);
             if !assets.contains(&key.0) && state.attached(key) {
                 reach = Reach::join(reach, state.asset_reach.get(&key.0).copied());
             }
@@ -2303,8 +2397,10 @@ impl<'a> Step<'a> {
 
     /// Walks the reach of the set of `hold` again whole.
     fn walk_hold(&mut self, hold: HoldId) {
-        let set = Arc::clone(&self.state.holds[&hold].set);
-        let (reached, lacked) = self.state.reach_of(&set);
+        let Held::Set(set) = &self.state.holds[&hold].on else {
+            unreachable!("only a hold on a set reaches an asset")
+        };
+        let (reached, lacked) = self.state.reach_of(set);
         let State { holds, reached_by, .. } = &mut *self.state;
         let held = holds.get_mut(&hold).expect("a hold the step follows is live");
         for id in held.reached.difference(&reached) {
@@ -2357,6 +2453,18 @@ impl<'a> Step<'a> {
         }
     }
 
+    /// At the end of the step that takes a hold on a table, the loads in flight of the
+    /// versions the table names are the hold's own, whether the step accepted or found them.
+    fn own_what_the_table_names(&mut self) {
+        let Some((hold, table)) = self.taken.take() else { return };
+        for (id, version) in table.iter() {
+            let key = key(id, version);
+            if self.state.loads.contains_key(&key) {
+                self.own(hold, key);
+            }
+        }
+    }
+
     /// Makes the load `load` an own load of `hold`, in the published hold as well.
     fn own(&mut self, hold: HoldId, load: Key) {
         let held = self.state.holds.get_mut(&hold).expect("an owner is live");
@@ -2369,8 +2477,8 @@ impl<'a> Step<'a> {
         }
     }
 
-    /// The load `load` is no hold's own: it ends, or the index renames it. Returns the
-    /// holds whose it was.
+    /// The load `load` is no hold's own: it ends, or the index renames it, and then the
+    /// caller gives it back to the holds on tables. Returns the holds whose it was.
     fn disown(&mut self, load: Key) -> BTreeSet<HoldId> {
         let owners = self.state.owners.remove(&load).unwrap_or_default();
         for &hold in &owners {
@@ -2385,7 +2493,7 @@ impl<'a> Step<'a> {
 
     /// The live hold's published value, to change: copied first where a published value
     /// shares it, which copies two pointers and a count.
-    fn published_hold(&mut self, hold: HoldId) -> &mut HeldSet {
+    fn published_hold(&mut self, hold: HoldId) -> &mut LiveHold {
         let held = self.out().holds.get_mut(hold.to_bits()).expect("a live hold is published");
         Arc::make_mut(held)
     }
@@ -2402,15 +2510,16 @@ impl<'a> Step<'a> {
         reached.walk(state);
         let hold_assets = std::mem::take(&mut reached.assets);
         let hold_nodes: BTreeSet<Key> = reached.kept.union(&reached.wanted).copied().collect();
-        for &key in state.claims.keys() {
+        // A hold on a table reaches the versions it names as a claim does.
+        for &key in state.claims.keys().chain(state.held_versions.keys()) {
             reached.reach(state, key);
         }
         reached.walk(state);
         let Reached { kept, wanted, assets: claim_assets, .. } = reached;
 
         // Priorities: a reached load's own, from its claim and a renaming, and a kept
-        // version's claim; the holds' on what their members reach; then the dependants',
-        // highest first so that each is final once.
+        // version's claim; the holds' on what their members reach and on the versions their
+        // tables name; then the dependants', highest first so that each is final once.
         let mut best: BTreeMap<Key, LoadPriority> = BTreeMap::new();
         for &key in wanted.iter().chain(&kept) {
             let mut priority = state.claims.get(&key).copied().unwrap_or_default();
@@ -2425,6 +2534,11 @@ impl<'a> Step<'a> {
                 let priority = best.get_mut(&node).expect("a held asset's version is reached");
                 *priority = (*priority).max(held);
             }
+        }
+        for (key, holds) in &state.held_versions {
+            // A version a live hold names may have failed, and is then no node.
+            let Some(priority) = best.get_mut(key) else { continue };
+            *priority = holds.iter().map(|&(held, _)| held).fold(*priority, LoadPriority::max);
         }
         let mut buckets: Vec<Vec<Key>> = vec![Vec::new(); 256];
         for (&key, priority) in &best {
@@ -2466,6 +2580,16 @@ impl<'a> Step<'a> {
             if matches!(load.own, Own::Waiting) {
                 assert!(state.waiting.contains(&(Reverse(load.priority), load.seq, key)));
             }
+            let loaded = self.loaders.contains_key(&load.entry.header.kind());
+            assert_eq!(load.size, if loaded { load.entry.decoded_len } else { 0 }, "{key:?}");
+            if matches!(load.own, Own::Waiting) {
+                let window = state.limits.0.io.in_flight_bytes;
+                assert!(load.size <= window, "{key:?} waits for a window it can never enter");
+            }
+            let place = |found: Option<Source>| found.map(|found| (found.place, found.index));
+            let (id, version) = (load.id, load.version);
+            let (found, searched) = (state.source(id, version), state.search(id, version));
+            assert_eq!(place(found), place(searched), "where {key:?} is read from");
         }
         let mut assets: BTreeMap<AssetId, (LoadPriority, bool)> = BTreeMap::new();
         for &id in hold_assets.iter().chain(&claim_assets) {
@@ -2494,26 +2618,52 @@ impl<'a> Step<'a> {
         }
         assert_eq!(state.incoming, counted, "what each asset's dependants pass on, counted");
 
-        // What each hold's set reaches and lacks, walked whole, and its own loads.
+        // What each hold's set reaches and lacks, walked whole, and its own loads; and the
+        // versions each hold's table names, which are resident, in flight or failed.
+        let mut held: BTreeMap<AssetId, BTreeSet<(LoadPriority, HoldId)>> = BTreeMap::new();
+        let mut held_versions: BTreeMap<Key, BTreeSet<(LoadPriority, HoldId)>> = BTreeMap::new();
         let mut reached_by: BTreeMap<AssetId, BTreeSet<HoldId>> = BTreeMap::new();
         let mut owners: BTreeMap<Key, BTreeSet<HoldId>> = BTreeMap::new();
-        for (&hold, held) in &state.holds {
-            let (reached, lacked) = state.reach_of(&held.set);
-            assert_eq!(held.reached, reached, "what the set of {hold:?} reaches");
-            assert_eq!(held.lacked, lacked, "what the set of {hold:?} lacks");
+        for (&hold, live) in &state.holds {
+            let published = state.published.holds.get(hold.to_bits()).expect("published");
+            let (reached, lacked) = match (&live.on, &published.on) {
+                (Held::Set(set), Held::Set(shown)) => {
+                    assert!(Arc::ptr_eq(shown, set));
+                    for id in set.iter() {
+                        held.entry(id).or_default().insert((live.priority, hold));
+                    }
+                    state.reach_of(set)
+                }
+                (Held::Table(table), Held::Table(shown)) => {
+                    assert!(Arc::ptr_eq(shown, table));
+                    for (id, version) in table.iter() {
+                        let key = key(id, version);
+                        held_versions.entry(key).or_default().insert((live.priority, hold));
+                        let known = state.is_node(key) || state.published.answer(key).is_some();
+                        assert!(known, "{hold:?} waits for {key:?}, which nothing loads");
+                    }
+                    let own =
+                        |&(id, at): &Key| table.get(id).map(AssetVersion::to_bits) == Some(at);
+                    assert!(live.own.iter().all(own), "{hold:?} owns what its table names");
+                    (BTreeSet::new(), BTreeSet::new())
+                }
+                _ => panic!("{hold:?} is published as a hold of the other kind"),
+            };
+            assert_eq!(live.reached, reached, "what the set of {hold:?} reaches");
+            assert_eq!(live.lacked, lacked, "what the set of {hold:?} lacks");
             for &id in &reached {
                 reached_by.entry(id).or_default().insert(hold);
             }
-            for &load in &held.own {
+            for &load in &live.own {
                 assert!(state.loads.contains_key(&load), "an own load is in flight");
                 owners.entry(load).or_default().insert(hold);
             }
-            let published = state.published.holds.get(hold.to_bits()).expect("published");
-            assert!(Arc::ptr_eq(&published.set, &held.set));
             let own = |&(id, at): &Key| published.own.get(id.to_bits()) == Some(&at);
             let message = format!("the own loads of {hold:?}, published");
-            assert!(held.own.iter().all(own) && published.owns == held.own.len(), "{message}");
+            assert!(live.own.iter().all(own) && published.owns == live.own.len(), "{message}");
         }
+        assert_eq!(state.held, held, "the holds whose sets name each asset");
+        assert_eq!(state.held_versions, held_versions, "the holds whose tables name each version");
         assert_eq!(state.reached_by, reached_by, "the holds that reach each asset");
         assert_eq!(state.owners, owners, "the holds whose own each load is");
     }
@@ -2536,14 +2686,12 @@ impl<'a> Step<'a> {
         stats.unloaded += 1;
     }
 
-    /// `AssetResidency::hold`: the members, then each dependency the set lacks, the
-    /// lowest first and each ask whole, until it lacks none the step has not asked for.
-    pub(crate) fn hold(&mut self, set: &AssetSet, priority: LoadPriority) -> HoldId {
+    /// A live hold on `on`, named and published, with nothing registered or asked for yet.
+    fn take(&mut self, on: Held, priority: LoadPriority) -> HoldId {
         self.state.last_hold += 1;
         let hold = HoldId::from_bits(self.state.last_hold).expect("a count from one");
-        let set = Arc::new(set.clone());
         let taken = Hold {
-            set: Arc::clone(&set),
+            on: on.clone(),
             priority,
             own: BTreeSet::new(),
             reached: BTreeSet::new(),
@@ -2551,11 +2699,17 @@ impl<'a> Step<'a> {
         };
         self.state.holds.insert(hold, taken);
         let out = self.out();
-        out.holds.insert(
-            hold.to_bits(),
-            Arc::new(HeldSet { set: Arc::clone(&set), own: SharedMap::default(), owns: 0 }),
-        );
+        let published = LiveHold { on, own: SharedMap::default(), owns: 0 };
+        out.holds.insert(hold.to_bits(), Arc::new(published));
         out.stats.holds += 1;
+        hold
+    }
+
+    /// `AssetResidency::hold`: the members, then each dependency the set lacks, the
+    /// lowest first and each ask whole, until it lacks none the step has not asked for.
+    pub(crate) fn hold(&mut self, set: &AssetSet, priority: LoadPriority) -> HoldId {
+        let set = Arc::new(set.clone());
+        let hold = self.take(Held::Set(Arc::clone(&set)), priority);
         for member in set.iter() {
             self.state.held.entry(member).or_default().insert((priority, hold));
             self.raised.push(Seed::Asset(member));
@@ -2588,9 +2742,30 @@ impl<'a> Step<'a> {
         hold
     }
 
+    /// `AssetResidency::hold_table`: each entry asked for as `request` asks, without a claim.
+    /// The hold is registered first, for every entry, so that what an entry's asks change
+    /// in the step finds the others' versions kept.
+    pub(crate) fn hold_table(
+        &mut self,
+        table: Arc<VersionTable>,
+        priority: LoadPriority,
+    ) -> HoldId {
+        let hold = self.take(Held::Table(Arc::clone(&table)), priority);
+        for (id, version) in table.iter() {
+            let key = key(id, version);
+            self.state.held_versions.entry(key).or_default().insert((priority, hold));
+            self.raised.push(Seed::Node(key));
+        }
+        for (id, version) in table.iter() {
+            self.exact(id, version, priority, "hold", false);
+        }
+        self.taken = Some((hold, table));
+        hold
+    }
+
     /// `AssetResidency::release`.
     pub(crate) fn release(&mut self, hold: HoldId) -> Result<()> {
-        let Some(Hold { set, priority, own, reached, .. }) = self.state.holds.remove(&hold) else {
+        let Some(Hold { on, priority, own, reached, .. }) = self.state.holds.remove(&hold) else {
             return Err(Error::new(
                 ErrorKind::NotFound,
                 "no live hold of this store has that name",
@@ -2606,18 +2781,25 @@ impl<'a> Step<'a> {
                 self.state.owners.remove(&load);
             }
         }
-        for member in set.iter() {
-            let holds = self.state.held.get_mut(&member).expect("a member is held");
-            holds.remove(&(priority, hold));
-            if holds.is_empty() {
-                self.state.held.remove(&member);
+        match &on {
+            Held::Set(set) => {
+                for member in set.iter() {
+                    forget_hold(&mut self.state.held, member, (priority, hold));
+                    self.lowered.push(Seed::Asset(member));
+                }
             }
-            self.lowered.push(Seed::Asset(member));
+            Held::Table(table) => {
+                for (id, version) in table.iter() {
+                    let key = key(id, version);
+                    forget_hold(&mut self.state.held_versions, key, (priority, hold));
+                    self.lowered.push(Seed::Node(key));
+                }
+            }
         }
         let out = self.out();
         let published = out.holds.remove(hold.to_bits());
         out.stats.holds -= 1;
-        self.effects.dropped.push(Box::new((set, published)));
+        self.effects.dropped.push(Box::new((on, published)));
         Ok(())
     }
 
@@ -2641,13 +2823,9 @@ impl<'a> Step<'a> {
             .collect();
         for key in too_large {
             self.out().stats.refused_in_flight += 1;
-            let load = self.state.loads.get_mut(&key).expect("a waiting load is in flight");
+            let load = &self.state.loads[&key];
             self.state.waiting.remove(&(Reverse(load.priority), load.seq, key));
-            let error = Error::new(
-                ErrorKind::ResourceExhausted,
-                "the load is larger than the whole window",
-            );
-            load.own = Own::Done(Err((error, Cause::Refused)));
+            self.refuse(key, "the load is larger than the whole window");
             self.end(key, Ending::Own);
         }
     }

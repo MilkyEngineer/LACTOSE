@@ -18325,6 +18325,60 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   - What would change it: a replay on a build that is not the recorder's, which the header's build
     ID refuses by design; a joint in a shipped world, which lifts the refusal of a checkpoint and
     gives the solver's bytes a new version.
+- Addendum (lane `table-hold`, 26 December 2026): *a hold on a table is built, in the three
+  stores.* No rule of `crates/asset-api/README.md`, "Residency", *A hold on a table*, was found
+  wrong and no two of them conflict; the signature stands. What the build decided or found:
+  - *The rules are eight, not seven*: what a table hold does not pin is a rule of its own, and has
+    its check. `run_residency` runs forty-one checks, eight of them these, and `lactose-asset-api`
+    breaks the reference store in 85 ways, 31 of them new, each red on the message of its rule.
+  - *An entry of a live table is to `lactose-asset`'s keeping what a claimed version is*, reached
+    by its own name at the hold's priority. So the step finds what it raised, and the release what
+    it lowered, by the entries, and a hold on a table in a store of 1,000 assets visits what it does
+    in a store of 100.
+  - *An own load that a mount or a retirement renames stays a table hold's own*, where a hold on a
+    set gives it up for its replacement: the table hold still wants that version, and an answer that
+    dropped the load would give the failure recorded before it. A renewed load hands its place on,
+    for both kinds.
+  - *The conformance suite cannot renew a load*, since the reference store renews none, so that
+    rule is `lactose-asset`'s own test (`tests/mounts.rs`), as it is for a hold on a set.
+  - *The store of a world with no cooked content names the version it was asked for.* Its `get`
+    answered `NotFound` with no version to a request by exact version; the failure now carries it,
+    as the other stores' does, and so does the `Failed` of a hold on a table that names one.
+  - *The pack of an entry the index names is found by one map search*, not by a search of every
+    mounted pack: `named` holds the latest place that has the asset, so no later pack has it at that
+    version, and the answer is the search's. The step no longer grows with the packs for such an
+    entry; for an entry at a version that the index does not name it still does.
+  - *A load read again asks the budgets* (an older fault, found in this lane's review): a damaged
+    copy that waited for its dependency while `set_budgets` narrowed the window was queued again at
+    a size the window could never admit, and nothing behind it in the queue ran. It is now refused
+    in that step with `ResourceExhausted`, as `set_budgets` refuses a waiting load, and it is
+    counted at the length that the newer entry states, which the damaged one's need not be.
+  - *What it costs*, beside a hold on the set that reaches the same versions, medians of 201 whole
+    calls, what follows the lock's release included, made from the test's thread with one pack and
+    nothing else under way (M1, release, load averages 2.74 10.23 13.94; before the search was
+    saved). At 129 entries, a region of `field-500k`: the call that accepts every load 325
+    microseconds and a set's 282, the call with every version resident 54 and 37, `pinned` 3.2 once
+    `Ready` and 21.5, the release that unloads all 157 and 154. At 10 entries, `walkers`' largest
+    region: 13.1, 2.3, 0.4 and 8.2. The longest call that accepts 129 loads took 1.06 ms, and a
+    set's 0.62. Either kind of hold can pass section 5.1's 0.5 ms, and does so more on a busy
+    machine: for steering, the review's calls on a `Background` worker at a load average of 7 took
+    0.59 ms at the median and 1.87 at the longest, the lock held for 0.49 and 0.61 of it, and a
+    worker preempted in the step at a load of 24 to 33 held the lock for up to 110 ms. A step
+    cannot yield, so lane `client-worlds` takes its holds on a `Background` task, as this entry's
+    tries do.
+  - *The tasks of cancelled loads can hold back a wanted one* (an older weakness, found when this
+    lane's threaded test stalled for a minute; the store before the lane has it). A load that is
+    cancelled leaves the window at once and its task stays in the `Background` queue until a worker
+    takes it. Nothing bounds that queue, and a load that is wanted goes to its end at its start and
+    at each wake. Where loads are cancelled faster than the workers clear them, it waits as long as
+    that lasts. No load is lost: once the changes stopped, every wait ended within 0.4 seconds.
+    Holds taken and released in a loop on an M1 under other load: at about 450 a second every load
+    asked for beside them came, the longest after 3.1 seconds, and at about 1,350 a second one did
+    not come. A server's regions come and go far more slowly, so nothing is built here; the test
+    changes the index once for each round that ends. The fix is a row of `docs/verification.md`.
+  - What would change it: a program that mounts a pack after its start (milestone 5, *What a table
+    hold does not pin*); a region whose table is much larger than 129 entries, whose step would
+    then be cut in parts.
 
 **D202. Only a push narrows: a SOUR mode after its baseline launches the tests that opened a session in it, a nightly and a named mode launch every test, and a session is a harness test's only way to its configuration** (§8.3, `tools/xtask`, `.github/workflows/nightly.yml`, `CLAUDE.md`, `docs/agents.md`)
 - Why: SOUR launched every test of the harness packages in every configuration. 116 of 1,553 open a
