@@ -817,14 +817,19 @@ request, a gather that starts over and a table replaced after a cut
   for `CUT_RETRY_TICKS`.
 - **What an update leaves out** (D204). `PackerConfig::unclaimed_omits` names the components a
   client does not read of an entity it does not predict. An unclaimed entity's update, the rows
-  changed since the tick the client acknowledged, holds a row of one only if the entity gained
-  the component since that tick; the mirror keeps the tick of each gain beside that of the last
-  change. A change of its value alone makes no entity due: no datagram names the entity for it,
-  and it gathers no priority. All else is as without the list: a spawn, a full frame, the whole
-  send that follows a move or a change of claim and every send of a claimed entity hold the row,
-  and a removal is sent. So a client's row of such a component is as old as the last of those,
-  its components are always the server's, and the first full frame makes every row equal again.
-  An empty list leaves out nothing. The wire does not change with it, nor what a client accepts.
+  changed since the tick the client acknowledged, holds a row of one only if the entity gained the
+  component since that tick; the mirror keeps the tick of each gain beside that of the last
+  change. So the row is in each update until the client acknowledges one sent since the gain, four
+  of them for an entity sent every second tick and acknowledged six ticks late. A change of its
+  value alone makes no entity due: no datagram names the entity for it, and it gathers no
+  priority. All else is as without the list: a spawn, a full frame, the whole send that follows a
+  move or a change of claim and every send of a claimed entity hold the row, and a removal is
+  sent. So a client's row of such a component is as old as the last of those, its components are
+  always the server's, and the first full frame makes every row equal again. An empty list leaves
+  out nothing. The wire does not change with it, nor what a client accepts. The packer does not
+  check the keys: that of the schema's transform would stop the movement of every unclaimed
+  entity, and one the registry does not have leaves out nothing. Whoever builds the configuration
+  from a registry refuses both.
 - **Who is sent first** (D204). An entity that is due gains its weight with every frame gathered
   and the datagram takes the highest sums, ties in ascending key order. A claimed entity weighs
   64 and one that ended or left 16. An unclaimed one weighs 128 while it stands within eight
@@ -895,12 +900,23 @@ request, a gather that starts over and a table replaced after a cut
     still, when its transform does not change and is not sent. Every one of the 118,985 waits
     between two sends of an entity within eight metres was of four ticks at most, and none ended
     in a crowd of more than sixteen.
-  - *Every entity changing at every tick.* The bounds of `src/pack/tests/rates.rs`, 256 entities
-    on a grid of six metres round a claimed one, no loss: within eight metres 3.9 ticks on
-    average, 0.4% of the waits over four and none over six; within thirty-two 33 and at most 46;
-    beyond 96 and at most 106; the claimed one's at most 10. With twenty within eight metres 5.9
-    there, 3.4% of the waits over six. At 160 bytes a datagram, a tenth of what sixty entities
-    need, none waits longer than 254 ticks.
+  - *Every entity changing at every tick.* The scenes of `src/pack/tests/rates.rs`: 256 entities
+    on a grid of six metres round the player's own, claimed one, four of them within eight
+    metres of it, and more put beside it; the default budget, no loss, 1,200 ticks. The waits in
+    ticks, the mean and the longest:
+
+    | Within 8 m stand | There | Over 6 there | Within 32 m | Beyond | The claimed one |
+    |---|---|---|---|---|---|
+    | 4 | 3.9, 6 | none | 33, 46 | 96, 106 | 6.4, 10 |
+    | 16 | 5.7, 8 | 1.1% | 46, 68 | 134, 162 | 11.0, 14 |
+    | 20 | 5.9, 8 | 3.4% | 55, 74 | 165, 194 | 11.7, 16 |
+    | 40 | 8.9, 12 | 96% | 86, 116 | 260, 288 | 17.1, 24 |
+
+    So six ticks hold for sixteen near and still for twenty, and not for forty, and every entity
+    that stands near is paid for by all the others.
+  - *A tenth of what a set needs.* Sixty entities that all change at every tick, the claimed one
+    among them, at 160 bytes a datagram: the longest wait of any is 254 ticks with four within
+    eight metres, 601 with twenty and 1,033, seventeen seconds, with forty. None waits for ever.
   - *A pass of the packer* for those 32 clients takes 0.74 ms at the median by region and 0.85
     from a walker's place, 0.87 and 1.00 at the 95th percentile, where the packer before D204
     takes 0.65 and 0.77: release, on the Apple M1, two readings of each by turns at load
@@ -1097,7 +1113,7 @@ Of `net-pack`'s part:
 | `src/pack/tests/unfit.rs` | What does not fit: a frame cut again a region fewer, the player's own region alone the last time; a region's message; an entity over a datagram, before a frame, after it, grown to it and destroyed; the cap, whom it names first, and what is destroyed or leaves behind it; a refused document, and one refused before its region was the player's own; the channel's reserve, and a client whose reports come late, which keeps its own region and its connection. |
 | `src/pack/tests/stream.rs` | The substituted ticks, over loss, reordering, silences and the least budget; only what changed, and nothing twice; claims between two frames and claims traded; a predicted spawn's origin; a move between two regions; the longest an entity waits at a tenth of the budget, and the most bytes a second; the most datagrams of one pack; what a client that acknowledges nothing is owed. |
 | `src/pack/tests/updates.rs` | What an update holds, over a random stream on a link that loses and reorders: each datagram held, as it leaves, to the rows owed at the ticks it was made from, and the receiver's rows to the world's, behind it in the components left out alone and equal after a full frame. With nothing left out and a player with no transform, the bytes of the packer before D204, by digest; two runs of one stream, the same bytes. |
-| `src/pack/tests/rates.rs` | The waits by distance, 256 entities round one player and sixteen more beside it, with the packer's counts held to what was sent; the longest at a tenth of the budget with a transform on every entity; the distance at its two ends; a gain told once; a player whose entity is gone, and one that never had a transform. |
+| `src/pack/tests/rates.rs` | The waits by distance, 256 entities round one player and more beside it, 4, 16, 20 and 40 within eight metres, with the packer's counts held to what was sent; the longest at a tenth of the budget with 4, 20 and 40 there; the distance at its two ends; a gain told until it is acknowledged and no longer; a player whose entity is gone, and one that never had a transform. |
 | `src/server/tests.rs` | The three parts from one thread, at given instants: a join through all three; what lies behind the end of its connection; a seat traded while the new connection drops, with the packer's reading at each of five places and the drop known before the trade or after it; the first reason and only one; a mailbox at its cap; the most of one pump and the room for a reason in it; the instants a pump names, for a receipt, for a gap and for what waits; a connection that is over before it is reported; each way an end is over; and each order of two steps that the threads rest on, with the other part's step put between them. |
 | `src/server/tests/threads.rs` | The first four of the thread's proofs over `ServerNetwork`, with `shutdown` and `stop` for the leave; a transport that knows no key; an idle half for a second, its pumps counted; the three parts on three threads over the loopback, with clients that join, resync, trade seats and drop. |
 
