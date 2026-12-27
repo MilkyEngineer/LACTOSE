@@ -356,6 +356,13 @@ What a system is, from its parameters (`SystemParam` has the table):
   `Frozen` rows are reachable through `&mut World` at a sync point. A region's mode, seed,
   resources and exact-version asset table are the world's state; its entity set is a
   filtered scan. Commands and direct writes still apply to `Replicated` and `Frozen` rows.
+- No index of a region's rows is kept: every spawn, move, snapshot and rollback would have to
+  keep it, and what it could save is small. `World::region`'s count, `World::entities_in`, an
+  export and an unload each pass once over the region column of every row of the world, and
+  `entities_in`, whose order the export and the unload take, sorts the keys it finds. A load's
+  empty check is the same pass, ended by the first row it finds. In a world of 144 regions of
+  347 rows a pass with its sort was 32 us of the 360 us an unload with its export took
+  (Apple M1, a loaded machine; `tests/cost.rs` measures it).
 - `unload_region` despawns the region's rows and logs them as despawned, but an unload is
   not a death: the aliases of its predicted entities stay, so what they own elsewhere still
   exports and a reload finds them. `allocate_net_id` passes over a runtime `NetId` that a
@@ -725,6 +732,7 @@ chaos seeds; under Miri, which no runner launches, the session is not read.
 | `units.rs` | A per-entity run is one unit per chunk, or more under `split_batches` with the same reduction; a `Changed` filter and `World::changed_since` skip every chunk whose column tick is old, held by the counts of the `casein` trace events |
 | `fork.rs` | On one worker and on four under chaos seeds with every split forced, over the production layout and seven-row chunks cut into random batches: each unit runs once (every row counted once a tick, each tick's reduction total the row count), and two unordered emitters, a per-region emitter and two unordered spawners leave the same events and spawned keys as one worker, each emitter's events contiguous and in source order |
 | `alloc.rs` | A row that emits nothing allocates nothing, with `Ctx::rng` keyed by the row among the parameters |
+| `cost.rs` | An ignored measurement, run by hand: a region's list, export, unload and load, in worlds of 1, 35 and 144 regions of 347 rows and in one of a single region of 100,000 rows |
 | `claims.rs` | The claim index behind `World::claimed`: current after every direct method, command, predicted spawn, ownership despawn, unload and restore, in key order under every layout |
 | `compile_fail.rs` | What `#[system]` and `#[finalize]` reject, and what they accept under `#![forbid(unsafe_code)]` |
 
@@ -732,5 +740,7 @@ In the crate itself, where a world's clock can be moved without running every ti
 (`src/world.rs`): a row written once is carried through two rebase points by scheduled
 ticks, across the `u32` wrap, and a pass that first runs when the row is 2^31 - 1 ticks
 old, the oldest age the clamp leaves, sees it; without the clamp it would be 2^31 + 1 ticks
-old and missed. No pass sees it twice in one epoch. `src/run.rs` holds `first_pass_window`
-against every age the clamp allows.
+old and missed. No pass sees it twice in one epoch. In the same file, seeded histories of
+spawns, binds, moves, despawns, unloads and restores hold a region's rows, their order,
+their count and the empty check of a load to a walk of every entity. `src/run.rs` holds
+`first_pass_window` against every age the clamp allows.
