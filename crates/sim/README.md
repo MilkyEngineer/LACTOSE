@@ -397,7 +397,9 @@ server it is the default and does nothing.
    section 14. The lifecycle does nothing else with it; policy is outside.
 2. Under `RegionControl::Directed`, each `unloaded` region, ascending, is unloaded as
    described below if loaded, else logged; before this frame's bundles, so a resync that
-   replaces a region takes one frame. Under `Anchored` the list is ignored and logged.
+   replaces a region takes one frame. A frame may unload many, and this crate bounds none:
+   the count is that of whoever writes the frame, for a client's worlds the server's, whose
+   relevance the frame follows. Under `Anchored` the list is ignored and logged.
 3. Each `TickInput::loaded` bundle, ascending by region. It is refused with a `LoadFailure`,
    and nothing changes, if the region is loaded already (`InvalidData`); under `Anchored`,
    if the region is absent from the atlas (`NotFound`) or neither pinned, nor requested,
@@ -437,7 +439,8 @@ server it is the default and does nothing.
   pinned region is in all three sets, whatever the anchors. The policy's cost follows the
   rings, not the atlas: each set costs the cells within its radius of each anchor, and the
   loaded set is read once per sync point.
-- Each loaded region not in the kept set, ascending, is unloaded (below). Each requested
+- Of the loaded regions not in the kept set, the one with the lowest `RegionId` is unloaded
+  (below), and no other in that tick: *One region a tick* follows this list. Each requested
   region not in the kept set, ascending, is no longer requested and gets a
   `RegionRequest::Cancel`; a bundle for it that still arrives is refused. Each wanted
   region not loaded and not requested, ascending, gets a `RegionRequest::Load` and is
@@ -458,9 +461,36 @@ server it is the default and does nothing.
   (section 9.7). A command that names an unloaded region is dropped and logged by the ECS
   (D117); a teleport or respawn into an unloaded region is a two-phase operation the game
   performs ("Not in this crate yet").
-- With no anchor, no held join and no pinned region, every loaded region is unloaded and
-  nothing is requested, so a server loads its first region only once a player joins: the
+- With no anchor, no held join and no pinned region, every loaded region is unloaded, one a
+  tick, and nothing is requested, so a server loads its first region only once a player joins: the
   headless app and tests use `Directed`, a `Join`, or a pinned region.
+
+*One region a tick.* A tick lets go of at most one region under `Anchored`, whatever the
+world's kind, since a step that let six of a few hundred rows go passed a quarter of a server's
+tick (D194, `docs/results`' `server-regions`). The lowest `RegionId` goes. The others stay
+loaded in the mode every region outside the activation radius has, `Frozen`, and are exported at
+their own unload and not before.
+
+- *Judged anew.* Which regions wait is recorded nowhere: the next tick reads its own anchors,
+  targets, held joins and pinned regions and lets the lowest of what they do not keep go. One
+  that is kept again by then stays, with no load and no export. So a checkpoint's replay
+  unloads the same regions at the same ticks from the regions the checkpoint holds. A save
+  holds a region that waits as it holds any loaded one. A world started from the save
+  requests what its own anchors want, so it loads such a region only once one wants it, and
+  hashes apart from the world that went on until that one has let the region go, as over any
+  region that the release radius alone keeps.
+- *What is no unload is not bounded.* A tick cancels every request the kept set lost and makes
+  every one the wanted set gained. A region that enters and one that leaves in one tick do not
+  wait for each other: the tick pays for both.
+- *No region waits for ever.* A region waits one tick for each lower one that nothing keeps,
+  and the atlas is finite, so with the anchors at rest the wait ends within as many ticks as
+  the atlas has regions. Anchors that move let more loose: the wait is without end only if
+  lower regions are let loose at one a tick for as long, which is a border that leaves six
+  behind crossed every six ticks. A player at 16 m a second crosses one of 256 m in 960, so
+  thirty-two of them let loose about one region in five ticks. A region whose export fails stays
+  loaded, is tried again each tick, and does not hold back those above it.
+- *A region that waits is loaded.* Whoever counts loaded regions counts it, a driver's budget
+  among them, for one tick more for each region before it.
 
 An unload, under either control: on a `Server` world, `World::export_region` into a
 `RegionExport` (every row is bound at apply on the server, so the export cannot fail),
@@ -511,8 +541,8 @@ this crate adds for it is three reads of the lifecycle and one component.
   for an anchor residing in `region`; none joins the active set. A bundle for a region
   within the release radius of a target's cell is wanted, as one within that of an
   anchor is (step 3 of `sim::apply_frame_regions`). So a target's region and its ring
-  load `Frozen` and stay loaded with no anchor near, and unload at the sync point after
-  the last target and anchor that kept them is gone. A target whose region the atlas
+  load `Frozen` and stay loaded with no anchor near, and unload, one a tick, from the sync
+  point after the last target and anchor that kept them is gone. A target whose region the atlas
   lacks is logged at target `curd` and wants nothing. Under `Directed` a target has no
   effect. A target a system adds in tick `T` is read at the sync point of tick `T + 1`.
 - A target is session state, `derived` like `StreamingAnchor`: not saved, not hashed, not
@@ -1193,8 +1223,8 @@ lifecycle as `app` and `persist` would.
 | The sync point order | `sync_point.rs`: test hooks record the calls: regions, then sessions, then inputs, then staged state, then the policy; players ascend, regions ascend; a frame's fields apply in declaration order; a held `Join` is applied the sync point its region loads; a `Join` and its region's bundle in one frame load and apply in that frame |
 | The hash encoding | `hash.rs`: golden hashes for a small registry, pinned and checked against a reimplementation over another xxh64; layout mode and registration order change nothing (`layout.rs`: nor worker count); a derived column and a world resource change nothing; a transient value, a region resource, the seed, the mode, the table and a marker component's presence each change it; the registration refusals |
 | The digest | `hash.rs`: `digest(..).hash() == world_hash(..)`; one field changed gives one difference; a marker component on one side gives a row difference; `decode(encode(d)) == d`, and nothing else decodes |
-| Activation | `regions.rs`, `sync_point.rs`: a join, then an anchor moving, loads and simulates the regions within the radii, freezes the ring, keeps the release ring, cancels and unloads outside it, with hysteresis on a border; a pinned region is simulated with no anchor; a late table; the clamps, a zero streaming radius included; the exports equal a save of those regions; a region replaced in one frame is not released; on a 65,536-region atlas with 64 anchors the requests are exactly the union of the rings; `within` agrees with its definition, walking or scanning |
-| Save and load | `persist.rs`: `save_point`, a new simulation from it through frames with every player joining again, an in-place reload and an untouched twin, `K` ticks each: equal hashes; the same with the save taken while a player who left has its row kept; an unload and reload keeps every persistent column; a journal replayed by a small driver reproduces the hashes, from tick zero and from checkpoints across the run with `restore_session_state` |
+| Activation | `regions.rs`, `sync_point.rs`: a join, then an anchor moving, loads and simulates the regions within the radii, freezes the ring, keeps the release ring, cancels outside it and unloads there one region a tick, the lowest first and the rest judged anew, with hysteresis on a border; a pinned region is simulated with no anchor; a late table; the clamps, a zero streaming radius included; the exports equal a save of those regions; a region replaced in one frame is not released; on a 65,536-region atlas with 64 anchors the requests are exactly the union of the rings; `within` agrees with its definition, walking or scanning |
+| Save and load | `persist.rs`: `save_point`, a new simulation from it through frames with every player joining again, an in-place reload and an untouched twin, `K` ticks each: equal hashes; the same with the save taken while a player who left has its row kept; an unload and reload keeps every persistent column; a journal replayed by a small driver reproduces the hashes, from tick zero and from checkpoints across the run with `restore_session_state`, one taken while regions wait to leave among them |
 | Orders | `runs.rs`: two crates' exclusive systems in one pass and after `sets::INPUT` fail to build unordered and run in the order `Registration::order` gives; the edges the schedules refuse, one before `sets::INPUT` included |
 | Refusals | `refusals.rs`, `runs.rs`, `sync_point.rs`: a bundle against another baseline, a second bundle for a loaded region, an unwanted bundle, a bad resource, a document schema the registry disagrees with, a table for an unloaded region, a frame's `modes` and `unloaded` under `Anchored`, a `Join` for a region outside the atlas, a non-`derived` world resource at build: each refused as stated, nothing changed, the tick runs, the failure is reported |
 | Runs | `runs.rs`: a removed resource fails the next run with the simulation inside the error, and `run_passes` prepares both passes first and `Gather` again after `Extract`, handing the simulation back; `save_point` off the server likewise; `Cancelled` hands nothing back; the log is trimmed to the retention and a lagging consumer sees `None`; the server drains presentation events, and one built with `keep_present_events` leaves them for its caller with its hash unmoved |

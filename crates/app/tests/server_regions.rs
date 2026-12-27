@@ -142,7 +142,7 @@ struct Form {
     ticks: u32,
     /// The steps with nothing asked read at each resident set that is.
     idle: u32,
-    /// The rounds of the walk that lets six regions go, three times over.
+    /// The rounds of the walk that lets six regions go at a border, three times over.
     rounds: u32,
     /// The times one player joins and leaves alone.
     alone: u32,
@@ -252,6 +252,8 @@ async fn walked(mut session: Session, form: Form, mut log: Log) -> Vec<StreamRef
     figure("routes.resident_peak", after.1.resident_peak);
     waits("routes", &tally.waits);
     waits("routes.late", &tally.late);
+    waits("routes.leaving", &tally.leaving);
+    figure("routes.regions_leaving_most", tally.leaving_most);
     figure("routes.regions_withdrawn", tally.withdrawn);
     figure("routes.regions_withdrawn_late", tally.withdrawn_late);
     figure("routes.player_steps_stood_still", tally.stood);
@@ -284,7 +286,7 @@ async fn walked(mut session: Session, form: Form, mut log: Log) -> Vec<StreamRef
     }
 
     // One player leaves at a time, and then every player at once, as from a server that loses
-    // its network.
+    // its network: a tick for each region, however many leave.
     for (suffix, pace) in form.paces() {
         session.pace = pace;
         if session.loaded().is_empty() {
@@ -295,7 +297,7 @@ async fn walked(mut session: Session, form: Form, mut log: Log) -> Vec<StreamRef
         for player in players() {
             leaving.extend(session.settle(Session::leaves(std::iter::once(player))).await);
         }
-        by_count_out(&format!("leaving{suffix}"), &leaving);
+        letting_go(&format!("leaving{suffix}"), &leaving);
         assert_eq!(session.loaded().len(), 0, "nobody is left to hold a region");
         if suffix.is_empty() {
             session.idle(form.idle).await;
@@ -306,13 +308,12 @@ async fn walked(mut session: Session, form: Form, mut log: Log) -> Vec<StreamRef
             figure("everyone_gone.records_bytes", kept);
         }
         session.settle(session.joins(players().map(home))).await;
-        by_count_out(
-            &format!("everyone_at_once{suffix}"),
-            &session.settle(Session::leaves(players())).await,
-        );
+        let gone = session.settle(Session::leaves(players())).await;
+        assert!(gone[..whole].iter().all(|step| step.left == 1), "one in each of {whole} ticks");
+        letting_go(&format!("everyone_at_once{suffix}"), &gone);
     }
 
-    // One player alone, who joins and leaves: the whole ring in one step.
+    // One player alone, who joins and leaves: a ring of twenty-five.
     for (suffix, pace) in form.paces() {
         session.pace = pace;
         let mut ring = Vec::new();
@@ -320,11 +321,11 @@ async fn walked(mut session: Session, form: Form, mut log: Log) -> Vec<StreamRef
             let centre = RegionCell { x: 0, y: 0 };
             session.settle(session.joins(std::iter::once((0, centre)))).await;
             session.idle(form.idle.div_ceil(10)).await;
-            ring.extend(session.settle(Session::leaves(std::iter::once(0))).await);
+            let gone = session.settle(Session::leaves(std::iter::once(0))).await;
+            assert!(gone[..25].iter().all(|step| step.left == 1), "{gone:?}");
+            ring.extend(gone);
         }
-        ring.retain(|step| step.left > 0);
-        assert!(ring.iter().all(|step| step.left == 25), "{ring:?}");
-        by_count_out(&format!("one_player_leaves{suffix}"), &ring);
+        letting_go(&format!("one_player_leaves{suffix}"), &ring);
     }
     session.pace = form.pace;
     session.idle(form.idle).await;
@@ -355,16 +356,10 @@ fn entering(name: &str, of: &[Step]) {
     steps(&format!("{name}.step_with_one_region_in"), &only);
 }
 
-/// Prints those of `of` that let regions go, by how many they let go.
-fn by_count_out(name: &str, of: &[Step]) {
-    let mut out: BTreeMap<usize, Vec<Step>> = BTreeMap::new();
-    for step in of.iter().filter(|step| step.left > 0) {
-        out.entry(step.left).or_default().push(*step);
-    }
-    for (left, of) in &out {
-        steps(&format!("{name}.step_with_{left}_out"), of);
-    }
-    figure(&format!("{name}.most_out_in_a_step"), out.keys().last().copied().unwrap_or(0));
+/// Prints those of `of` that let a region go and took none in.
+fn letting_go(name: &str, of: &[Step]) {
+    let only: Vec<_> = of.iter().filter(|s| s.left > 0 && s.entered == 0).copied().collect();
+    steps(&format!("{name}.step_with_one_region_out"), &only);
 }
 
 /// Prints the routes' steps, by the part of the script and by what each did.
@@ -384,9 +379,9 @@ fn routes_steps(walked: &[(Part, Step)], ticks: u32) {
     }
     steps("routes.quiet_step", &all.iter().filter(quiet).copied().collect::<Vec<_>>());
     entering("routes", &all);
+    letting_go("routes", &all);
     let both: Vec<_> = all.iter().filter(|s| s.entered > 0 && s.left > 0).copied().collect();
-    steps("routes.step_with_one_in_and_some_out", &both);
-    by_count_out("routes", &all);
+    steps("routes.step_with_one_in_and_one_out", &both);
     share(&all);
 }
 
@@ -425,10 +420,10 @@ fn share(steps: &[Step]) {
     }
 }
 
-/// Decision 5.10's figure: one player's walk whose every second border lets six regions go in
-/// one step, everything at rest before each. Prints the steps that let them go, the quiet
-/// steps before them and each one's excess over those: over rows as they were cooked, then
-/// with every one changed, which each unload keeps a record of, and then on a busy core.
+/// One player's walk whose every second border lets six regions go, in six steps one after the
+/// other, everything at rest before the first. Prints those steps, the quiet steps before
+/// them and each one's excess over those: over rows as they were cooked, then with every one
+/// changed, which each unload keeps a record of, and then on a busy core.
 async fn six_let_go(mut session: Session, form: Form) -> Vec<StreamRefusal> {
     /// The walk, and the regions each leg lets go once it has been walked round.
     const LEGS: [((i32, i32), usize); 4] = [((0, 1), 0), ((2, 1), 6), ((2, 0), 0), ((0, 0), 6)];
@@ -455,15 +450,18 @@ async fn six_let_go(mut session: Session, form: Form) -> Vec<StreamRefusal> {
                     }
                     continue;
                 }
-                let left: Vec<_> = walked.into_iter().filter(|step| step.left > 0).collect();
-                assert_eq!(left.iter().map(|step| step.left).sum::<usize>(), leaves);
-                if let [step] = left[..] {
-                    assert_eq!(step.left, 6, "in one step");
-                    let idle = median(quiet.iter().map(|step| step.took)).expect("a quiet step");
+                let letting: Vec<_> = walked.iter().map(|step| step.left).collect();
+                assert_eq!(letting.iter().sum::<usize>(), leaves);
+                assert!(letting[..leaves].iter().all(|&left| left == 1), "{letting:?}");
+                if leaves == 0 {
+                    continue;
+                }
+                let idle = median(quiet.iter().map(|step| step.took)).expect("a quiet step");
+                for &step in &walked[..leaves] {
                     over.push(Step { took: step.took.saturating_sub(idle), clock: None, ..step });
                     out.push(step);
-                    before.extend(quiet);
                 }
+                before.extend(quiet);
             }
         }
         steps(&format!("{name}.step"), &out);

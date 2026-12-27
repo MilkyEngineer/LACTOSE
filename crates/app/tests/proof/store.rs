@@ -420,7 +420,7 @@ fn a_failed_pin_at_a_store_answer_refuses_the_region_and_loads_no_table() {
 }
 
 #[test]
-fn join_then_leave_keeps_every_region_loaded_and_unloaded_in_one_step() {
+fn join_then_leave_keeps_every_region_from_the_step_that_loads_and_unloads_one() {
     let executor = executor(2);
     let content = Content::new();
     let saved = saved_grid(&executor, &content);
@@ -432,9 +432,17 @@ fn join_then_leave_keeps_every_region_loaded_and_unloaded_in_one_step() {
     assert!(out.failures.is_empty(), "{out:?}");
     assert_eq!(loads(&out.requests), grid_ids());
     assert_eq!(loaded(&server), BTreeSet::new());
-    // The leave in the step that loads the 25 bundles: each is accepted and unloads again.
-    let (server, out) = step(&executor, server, session(1, SessionEvent::Leave));
+    // The leave in the step that loads the 25 bundles: each is accepted, and the first
+    // unloads again in that step. The others follow, one a step.
+    let (mut server, out) = step(&executor, server, session(1, SessionEvent::Leave));
     assert!(out.failures.is_empty(), "every bundle is accepted: {out:?}");
+    let mut left = grid_ids();
+    left.pop_first();
+    while !left.is_empty() {
+        assert_eq!(loaded(&server), left);
+        server = step(&executor, server, TickInput::default()).0;
+        left.pop_first();
+    }
     assert_eq!(loaded(&server), BTreeSet::new());
     let server = diffed(&executor, server);
     assert_eq!(kept(&server), grid_ids(), "reconciled against the world, not the frame");
@@ -600,7 +608,8 @@ pub(crate) fn kept_owner(executor: &Executor, content: &Arc<Content>) -> KeptOwn
     world.spawn(row, RegionId(100), (Counter(0), owned)).expect("the owned row");
 
     let (mut server, _) = step(executor, server, session(1, SessionEvent::Leave));
-    for _ in 0..5 {
+    // The nine of its ring go one a step, and 124 is the last.
+    for _ in 0..9 {
         server = diffed(executor, server);
         if kept(&server).contains(&124) {
             break;

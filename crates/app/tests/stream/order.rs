@@ -4,7 +4,8 @@
 //! "What `stream-impl` changes"), the driver's `Drop` (*The driver's end releases
 //! everything*), and each distinct failure entering once for a region (*Failures*).
 //! `refused` is `an_unload_keeps_its_records_and_the_region_loads_from_them`'s, and the
-//! server's own order `join_then_leave_keeps_every_region_loaded_and_unloaded_in_one_step`'s
+//! server's own order that of
+//! `join_then_leave_keeps_every_region_from_the_step_that_loads_and_unloads_one`
 //! (`tests/proof/store.rs`).
 
 use super::*;

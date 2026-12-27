@@ -4,8 +4,9 @@
 //! start and once more from a checkpoint taken with contacts live, and each journal is
 //! replayed over another store, tick by tick, to the hash of every tick.
 //!
-//! The session: player 1 joins the walkers' region, leaves it, which unloads all but the
-//! pinned region, and joins again, which loads what was unloaded with its records; player 2
+//! The session: player 1 joins the walkers' region, leaves it, after which each tick unloads
+//! one region until the pinned one is left, and joins again, which loads what was unloaded
+//! with its records; player 2
 //! joins the pinned region, whose row holds a [`StreamingTarget`] while it is in, leaves and
 //! joins again. A stack of dynamic boxes falls onto the terrain among the walkers and lies on
 //! it before the checkpoint. Every system is a library's; the applier is this file's.
@@ -42,6 +43,9 @@ const TRAVELLER: PlayerId = PlayerId(2);
 
 /// The ticks of the session.
 const TICKS: u32 = 220;
+/// The tick player 1 leaves at. It is in again at 50, with more ticks between than there are
+/// regions to unload.
+const LEFT: u32 = 20;
 /// The tick after which the second journal starts.
 const CHECKPOINT: u32 = 150;
 /// The boxes of the stack.
@@ -162,7 +166,7 @@ fn input(tick: u32, content: &Content) -> TickInput {
     let traveller = SessionEvent::Join { region: corner(content) };
     match tick {
         1 | 50 => drop(frame.sessions.insert(WALKER, walker)),
-        40 => drop(frame.sessions.insert(WALKER, SessionEvent::Leave)),
+        LEFT => drop(frame.sessions.insert(WALKER, SessionEvent::Leave)),
         60 | 175 => drop(frame.sessions.insert(TRAVELLER, traveller)),
         165 => drop(frame.sessions.insert(TRAVELLER, SessionEvent::Leave)),
         _ => {}
@@ -341,6 +345,40 @@ fn a_replay_builds_its_world_from_the_header_and_the_whole_checkpoint() {
         let mismatch = report.mismatch.unwrap_or_else(|| panic!("{what} changes no hash"));
         println!("{what}: apart at tick {}", mismatch.tick.0);
     }
+    disk.end();
+    content.executor.shutdown();
+}
+
+/// A checkpoint taken with regions waiting to leave, their bodies in the solver: the replay
+/// lets the same region go at each tick, and takes them back when the player returns.
+#[test]
+fn a_checkpoint_taken_while_regions_wait_to_leave_replays_the_session() {
+    const AT: u32 = LEFT + 9;
+    const LAST: u32 = 60;
+    let disk = Disk::new();
+    let content = content();
+    let directory = disk.directory("waiting");
+    let mut session = server(&disk.executor, world(&content), &content);
+    let mut loaded = Vec::new();
+    for tick in 1..=LAST {
+        session = step(&disk.executor, session, input(tick, &content));
+        loaded.push(session.simulation().world().regions().count());
+        if tick == AT {
+            session = started(&disk, session, &directory);
+        }
+    }
+    let session = stopped(&disk, session).0;
+    session.shutdown();
+    let all = content.cooked.layout.entries().len();
+    let (before, at) = (loaded[LEFT as usize - 2], loaded[AT as usize - 1]);
+    assert_eq!((before, at), (all, all - 10), "ten ticks have let ten go");
+    assert_eq!(loaded[48], 1, "all but the pinned one were gone when the player returned");
+
+    let (journal, end) = read(&disk, &directory).unwrap();
+    assert_eq!(end, JournalEnd::Stopped);
+    assert_eq!(journal.checkpoint.regions.len(), at);
+    let report = replayed(&disk.executor, &content, journal).unwrap();
+    assert_eq!(report, equal(AT, LAST - AT));
     disk.end();
     content.executor.shutdown();
 }
