@@ -373,7 +373,8 @@ and changes nothing the crate ships.
 - `ClientInterest` is everything the server keeps per connected client. `enter(key)` makes
   an entity relevant: a handle from `handles` and an `EntityInterest` with `acked: None`,
   so the entity is sent whole until one state of it is acknowledged, then by the rows
-  changed since `acked`. An entity the receiving player has claimed (`set_claimed`) is sent
+  changed since `acked`, less what the packer's configuration leaves out of an unclaimed
+  entity's updates (D204). An entity the receiving player has claimed (`set_claimed`) is sent
   whole in every packet that carries it (section 9.4: every simulation-read field at full
   precision on each update), whatever `acked` says; `sends_whole` says which. `leave(key,
   tombstone)` owes the client that `lactose_net_api::Tombstone`, with its region, tick and
@@ -432,7 +433,10 @@ and changes nothing the crate ships.
   of every replicated component it has, a statement of its transient components and the
   components removed since its `acked` tick, in every packet, so a frame that holds an exact
   row of an entity holds every replicated component the server's entity has at the frame's
-  tick; else the rows changed and the components removed since its `acked` tick, if any. A
+  tick; else the rows changed and the components removed since its `acked` tick, if any, less
+  each row of a component the packer's configuration leaves out of an unclaimed entity's
+  updates, unless the entity gained that component since the tick (D204): a change of such a
+  row's value alone is not sent and makes no entity due, and a whole send carries the row. A
   row is sent stamped with the tick of the gathered frame that last changed it. The mirror
   keeps each removed component until the entity has a row of it again or is despawned.
 - The cap. `enter` fails with `ResourceExhausted` for one entity more than
@@ -728,8 +732,8 @@ an open region would be spawned there and the load of the region it left then re
   teleport; `Missing` when the slot holds no state or `slot`'s generation is not the
   slot's, in which case the caller keeps what it showed last. `sample_batch(slots, at,
   out)` is `sample` for each `slots[i]` into `out[i]`, `out` at least as long, allocating
-  nothing; the presentation schedule computes `at` from `ClockEstimate`, about two send
-  intervals behind the newest received tick.
+  nothing; the presentation schedule computes `at` from the client's clock, about three
+  send intervals behind the server time of the states then arriving (D204).
 - `ReceivedState::phase` is a `ReceivedPhase { of, phase }`: a cyclic phase in 2^32 units a
   cycle, wrapping, and what it is a phase of. Both are opaque here and the network thread's
   to fill from the entity's rows, by a parameter `lactose-net` is given; an entity with

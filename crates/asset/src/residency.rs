@@ -6,6 +6,7 @@
 //! `src/store.rs`; the rules are in `src/state.rs`.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use lactose_asset_api::{
     AssetId, AssetResidency, AssetSet, AssetVersion, Budgets, HoldId, LoadPriority, PinnedTable,
@@ -26,10 +27,11 @@ impl AssetResidency for Store {
         self.inner().step(|step| step.hold(set, priority))
     }
 
-    /// Not built (D201): lane `table-hold` builds it, one step under the store's lock as
-    /// `hold` is.
-    fn hold_table(&self, _: &VersionTable, _: LoadPriority) -> HoldId {
-        todo!()
+    /// One step under the store's lock, as `hold` is: every entry is asked for as `request`
+    /// asks, without a claim. The table is copied before the lock is taken.
+    fn hold_table(&self, table: &VersionTable, priority: LoadPriority) -> HoldId {
+        let table = Arc::new(table.clone());
+        self.inner().step(|step| step.hold_table(table, priority))
     }
 
     /// A lookup: read from the published state, off the store's lock.

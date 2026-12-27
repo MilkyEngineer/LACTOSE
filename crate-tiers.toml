@@ -77,6 +77,8 @@ crates = ["lactose-rhi-null", "lactose-rhi-vulkan", "lactose-rhi-metal", "lactos
 "lactose-asset" = ["test-hooks"]
 # asset-api's `conformance` builds the store conformance suite and its `ReferenceStore`.
 "lactose-asset-api" = ["conformance"]
+# io's `test-hooks` fails a replace before its rename or after it, for another crate's tests.
+"lactose-io" = ["test-hooks"]
 # rhi-api's `conformance` builds the backend conformance suite: its cases and its harness;
 # and `LagRate` and `Lag`, a device test's lag sized by time on its device.
 "lactose-rhi-api" = ["conformance"]

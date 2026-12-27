@@ -17,6 +17,7 @@ use lactose_net_host::wire::{
 };
 
 use super::client::{Client, interval};
+use super::distance::Distance;
 use super::entries::Draft;
 use super::mirror::MirrorEntity;
 use super::{PackerConfig, Shared, tick_after};
@@ -31,7 +32,10 @@ mod weight {
     pub(super) const CLAIMED: u32 = 64;
     /// An entity that ended or left: its handle and its slot are held until it is told.
     pub(super) const TOMBSTONE: u32 = 16;
-    /// By the distance of its region from the player's own.
+    /// An unclaimed one within eight metres of the player's own, and within thirty-two.
+    pub(super) const CLOSE: u32 = 128;
+    pub(super) const AROUND: u32 = 12;
+    /// Of any other, by the distance of its region from the player's own.
     pub(super) const NEAR: [u32; 2] = [4, 2];
     pub(super) const FAR: u32 = 1;
 }
@@ -204,6 +208,8 @@ struct Due {
     priority: u32,
     key: StableKey,
     handle: EntityHandle,
+    /// `None` for one that ended or left.
+    distance: Option<Distance>,
 }
 
 impl Client {
@@ -236,7 +242,7 @@ impl Client {
         self.name_waiting(shared);
         let elapsed = u32::try_from(shared.frames - self.stream.made_at).unwrap_or(u32::MAX);
         self.stream.made_at = shared.frames;
-        let due = self.due(shared, elapsed);
+        let (due, close) = self.due(shared, elapsed);
         if self.interest.entities.len() > MAX_NAMED_AND_OWED {
             // As if it had asked: under the same spacing, and for a place like any other.
             self.frames.request(shared);
@@ -246,8 +252,8 @@ impl Client {
         let named = datagram.substituted.clone();
         let mut record =
             PacketRecord { sequence: self.stream.next, tick, ..PacketRecord::default() };
-        let mut draft = Draft::new(&shared.config.schema, datagram, room(&shared.config));
-        for Due { key, handle, .. } in due {
+        let mut draft = Draft::new(&shared.config, datagram);
+        for Due { key, handle, distance, .. } in due {
             if draft.is_full() {
                 break;
             }
@@ -260,6 +266,10 @@ impl Client {
                 && draft.entity(key, handle, mirrored, entity.claimed, entity.acked)
             {
                 record.entities.push((handle, tick));
+                if let Some(distance) = distance {
+                    let counters = &mut shared.counters;
+                    self.last_sends.sent(counters, key, tick, distance, close);
+                }
             }
         }
         let mut bytes = Vec::with_capacity(MAX_DATAGRAM_BYTES);
@@ -290,36 +300,49 @@ impl Client {
     }
 
     /// The entities something is due of, the longest owed first and in ascending key order
-    /// among equals, each having gained what `elapsed` more frames give it.
-    fn due(&mut self, shared: &Shared, elapsed: u32) -> Vec<Due> {
+    /// among equals, each having gained what `elapsed` more frames give it; and how many
+    /// unclaimed ones stand within eight metres of the player's own, due or not.
+    fn due(&mut self, shared: &Shared, elapsed: u32) -> (Vec<Due>, usize) {
         let near = self.nearness(shared);
+        let mut close = 0;
         let ClientInterest { entities, regions, .. } = &mut self.interest;
         let mut due = Vec::new();
         for (&key, entity) in entities.iter_mut() {
+            if entity.tombstone.is_some() {
+                self.last_sends.forget(key);
+            }
             if regions.withholds(key) {
                 continue;
             }
             let flying = entity.in_flight.and_then(|sequence| self.stream.flying(sequence));
-            let weight = if entity.tombstone.is_some() {
+            let (weight, distance) = if entity.tombstone.is_some() {
                 if flying.is_some() {
                     continue;
                 }
-                weight::TOMBSTONE
+                (weight::TOMBSTONE, None)
             } else {
                 let Some(mirrored) = shared.mirror.get(key) else { continue };
-                if entity.claimed {
-                    weight::CLAIMED
-                } else if owes(mirrored, entity.acked, flying) {
-                    near.get(&mirrored.region).copied().unwrap_or(weight::FAR)
+                let distance = if entity.claimed {
+                    Distance::Claimed
                 } else {
-                    continue;
-                }
+                    let at = || mirrored.translation(&shared.config.schema);
+                    Distance::between(self.own_at, self.own_at.and_then(|_| at()))
+                };
+                close += usize::from(distance == Distance::Close);
+                let weight = match distance {
+                    Distance::Claimed => weight::CLAIMED,
+                    _ if !owes(mirrored, entity.acked, flying) => continue,
+                    Distance::Close => weight::CLOSE,
+                    Distance::Around => weight::AROUND,
+                    Distance::Rest => near.get(&mirrored.region).copied().unwrap_or(weight::FAR),
+                };
+                (weight, Some(distance))
             };
             entity.priority.accumulate(weight.saturating_mul(elapsed));
-            due.push(Due { priority: entity.priority.0, key, handle: entity.handle });
+            due.push(Due { priority: entity.priority.0, key, handle: entity.handle, distance });
         }
         due.sort_unstable_by_key(|due| (Reverse(due.priority), due.key));
-        due
+        (due, close)
     }
 
     /// The weight of an entity by its region, for the regions of the interest.
@@ -335,9 +358,9 @@ impl Client {
     }
 }
 
-/// Whether the entity has changed since the tick the client acknowledged, or nothing of it
-/// is acknowledged, and no datagram on its way says so.
+/// Whether an unclaimed entity has changed, in what an update tells of it, since the tick the
+/// client acknowledged, or nothing of it is acknowledged, and no datagram on its way says so.
 fn owes(entity: &MirrorEntity, acked: Option<Tick>, flying: Option<Tick>) -> bool {
-    let after = |tick: Option<Tick>| tick.is_none_or(|tick| tick_after(entity.changed, tick));
+    let after = |tick: Option<Tick>| tick.is_none_or(|tick| tick_after(entity.told, tick));
     after(acked) && after(flying)
 }

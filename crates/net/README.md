@@ -37,7 +37,7 @@ to list.
 | `server` | `server`, `ServerNetwork<T>`, `ServerSession`, `PackerTask`, `ServerEvent`, `ServerNetworkCounters`, `ServerBacklog` | The server end: a network half, a session half and the packer with its mailbox |
 | `client` | `client`, `ClientConfig`, `ClientNetwork<T>`, `ClientSession`, `ClientEvent`, `ClientNetworkCounters`, `MAX_FRAMES_UNREAD` | The client end: a network half and a session half, with the interpolation buffer's reader |
 | `thread` | `NetworkThread<H>`, `NetworkHalf` (sealed), `MAX_WAIT` | The dedicated thread that pumps one network half |
-| `pack` | `Packer`, `PackerConfig`, `JoinBudget`, `PackerInput`, `PackerOutput`, `CutRequest`, `CutId`, `PackerCounters`, `CUT_RETRY_TICKS`, `RESYNC_SPACING_TICKS`, `MAX_FULL_FRAME_RECUTS` | The server's sender as a plain value |
+| `pack` | `Packer`, `PackerConfig`, `JoinBudget`, `PackerInput`, `PackerOutput`, `CutRequest`, `CutId`, `PackerCounters`, `SendCounters`, `Waits`, `WAIT_TICKS`, `CUT_RETRY_TICKS`, `RESYNC_SPACING_TICKS`, `MAX_FULL_FRAME_RECUTS` | The server's sender as a plain value |
 | `receive` | `Receiver`, `Received`, `ReceiverCounters` | The client's receiver as a plain value |
 | `channel` | `ChannelSender`, `ChannelReceiver`, `Direction`, `ChannelCounters` | The reliable ordered channel, one direction at a time |
 | `input` | `InputSender`, `InputQueue`, `TakenInput` | The client's sender of samples and the server's queue for one connection |
@@ -862,6 +862,38 @@ request, a gather that starts over and a table replaced after a cut
 - **A region the server lets go.** `Irrelevant` from the session says the server no
   longer holds the region: it leaves every client's relevance as above and is unavailable
   for `CUT_RETRY_TICKS`.
+- **What an update leaves out** (D204). `PackerConfig::unclaimed_omits` names the components a
+  client does not read of an entity it does not predict. An unclaimed entity's update, the rows
+  changed since the tick the client acknowledged, holds a row of one only if the entity gained the
+  component since that tick; the mirror keeps the tick of each gain beside that of the last
+  change. So the row is in each update until the client acknowledges one sent since the gain, four
+  of them for an entity sent every second tick and acknowledged six ticks late. A change of its
+  value alone makes no entity due: no datagram names the entity for it, and it gathers no
+  priority. All else is as without the list: a spawn, a full frame, the whole send that follows a
+  move or a change of claim and every send of a claimed entity hold the row, and a removal is
+  sent. So a client's row of such a component is as old as the last of those, its components are
+  always the server's, and the first full frame makes every row equal again. An empty list leaves
+  out nothing. The wire does not change with it, nor what a client accepts. The packer does not
+  check the keys: that of the schema's transform would stop the movement of every unclaimed
+  entity, and one the registry does not have leaves out nothing. Whoever builds the configuration
+  from a registry refuses both.
+- **Who is sent first** (D204). An entity that is due gains its weight with every frame gathered
+  and the datagram takes the highest sums, ties in ascending key order. A claimed entity weighs
+  64 and one that ended or left 16. An unclaimed one weighs 128 while it stands within eight
+  metres of the player's own entity and 12 within thirty-two, and else by its region: 4 in the
+  player's own, 2 in one beside it and 1 beyond. The two translations are read from the mirror's
+  rows of the schema's transform and the square of the distance is compared, in the scalar's own
+  arithmetic, so every target orders alike. A player whose entity is gone, or has lost its
+  transform, is told from where it last had it; one whose entity never had a transform, and an
+  entity without one, go by region alone. The player's entity is the one `Admit` names. Every
+  weight is above zero, so what is due is sent at last however many stand near.
+- **What is counted of it.** `PackerCounters` holds, for the claimed, for those within eight
+  metres, within thirty-two and the rest, the entities sent and the waits between two sends of
+  one entity to one client, by `WAIT_TICKS`: of at most 2, 4, 6 and 8 ticks, and longer. A wait
+  counts where both of its sends fell at one distance; a full frame, and the entity's end for the
+  client, begin anew. A wait within eight metres that ends while more than sixteen unclaimed
+  entities stand there is in `close_in_crowd` and not with the others: the budget does not keep
+  four ticks for so many, and an operator tells that case from a budget cut too small.
 - **A send interval.** Each admitted connection is sent at most one state datagram every
   `1 / SendBudget::packets_per_second` of the instants given, one only when a frame was
   gathered since its last, and none from a full gathered frame until the connection's
@@ -889,9 +921,13 @@ request, a gather that starts over and a table replaced after a cut
   the channel refuses (`ChannelSender::receipt`), a sender past `MAX_UNREPORTED_BYTES` by a
   message that is no region's document and no table of more than a fragment, and a channel
   that stands still end it with `Protocol`.
-- **What it was read at.** A probe that is not kept ran the server end over `walkers` with 32
-  players from tick 604 on: 305 entities in sixteen regions, all of them relevant, the
-  default budgets, and a link of 100 ms round trip, 8 ms of jitter and 1% of loss each way.
+- **What it was read at.** Over `walkers` with 32 players from tick 604 on: 305 entities in
+  sixteen regions, all of them relevant, 256 of them walkers in the players' own, the default
+  budgets, and a link of 100 ms round trip, 8 ms of jitter and 1% of loss each way. What each
+  client is told is read by an ignored test, `crates/app/tests/told.rs`, over 1,200 ticks
+  after the joins, with `Velocity` and `AnimParams` left out; sizes and ticks, which no load
+  moves. The join was read before D204, by a probe that is not kept, and D204 changes no byte
+  of a full frame.
   - *A join.* The full frame is 521,176 bytes, and 28,834 to 29,519 as one zstd frame, 25
     fragments. Alone, its last fragment leaves 28 ticks after the join and the client has the
     frame whole after 31, in each of twelve joins. With eight joining at once, in twelve
@@ -899,20 +935,43 @@ request, a gather that starts over and a table replaced after a cut
     after 64 to 81, and the last client has its frame whole after 85. The probe made the
     documents in the tick that asked for them; what a server's background work takes comes on
     top of each.
-  - *A state datagram* at 32 clients is 1,092 bytes, so every one is full: 19.7 rows, of about
-    five entities. `AnimParams` takes 279 of the bytes, `Velocity` 222, `AnimState` 127 and
-    the quantised `Transform` 92; heads, handles and keys are the rest. The crowd's changes of
-    one tick are more than the default budget carries in a second: 5.28 entities a datagram,
-    thirty datagrams a second and 256 walkers are 1.6 seconds between two sends of one walker,
-    and 1.9 between two of its transform, which 87% of the sends carry. Both are means over the
-    crowd, whose walkers are not served alike: one in the player's region gains four times what
-    one beyond the regions beside it gains, one in a region beside it twice.
-  - *A pass of the packer* for those 32 clients takes 0.54 ms at the median, 0.81 at the 95th
-    percentile, 0.85 at the 99th and 1.18 at the most, over 1,200 ticks and two runs, release,
-    on the Apple M1 at load averages of 2.4 to 2.7. Steering and no gate.
+  - *A state datagram* is full, 1,091 bytes, and names 17 entities where with nothing left out
+    it names 6.6. No byte of `Velocity` or `AnimParams` is sent after the join's frame, where
+    they took 223 and 278. `AnimState` takes 360 of the bytes, where it took 127, and the
+    quantised `Transform` 214, where it took 92; heads, handles and keys are the rest.
+  - *Between two sends of a walker's transform.* A player in that content is a row of the sketch
+    with no transform, so each client is told of the crowd by region alone: 48 ticks on
+    average, 0.8 seconds, where 111 with nothing left out. Admitted with a walker for its
+    entity instead, a client is told a transform within eight metres every 4.3 ticks, within
+    thirty-two every 32 and of the rest every 75. Those means hold the ticks a walker stood
+    still, when its transform does not change and is not sent. Every one of the 118,985 waits
+    between two sends of an entity within eight metres was of four ticks at most, and none ended
+    in a crowd of more than sixteen.
+  - *Every entity changing at every tick.* The scenes of `src/pack/tests/rates.rs`: 256 entities
+    on a grid of six metres round the player's own, claimed one, four of them within eight
+    metres of it, and more put beside it; the default budget, no loss, 1,200 ticks. The waits in
+    ticks, the mean and the longest:
 
-  A player in that content is a row of the sketch: it has no character and no capsule, and
-  nobody crosses a border.
+    | Within 8 m stand | There | Over 6 there | Within 32 m | Beyond | The claimed one |
+    |---|---|---|---|---|---|
+    | 4 | 3.9, 6 | none | 33, 46 | 96, 106 | 6.4, 10 |
+    | 16 | 5.7, 8 | 1.1% | 46, 68 | 134, 162 | 11.0, 14 |
+    | 20 | 5.9, 8 | 3.4% | 55, 74 | 165, 194 | 11.7, 16 |
+    | 40 | 8.9, 12 | 96% | 86, 116 | 260, 288 | 17.1, 24 |
+
+    So six ticks hold for sixteen near and still for twenty, and not for forty, and every entity
+    that stands near is paid for by all the others.
+  - *A tenth of what a set needs.* Sixty entities that all change at every tick, the claimed one
+    among them, at 160 bytes a datagram: the longest wait of any is 254 ticks with four within
+    eight metres, 601 with twenty and 1,033, seventeen seconds, with forty. None waits for ever.
+  - *A pass of the packer* for those 32 clients takes 0.74 ms at the median by region and 0.85
+    from a walker's place, 0.87 and 1.00 at the 95th percentile, where the packer before D204
+    takes 0.65 and 0.77: release, on the Apple M1, two readings of each by turns at load
+    averages of 7 to 12. Beside other builds, at 17 to 34, each takes 1.0 to 2.1 ms at the
+    median and they are not told apart. The 0.54 ms read before D204 was at 2.4 to 2.7.
+    Steering and no gate.
+
+  That content has no character and no capsule, and nobody crosses a border.
 - `pack` serves connections in ascending `ConnectionId` order and keeps every map by key,
   so its output is a function of its inputs, their order and the instants.
 
@@ -1100,6 +1159,8 @@ Of `net-pack`'s part:
 | `src/pack/tests/cuts.rs` | What waits behind a document and behind a frame, by its stamp; a document or an answer that comes too late; a `ClientReady` that comes too soon; what a later admission is told, of what was given before its first cut too; the regions that follow the player, each reported ready and unready. |
 | `src/pack/tests/unfit.rs` | What does not fit: a frame cut again a region fewer, the player's own region alone the last time; a region's message; an entity over a datagram, before a frame, after it, grown to it and destroyed; the cap, whom it names first, and what is destroyed or leaves behind it; a refused document, and one refused before its region was the player's own; the channel's reserve, and a client whose reports come late, which keeps its own region and its connection. |
 | `src/pack/tests/stream.rs` | The substituted ticks, over loss, reordering, silences and the least budget; only what changed, and nothing twice; claims between two frames and claims traded; a predicted spawn's origin; a move between two regions; the longest an entity waits at a tenth of the budget, and the most bytes a second; the most datagrams of one pack; what a client that acknowledges nothing is owed. |
+| `src/pack/tests/updates.rs` | What an update holds, over a random stream on a link that loses and reorders: each datagram held, as it leaves, to the rows owed at the ticks it was made from, and the receiver's rows to the world's, behind it in the components left out alone and equal after a full frame. With nothing left out and a player with no transform, the bytes of the packer before D204, by digest; two runs of one stream, the same bytes. |
+| `src/pack/tests/rates.rs` | The waits by distance, 256 entities round one player and more beside it, 4, 16, 20 and 40 within eight metres, with the packer's counts held to what was sent; the longest at a tenth of the budget with 4, 20 and 40 there; the distance at its two ends; a gain told until it is acknowledged and no longer; a player whose entity is gone, and one that never had a transform. |
 | `src/server/tests.rs` | The three parts from one thread, at given instants: a join through all three; what lies behind the end of its connection; a seat traded while the new connection drops, with the packer's reading at each of five places and the drop known before the trade or after it; the first reason and only one; a mailbox at its cap; the most of one pump and the room for a reason in it; the instants a pump names, for a receipt, for a gap and for what waits; a connection that is over before it is reported; each way an end is over; and each order of two steps that the threads rest on, with the other part's step put between them. |
 | `src/server/tests/threads.rs` | The first four of the thread's proofs over `ServerNetwork`, with `shutdown` and `stop` for the leave; a transport that knows no key; an idle half for a second, its pumps counted; the three parts on three threads over the loopback, with clients that join, resync, trade seats and drop. |
 

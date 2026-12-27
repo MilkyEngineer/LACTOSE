@@ -26,11 +26,6 @@ replace), `crates/task/README.md` (tasks, `block_on`, shutdown), `crates/bundle/
 (the baseline) and `crates/core/README.md` (errors, `AllocTag`) are the contracts this
 crate builds on and never restates.
 
-**`AssetResidency::hold_table` (D201) is not built here:** its body is `todo!()` until lane
-`table-hold` builds it, as one step under the store's lock, with the own loads of a hold on
-a table published beside those of a hold on a set
-(`crates/asset-api/README.md`, "Residency", *A hold on a table*).
-
 **Residency (D173).** `Store` is a `lactose_asset_api::AssetResidency` and has
 `Store::retire`; "Residency" below states what they add, and the table at its end names
 the tests that prove it.
@@ -68,7 +63,7 @@ the lock), and what `Mount` and `Settled` hold.
 | Code outside the boundary (the renderer and presentation, milestone 2) | The newest version of an asset by typed reference; to see a reload by asking again, and to know when asking again can matter | `dyn AssetCatalog::newest_typed`, `generation` |
 | `app` at milestone 3, with residency (D173) | The same, and: a region's set kept resident at a priority that follows its anchor, and let go when the region unloads; the set's table already pinned, so that no unloading comes between resolving and pinning; the assets as one slice for the renderer; the steps made off a frame that has a deadline; a budget's refusal as a value and a counter | `AssetResidency::hold`, `pinned`, `release`, `set_budgets`, `stats`; `PinnedTable::handles`; `tests/sketch.rs` section 3, which replaces the row above's calls with these and shows the steps made from a `Background` task. "Residency" below |
 | The watch loop (milestone 5) | A replaced pack out of the mount order, its descriptor closed and its index freed; superseded versions out of memory | `Store::retire`; a hold keeps the current version only; `AssetResidency::unload` for a version a request claimed. `tests/sketch.rs` section 7. The call that replaces a set of packs in one step is the watch's |
-| A client or a replay (milestone 4) | A table it was given, loaded by exact version, whichever pack holds each version, however many newer packs are mounted | `request(id, version)` searches every mounted pack; `PinnedTable::pin` |
+| A client or a replay (milestone 4) | A table it was given, loaded by exact version, whichever pack holds each version, however many newer packs are mounted | `request(id, version)` finds the version in any mounted pack; `PinnedTable::pin` |
 | RICOTTA (`tools/cook`), the milestone 1 skeleton | A writer for the file the store mounts, so that the cooker states no frame rule and no index layout; the version each asset was recorded under; a repeated ID reported; the baseline's name, ID and bytes, the name for its collision report over every name it publishes; a way for its output to reach a running store | `PackBuilder`, `Storage`, `RegionBaseline::name` and `RegionBaseline::cook`; the bytes written whole with `Io::replace`; "The pack format" and "Mounting" below. The cooker is a leaf crate and may name this one |
 | The dev loop (architecture section 18) | A newly cooked pack visible in a running store without a restart and without the caller listing what changed; a restart that reads no payload it does not need | `Store::mount`: the store reloads what it follows, and a mount reads a pack's tail only |
 | `persist` at milestone 3 | The baseline a region's records were made against, by the hash the records carry, from the store it is handed | `RegionBaseline::lookup(catalog, records.baseline_hash)`; `RegionBaselineLoader` for its tests over the reference store |
@@ -182,8 +177,8 @@ is this crate's (D136), written by `PackBuilder` alone and read by `Store::mount
   not one frame of the stated length; `Cancelled`), and the version check's `InvalidData`
   when the bytes do not hash to the version, which the store finds before the loader's
   call. `NotFound` is neither: no mounted pack holds the version; nor is a budget's
-  refusal (`ResourceExhausted` at acceptance), which a request retries and a mount does
-  not.
+  refusal (`ResourceExhausted`, at acceptance or later: "Residency", *The window and the
+  pool*), which a request retries and a mount does not.
 - A version is **published** when its load ends well. A published version never changes
   and is never replaced. It is **unloaded** when nothing keeps it ("Residency"), and is
   from then on not published.
@@ -243,7 +238,8 @@ is this crate's (D136), written by `PackBuilder` alone and read by `Store::mount
   would ask for, were it not loading) is not asked for again: if its own steps 3 and 4
   then fail with a failure of the source, it reads again from the pack the version is
   now read from, as the same load, instead of ending, when that pack's entry has the
-  same header (kind and dependency list); when the header differs (damage to the first
+  same header (kind and dependency list) and the budgets have room for what it reads
+  ("Residency", *The window and the pool*); when the header differs (damage to the first
   pack's index that the version's hash caught), the load ends failed and the store at
   once renews it, whatever asked for it: a load of the newer entry, with its own kind
   and dependencies ("Requests and loads", step 5). Between the two, as for any retried
@@ -323,10 +319,11 @@ is this crate's (D136), written by `PackBuilder` alone and read by `Store::mount
   pack with the latest place that holds exactly that version; no other pack is tried,
   also not after a failure. If no mounted pack holds it, the load ends inside the call,
   failed with `NotFound`. A recorded failure of `(id, version)` is retried this way. An
-  exact request does not make the asset followed. Finding the pack costs one binary
-  search of each mounted pack's index, latest place first, and so does the end of a load
-  that failed for its source, which looks for a newer one (step 5); the named version of an asset is kept in a map of
-  its own, so a newest request and every look at a dependency cost one map search.
+  exact request does not make the asset followed. The named version of an asset is kept in a
+  map of its own, so a newest request, every look at a dependency, and an exact request for
+  the named version cost one map search. Finding the pack of another version costs one binary
+  search of each mounted pack's index, latest place first. The end of a load that failed for
+  its source looks for a newer one in the same way (step 5).
 - `request_newest(id, priority)` makes `id` followed, then: if no mounted pack holds
   `id`, the load ends inside the call, failed with `NotFound` and no version, and
   `{ id, version: None, kind: NotFound }` becomes the asset's newest failure (every time
@@ -370,7 +367,8 @@ is this crate's (D136), written by `PackBuilder` alone and read by `Store::mount
      fail for itself with a failure of the source, when a mount since its steps 3 and 4
      began has made another pack the one its version is read from, does not end if that
      pack's entry has the same header: it runs steps 3 and 4 again from that pack, the
-     same load, still waited for by every `Settled` that waited for it. If the header
+     same load, still waited for by every `Settled` that waited for it, unless a budget
+     refuses it there ("Residency", *The window and the pool*). If the header
      differs, it ends failed and is renewed in the same step, whatever asked for it: a
      new load of the newer entry, at the ended load's priority, takes the ended load's
      place, so every `Settled` that waited for the one waits for the other, and what
@@ -569,7 +567,7 @@ is this crate's (D136), written by `PackBuilder` alone and read by `Store::mount
   | `Unsupported` | Never for a kind with no loader, which is published from the index ("Residency"); only as the kind a loader returned or a failed dependency's |
   | `VersionMismatch` | The cooked format version in the index is not the loader's (`ErasedLoader::load`) |
   | `InvalidData` | The content does not hash to its version; the stored range is not one zstd frame of the stated length, or runs past the file (`io`); the loader refused the bytes; a dependency cycle among assets without a current version, for the members step 6 says |
-  | `ResourceExhausted` | A budget refused the load at acceptance (the memory budget, or a load larger than the whole window, also when `set_budgets` narrows the window under a waiting load); a buffer the allocator refused, or zstd unable to allocate, in the read (`io`); a loader that returned it |
+  | `ResourceExhausted` | A budget refused the load at acceptance (the memory budget, or a load larger than the whole window, also when `set_budgets` narrows the window under a waiting load), or a load that would read again; a buffer the allocator refused, or zstd unable to allocate, in the read (`io`); a loader that returned it |
   | `Io` | The read failed in the operating system |
   | `Cancelled` | The pool stopped before the read ran, or the executor shut down before the load ended |
   | any other | Only as the kind a loader returned, or as the kind of a failed dependency |
@@ -601,6 +599,11 @@ is this crate's (D136), written by `PackBuilder` alone and read by `Store::mount
   cancelled ("Residency"): it ends with nothing recorded, and its task, if it has one,
   is dropped after the step. So `settled()` always resolves, also after a shutdown, once
   no load of a higher priority is accepted ahead of the loads it waits for.
+- How soon a load ends is not bounded while others are cancelled without a pause. The task
+  of a cancelled load stays in the executor's `Background` queue until a worker takes it,
+  outside the window, and a wanted load's task waits behind it whatever its priority. The
+  wait ends once the workers have cleared what was cancelled (`docs/verification.md`, the
+  row on the tasks of cancelled loads).
 - `Mount` and `Settled` submit nothing until first polled and are driven by `.await`,
   `Executor::spawn` or `Executor::block_on`. A `Mount` dropped before it resolved mounts
   nothing; the file, if it was opened, is closed. A `Settled` dropped waits for nothing.
@@ -680,14 +683,62 @@ as a dependency. A hold on a table follows nothing, neither its entries nor what
 declare, so no mount and no retirement asks for a version on its account
 (`crates/asset-api/README.md`, "Residency", *What it does not follow*). The mount rule is
 this store's own, which the conformance suite does not run, so the test of that sentence
-is this crate's and lane `table-hold` writes it. The mount rule of "Hot reload" asks
-again for what is followed in either way;
-it asks at `LoadPriority::default()`, and the load it accepts is wanted at the highest
-priority among the claims and holds that reach it, through a current version's dependencies
-as through a load's. A load in flight when a mount or a retirement
-renames its asset is, by `asset-api`'s rule, wanted only if a request claimed its version:
-one a hold alone wanted is cancelled in the step that renames it, and the load of the
-newly named version is accepted in that step.
+is this crate's ("What holds these rules"). The mount rule of "Hot reload" asks again for
+what is followed in either way; it asks at `LoadPriority::default()`, and the load it
+accepts is wanted at the highest priority among the claims and holds that reach it, through
+a current version's dependencies as through a load's. A load in flight when a mount or a
+retirement renames its asset is, by `asset-api`'s rule, wanted only if a request claimed its
+version or a live table names it: one a hold on a set alone wanted is cancelled in the step
+that renames it, and the load of the newly named version is accepted in that step.
+
+**A hold on a table.** `hold_table` copies the table before the store's lock is taken, and is
+then one step, as a hold on a set is: every entry is put among what the store keeps, and
+then each is asked for as `request` asks for it, with the cause `"hold"` and no claim. To
+the keeping an entry of a live table is what a claimed version is, a version or a load
+reached by its own name, at the hold's priority; so the step finds what it raised, and the
+release what it lowered, by the entries alone ("What a step keeps"). The hold reaches no
+asset, so nothing in "What a hold's set lacks" is about it. At the step's end each entry's
+load in flight becomes the hold's own. A mount or a retirement that renames such a load
+leaves it the hold's own, where a hold on a set gives it up for its replacement, and a
+renewal hands its place on for both kinds ("A renewal and a hold"). The table is published
+beside the hold's own loads, and `pinned` reads both from one value. The step's cost
+follows the table, and it holds the store's lock without a yield, as every step does:
+the figures are below. Finding the pack of an entry the index names costs one map search
+however many packs are mounted, and of any other a search of each ("Requests and loads").
+
+The ignored test `a_table_hold_of_a_regions_size` of `tests/measure.rs` times each call at
+the largest table of two cooked scenes (`tools/scene-gen`), beside a hold on the set that
+reaches the same versions: `walkers`' region at the cell (0, 0), a set of 6 that reaches 10,
+and a region of `field-500k`, each of whose 144 is a block, its 64 meshes and their 64
+materials, a set of 65 that reaches 129. Each figure is of the whole call, what it does
+after the lock is released included, so an accepting hold's covers the spawn of every load.
+The calls are made from the test's own thread, with one pack mounted, no other step under
+way and the machine near idle. Medians in microseconds of 201 calls, and the longest of the
+two runs' 402 (M1, release, load averages 2.74 10.23 13.94; taken when every entry's pack
+was still found by the search):
+
+| Call | `walkers`, 10 entries | a set's | `field-500k`, 129 entries | a set's |
+|---|---|---|---|---|
+| The hold's step, every load accepted | 13.1, longest 135 | 11.9, longest 115 | 325, longest 1,059 | 282, longest 623 |
+| The hold's step, every version resident | 2.3, longest 9.9 | 2.0, longest 8.0 | 53.5, longest 106 | 36.9, longest 77.0 |
+| `pinned` while they load | 0.1, longest 0.7 | 0.1, longest 0.6 | 1.6, longest 4.7 | 1.0, longest 4.3 |
+| `pinned`, `Ready` | 0.4, longest 4.9 | 1.2, longest 5.7 | 3.2, longest 14.0 | 21.5, longest 45.8 |
+| The release, another hold keeping all | 3.2, longest 17.3 | 3.3, longest 10.3 | 133, longest 275 | 125, longest 242 |
+| The release that unloads all | 8.2, longest 22.4 | 7.5, longest 12.5 | 157, longest 398 | 154, longest 445 |
+
+So near idle the median call at 129 entries is inside architecture section 5.1's slice of
+500 microseconds, and the longest that accepts 129 loads is not, on either kind of hold.
+Neither kind is bounded by the slice: on a busy machine the median passes it too, and a
+worker that is preempted inside the step keeps the lock for as long as it is off its core.
+For steering, a review of this step measured, on a `Background` worker of the same machine
+at a load average of 7, one pack and 201 holds of 129 entries: the call 592 at the median
+and 1,874 at the longest, with the lock held for 489 and 608 of it. At a load average of 24
+to 33 the longest it saw the lock held was 110 milliseconds by a hold on a table and 40 by
+one on a set, and over 100 by either with more packs. The number of packs lengthens the
+step where an entry's version is not the named one: with 17 packs the lock was held for
+1,048 at the median by a hold on a table that searched for every entry, 730 by one that
+took the named entry and 658 by a hold on the set; with 65 packs 1,967, 741 and 659. Such a
+call belongs on a `Background` task, as every step of a driver's does.
 
 **The step and its effects.** A hold, a release, an `unload` and a `set_budgets` are each
 one step under the store's lock, as a request is. What the step lets go of is carried out
@@ -766,17 +817,22 @@ same way. Where the renewal is refused at its acceptance, nothing takes the plac
 hold answers `Failed`. A hold whose own the ended load was not, such as one whose own step
 the memory budget refused while a later call's retry is in flight, does not have the
 renewal, which changes nothing of its answer. A load that reads again from a source with
-the same header does not end, so it stays whose it was and records nothing.
+the same header does not end, so it stays whose it was and records nothing, unless a budget
+refuses it there: it then ends with that failure, which the hold answers.
 
 **The window and the pool.** A load's size is its entry's decoded length. The store spawns
 a load's task, and so submits its read, only when the window admits the load, so a load
 that the window holds back has no task, no read and no buffer, and `io`'s queue stays
-first in, first out and carries no priority. A cancelled load leaves the window at the
-cancellation, and its work leaves the pool and the workers later: a read a pool thread is
-running ends there, and a task a worker is polling runs until it next yields. So the
-reads the pool runs are those of the window's loads and at most one more for each IO
-thread, and the loader calls under way are those of the window's loads and at most one
-more for each `Background` worker. A zstd entry's read holds its stored bytes and its
+first in, first out and carries no priority. A load that rule 2 would read again asks for
+its place anew, at the length the newer entry states: it is refused in that step with
+`ResourceExhausted`, as `set_budgets` refuses a waiting load, where the window is smaller,
+or where the entry is longer than the one it read and the memory budget has no room for the
+difference. So no load waits for a window it can never enter. A cancelled load leaves the
+window at the cancellation, and its work leaves the pool and the workers later: a read a
+pool thread is running ends there, and a task a worker is polling runs until it next
+yields. So the reads the pool runs are those of the window's loads and at most one more for
+each IO thread, and the loader calls under way are those of the window's loads and at most
+one more for each `Background` worker. A zstd entry's read holds its stored bytes and its
 decoded bytes while the pool decodes it, so a read's buffers reach less than twice its
 load's size for content that compresses at all, and the bytes the store's work holds are
 less than twice the window, plus twice one load's size for each IO thread, plus one load's
@@ -797,7 +853,7 @@ has the baseline's load against the slice with the hash out of it.
 
 **Lookups off the store's lock.** The store keeps what lookups read as one immutable value:
 the published versions with their handles, each asset's current version, the recorded
-failures, the live holds' sets with their own loads, the generation and the residency
+failures, the live holds' sets and tables with their own loads, the generation and the residency
 reading. It holds that
 value in two slots, each a `std::sync::RwLock` over one `Arc` of it, as
 `crates/asset-api/README.md`, "Lookups and steps", states: a step builds the next value
@@ -833,17 +889,17 @@ store asks again, as at a mount, for every followed asset the retirement left na
 another version, unless that version is current or loading. What a live hold, a wanted load
 or a kept version wanted of a renamed asset is asked for again in that step, as
 `crates/asset-api/README.md`, "Renaming", states, and that renaming rule wins over the rest:
-its load is cancelled unless a claim also wants it, and the store asks again as
-`request_newest` does, which for an asset the retirement left named by no pack and that has
-no current version records that failure, `NotFound` (the residency check
-`a_withdrawn_load_a_hold_wanted_is_asked_for_again`). An asset whose load only a claim
-wanted, left named by no pack and with no current version, answers `NotFound` from that step
-too, as `request_newest` would record, and that load is not cancelled: it runs to its end,
-and what it publishes answers `get` of its version alone (the residency check
-`a_withdrawn_load_only_a_claim_wanted_runs_on_unnamed`). A load in flight that reads from a
-retired pack and is not cancelled runs to its end from it. A request by exact version made
-afterwards finds only what the remaining packs hold, so a version only a retired pack held
-is `NotFound` once it is unloaded. The pack's descriptor closes, and its decoded index is
+its load is cancelled unless a claim or a hold on a table also wants it, and the store asks
+again as `request_newest` does, which for an asset the retirement left named by no pack and
+that has no current version records that failure, `NotFound` (the residency check
+`a_withdrawn_load_a_hold_wanted_is_asked_for_again`). An asset whose load only a claim or a
+hold on a table wanted, left named by no pack and with no current version, answers `NotFound`
+from that step too, as `request_newest` would record, and that load is not cancelled: it
+runs to its end, and what it publishes answers `get` of its version alone (the residency
+check `a_withdrawn_load_only_a_claim_wanted_runs_on_unnamed`). A load in flight that reads
+from a retired pack and is not cancelled runs to its end from it. A request by exact version
+made afterwards finds only what the remaining packs hold, so a version only a retired pack
+held is `NotFound` once it is unloaded. The pack's descriptor closes, and its decoded index is
 freed, when the last read on it has ended. `NotFound` if no pack is mounted from `path`,
 which a mount still in flight is not; nothing changes then. The step's cost follows the
 retired packs' indexes, as a mount's follows the mounted one's. One pack is replaced by
@@ -862,18 +918,23 @@ scratch copy (lane `residency-impl`).
 
 | Rule | Test | Mutation it catches |
 |---|---|---|
-| Everything `asset-api` states of a store with residency | `tests/conformance.rs`, `the_store_conforms_to_residency_over_raw_and_compressed_packs`: the suite's thirty-three checks, over raw and over compressed packs; and `the_store_conforms_to_residency_under_chaos`: the same checks over raw packs on an executor with chaos scheduling on, with one worker of each kind and with four, for one seed each, or as many as `LACTOSE_RESIDENCY_CHAOS_SEEDS` names | Each of that suite's rules; for the two the reference store cannot break, a load published though it was cancelled inside its loader's call, and a waiting load started ahead of one before it |
+| Everything `asset-api` states of a store with residency | `tests/conformance.rs`, `the_store_conforms_to_residency_over_raw_and_compressed_packs`: the suite's forty-one checks, over raw and over compressed packs; and `the_store_conforms_to_residency_under_chaos`: the same checks over raw packs on an executor with chaos scheduling on, with one worker of each kind and with four, for one seed each, or as many as `LACTOSE_RESIDENCY_CHAOS_SEEDS` names | Each of that suite's rules; for the two the reference store cannot break, a load published though it was cancelled inside its loader's call, and a waiting load started ahead of one before it |
 | A lookup waits behind no step and drops no content | `tests/locking.rs`, four cases, each call made through `returns` and each thread joined through `joined`, which end the test by exiting when a call has not returned or a thread not ended within `STUCK`, so each case is bounded and deterministic on a loaded machine. The step hook and the lookup hook are this crate's pause points (`src/hooks.rs`), built only with the feature `test-hooks`, which `crate-tiers.toml` lists under `[dev_only_features]` and only this crate's dev-dependency on itself turns on (`cfg(test)` does not reach the library from an integration test). (1) `every_lookup_returns_while_a_step_is_held`: a step held under the store's lock before either slot is written, then holding the first slot's write lock, while every lookup returns; a step that panics holding the first slot; then a step held holding the second slot's write lock, while every lookup returns and answers the held step's value through the poisoned first slot. (2) `content_a_release_unloads_is_dropped_outside_every_lock`: a release whose unloaded asset's `Drop` makes every lookup and a `request` of an id no pack holds, on the dropping thread, all of which return, the content dropped by the release before it returned. (3) `every_lookup_answers_in_each_shape`: `get`, `newest`, `resolve`, `generation`, `pinned`, `pin_table` and `stats`, in each shape of their answers, `pinned` and `pin_table` over several entries, and the same answers while a step is held at each slot. (4) `a_paused_lookup_holds_its_slot_and_drops_nothing`: a lookup paused inside its read, whose hook's `try_write` on its slot is refused with `WouldBlock`; a release that unloads content, on another thread; the lookup let go once the release has returned or after a grace of a second; the content's `Drop` ran once, on the release's thread, after the lookup was let go | Every lookup read under the store's lock (1); a slot waited for and not tried (1); a poisoned slot counted as a failed try, which spins (1); the replaced values and the unloaded content dropped under the store's lock, which leaves case 2's step stuck (2); a lookup that clones the value's `Arc` and reads it with no slot held, whose `try_write` succeeds (4) |
-| Answers and the generation change together, with unloading | `tests/generation.rs`, `readers_never_see_two_answers_under_one_generation`, with versions unloaded and loaded again under the readers, and a reader of `pinned` that is never `Pending` once `Ready` while its hold is live; and `pinned_reads_a_holds_answer_and_its_own_loads_from_one_value`: three readers that bracket `pinned` with two reads of the generation, across forty retries of a refused member held at the gate and let go, never see `Failed` nor two answers within one generation | The generation moved by a second publication of its own (the mutation mgen of row 145); the generation not moved by an unloading; `pinned` built from two values, both its table and its answer and own loads (the mutation M1 of the review of D175's amendment); the slots written after the store's lock is let go |
+| Answers and the generation change together, with unloading | `tests/generation.rs`, `readers_never_see_two_answers_under_one_generation`, with versions unloaded and loaded again under the readers, and a reader of `pinned` that is never `Pending` once `Ready` while its hold is live; and `pinned_reads_a_holds_answer_and_its_own_loads_from_one_value`: three readers that bracket `pinned` with two reads of the generation, across forty retries of a refused member held at the gate and let go, never see `Failed` nor two answers within one generation, and `pinned_reads_a_table_holds_answer_and_its_own_loads_from_one_value`, the same of a hold on a table | The generation moved by a second publication of its own (the mutation mgen of row 145); the generation not moved by an unloading; `pinned` built from two values, both its table and its answer and own loads (the mutation M1 of the review of D175's amendment); the slots written after the store's lock is let go |
 | A cancelled load that had not started reads nothing | `tests/spans.rs`, `a_cancelled_load_that_had_not_started_reads_nothing`: no `io.read` span and no loader's call for it | A load's task spawned at its acceptance |
 | The window bounds what is submitted | `tests/spans.rs`, `the_window_bounds_the_reads_submitted`: four rounds of a hold of six gated loads and its release, a window of two; each round's reads are the window's two, `in_flight_bytes` and its peak never pass the window, and the round before's cancelled calls, still held, start nothing | A load's task spawned at its acceptance |
 | A larger window starts waiting loads in its step | `tests/spans.rs`, `a_larger_window_starts_waiting_loads_in_its_step`: `in_flight_bytes` is the wider window's on the `set_budgets` call's return, with no load ended | Waiting loads started only when a load ends |
+| A load that would read again asks the budgets | `tests/mounts.rs`: `a_load_read_again_under_a_narrowed_window_is_refused` (a damaged load that waits for its dependency, the window narrowed below its size and an intact copy mounted, under a hold on a set and one on a table: the refusal answers in the step, a small load behind it runs, and a wider window loads it) and `a_load_read_again_is_charged_what_the_newer_entry_states` (a damaged entry of one byte and an intact one of ten: the reading is of ten, and a window of five or a memory budget of nine refuses it; a damaged entry of ten or of thirteen bytes, and a memory budget of three, which refuses neither) | A load queued again whatever its size (the check, and the wait); one queued at the size it was accepted with; one refused by the memory budget though it reads no more than before |
 | A kind with no loader is published and costs no read | `tests/failures.rs`, `a_kind_without_a_loader_is_published_and_costs_no_read` | A load of such a kind read and loaded as any other |
 | The hash yields between pieces | `tests/spans.rs`, `the_version_check_yields_between_pieces`: content of six pieces, and the load's span entered more than six times; the piece length and the baseline's load against the slice are row 136's, measured by `tests/measure.rs` | A check fed in one piece |
-| A retirement renames, reloads and closes | `tests/retire.rs`: `a_retirement_renames_by_the_mount_order_and_reloads_what_it_renamed` (the mount order and the named versions after it, the reload, `NotFound` by exact request once a version only a retired pack held is unloaded, a path mounted again, and `NotFound` with no change for a path not mounted); `a_retired_packs_descriptor_closes_after_its_last_read` (Linux and macOS: the descriptors open on the pack's file, counted by `/proc/self/fd` or `lsof`, stay at one while a read is queued behind a held pool thread, and fall to none after it) | A retired pack left in the mount order; a retired pack left in the search of an exact request |
+| A retirement renames, reloads and closes | `tests/retire.rs`: `a_retirement_renames_by_the_mount_order_and_reloads_what_it_renamed` (the mount order and the named versions after it, the reload, `NotFound` by exact request once a version only a retired pack held is unloaded, a path mounted again, and `NotFound` with no change for a path not mounted); `an_exact_version_is_read_from_the_latest_pack_that_holds_it` (packs that hold one version intact or damaged beside one of another version, mounted and retired: which pack answers, with the version named and not); `a_retired_packs_descriptor_closes_after_its_last_read` (Linux and macOS: the descriptors open on the pack's file, counted by `/proc/self/fd` or `lsof`, stay at one while a read is queued behind a held pool thread, and fall to none after it) | A retired pack left in the mount order; a retired pack left in the search of an exact request; a search from the earliest place; the named entry taken whatever its version |
 | `settled()` waits for the task of a cancelled load | `tests/settling.rs`, `settled_waits_for_the_task_of_a_load_cancelled_inside_its_call` | A cancelled load's task left out of what `settled()` waits for; no wake when a run ends |
 | A wait is woken by the step that cancels a load it waits for that never started | `tests/settling.rs`, `a_wait_is_woken_by_the_cancellation_of_a_load_that_never_started`: the wait's last load held back by the window behind a load of a higher priority accepted after the wait, and released | No wake at a cancellation |
-| A step's keeping follows what it changed | `tests/keeping.rs`, `a_steps_keeping_follows_what_it_changes_not_what_the_store_holds`: the items five small steps visit, counted by `Store::residency_work`, are the same in a store holding 100 assets under one hold and one holding 1,000, and at most 64 for each; so are a hold and a release of one more asset that declares a dependency 100 or 1,000 held assets share, and a mount that renames all 1,000 sharers, each reloaded, visits at most ten times what renaming 100 does; `a_renamed_loads_asked_priority_reaches_a_shared_dependency_after_a_release`, `a_shared_dependency_is_unheld_once_the_hold_that_reached_it_is_released`, `a_renaming_that_asks_more_of_a_reached_load_counts_what_it_passes_again` and `fifty_holds_released_at_once_keep_what_the_sweep_keeps`, the checked twin of `tests/memory.rs`'s fifty holds; and the check of "What a step keeps", which also counts again what each asset's dependants pass on, after every step of the tests built through `tests/common` and of the conformance suite | Every step's keeping lowering from every hold and claim, as a walk of the whole store does (the count); a lowering that walks every dependant of a shared dependency (the count); a release that lowers nothing (the check); the count not kept where a version becomes or stops being current, or where a load is taken out (the check); a load's count without what a renaming asked of it (the check, in the renamed load's test); what the region passes taken away without its holds (the check, in the unheld dependency's test); the count not kept where a renaming asks more of a load (the count's own `expect`, in the renaming's test) |
+| A step's keeping follows what it changed | `tests/keeping.rs`, `a_steps_keeping_follows_what_it_changes_not_what_the_store_holds`: the items seven small steps visit, a hold on a table and its release among them, counted by `Store::residency_work`, are the same in a store holding 100 assets under one hold and one holding 1,000, and at most 64 for each; so are a hold and a release of one more asset that declares a dependency 100 or 1,000 held assets share, and a mount that renames all 1,000 sharers, each reloaded, visits at most ten times what renaming 100 does; `a_renamed_loads_asked_priority_reaches_a_shared_dependency_after_a_release`, `a_shared_dependency_is_unheld_once_the_hold_that_reached_it_is_released`, `a_renaming_that_asks_more_of_a_reached_load_counts_what_it_passes_again` and `fifty_holds_released_at_once_keep_what_the_sweep_keeps`, the checked twin of `tests/memory.rs`'s fifty holds; and the check of "What a step keeps", which also counts again what each asset's dependants pass on, after every step of the tests built through `tests/common` and of the conformance suite | Every step's keeping lowering from every hold and claim, as a walk of the whole store does (the count); a lowering that walks every dependant of a shared dependency (the count); a release that lowers nothing (the check); the count not kept where a version becomes or stops being current, or where a load is taken out (the check); a load's count without what a renaming asked of it (the check, in the renamed load's test); what the region passes taken away without its holds (the check, in the unheld dependency's test); the count not kept where a renaming asks more of a load (the count's own `expect`, in the renaming's test) |
+| A mount and a retirement ask for nothing on a table hold's account | `tests/table_holds.rs`: `a_mount_and_a_retirement_ask_for_nothing_on_a_table_holds_account` (a pack that names newer versions of an entry and of what it declares is mounted and retired, and then the first pack is: no loader's call, the generation unmoved and the table kept, where a hold on a set of the entry reloads both assets twice); `a_table_holds_load_runs_on_through_a_mount_and_the_retirement_of_its_pack` (the entry's load, held in its loader's call, runs to its end from the retired pack, nothing is cancelled and nobody asks for the newer version) | An entry's reach counted as a hold on a set's, so that what it reaches is followed (the check of `test-hooks`, and the loader's calls) |
+| A table hold's own load that is renewed or renamed is not lost to it | `tests/mounts.rs`, `a_table_hold_is_pending_through_the_renewal_of_its_own_load`: with the renewal in flight, `get` `Failed` with the ended load's failure and `pinned` `Pending`; and the conformance suite's `a_table_holds_own_loads_are_those_of_its_entries` | A renewal's place handed to the holds on sets alone; a renaming that takes the load from every hold |
+| A table hold's release gives back what the hold charged | `tests/table_holds.rs`, `a_table_holds_release_leaves_the_accounting_as_the_hold_found_it`: `resident_bytes`, `charged_bytes`, `in_flight_bytes` and `holds` after a hold with one own load refused by the memory budget, after one that was `Ready` and after one released with its loads in flight, one entry resident before under another hold | A release that lowers nothing |
+| Holds on tables from several threads keep what they name | `tests/table_holds.rs`, `table_holds_taken_and_released_on_several_threads_keep_what_they_name`: four threads take, read and release holds on tables, beside holds on sets and a thread that mounts and retires newer versions once for each round that ends, since changes without a pause can keep a hold `Pending`, over a store that loads and refuses, under the check after every step. `pinned` is `Pending` or what a model of the table answers, and stands until the release; two answers under one generation are one; every figure returns to its start | A release that forgets the other holds on a version; a claim placed; an entry not kept |
 | A hold follows what it reaches across a mount | `tests/mounts.rs`, `a_hold_follows_its_members_and_dependencies_across_a_mount` | A hold that follows nothing |
 | A renewal is the own load of each hold whose own the renewed load was, and of no other | `tests/mounts.rs`: `a_hold_is_pending_through_the_renewal_of_its_own_load` (a hold on a version whose load rule 2 renews: `Pending` before the mount; with the renewal in flight, `newest` and `resolve` `Failed` with the ended load's failure, `pinned` `Pending` and a `Settled` first polled before still waiting; `Ready` once the renewal ends); `a_renewal_of_another_calls_load_is_not_an_earlier_holds_own` (a hold whose own step the memory budget refused, then a `request_newest` whose load is renewed: the hold is `Failed` while that load is in flight, `Failed` with the ended load's failure through the renewal, and `Ready` after it); `a_renewal_refused_at_its_acceptance_takes_no_place` (the memory budget set to nothing before the renewed load ends: the hold `Failed` with the refusal); and `a_hold_is_pending_through_a_renewal_renewed_again` (three packs, the renewal renewed again: a reader on another thread finds the hold never `Failed`, and it is `Ready` after) | A load's end that takes the renewed load out of each hold's own loads and hands its place to nothing (the first and the fourth); the same for a renewal's own renewal alone (the fourth, whose reader finds `Failed`); a renewal made the own load of every hold whose set lacks its asset (the second); a renewal refused at its acceptance owned all the same (the third: the check finds an own load in flight that is not) |
 | A reload follows what each replacement adds | `tests/mounts.rs`: `a_held_reload_that_adds_dependencies_extends_each_hold` (forty members under two holds reloaded from versions that add an asset already current, one nothing asked for and another member, then from versions of which half take `shared` away and half add `deep`; `Ready` after each, under the check) and `a_dependency_a_replacement_adds_without_a_current_version_is_the_holds_own` (a version made current again by a mount that declares one more dependency than the one it replaces, refused before: the hold `Pending` over the refusal while its load is in flight, `Ready` after; under the check) | An extension that reaches nothing (the check, in both); one that follows only the added dependencies that have a current version (the check, and the hold `Failed`, in the second) |

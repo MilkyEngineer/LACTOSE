@@ -24,7 +24,9 @@ use crate::backend::Backend;
 use crate::decode;
 use crate::file::{FileId, OpenFile};
 use crate::request::{Encoded, Request};
-use crate::types::{DirEntry, Encoding, EntryKind, MAX_READ_BYTES, ReplaceFailed};
+use crate::types::{
+    DirEntry, DurabilityUnknown, Encoding, EntryKind, MAX_READ_BYTES, ReplaceFailed,
+};
 
 /// The reference backend.
 pub(crate) struct BlockingPool {
@@ -230,7 +232,8 @@ impl BlockingPool {
                 );
                 #[cfg(not(test))]
                 let (created, synced) = (|_: &Path| {}, |_: &Path| {});
-                let steps = Steps { created: &created, synced: &synced, sync_directory };
+                let steps =
+                    Steps { created: &created, synced: &synced, fault: &|step| fault(&path, step) };
                 let result = replace(&self.swept, &path, bytes, &steps);
                 complete.complete(result);
                 self.release(&path);
@@ -547,16 +550,17 @@ fn read_file_with(path: &Path, between: impl FnOnce()) -> Result<Vec<u8>> {
 ///    if the directory does not exist. `steps.created` is told the temporary's path.
 /// 3. `write_all(bytes)`, then [`sync_file`] (`sync_all`: `fsync`; `F_FULLFSYNC` on Apple
 ///    platforms, which `std` issues for `sync_all`; `FlushFileBuffers` on Windows).
-///    `StorageFull` from either step.
+///    `StorageFull` from either step. `steps.fault` is asked between the two.
 /// 4. `rename` the temporary over `path`. Same directory, so never across volumes.
-/// 5. `steps.sync_directory`, which is [`sync_directory`] but in a test: on Unix, open the
-///    directory and `sync_all` it, so the rename is durable too.
+/// 5. `steps.fault`, then [`sync_directory`]: on Unix, open the directory and `sync_all` it,
+///    so the rename is durable too.
 ///
 /// A failure in steps 2 to 4 removes the temporary file (best effort) and leaves `path` as
 /// it was, with the kind [`os_error`] gives. A failure in step 5 is `Io` whatever the
 /// system call said (a directory removed after the rename would otherwise be `NotFound`,
-/// which `app` reads as "no save directory"): the new content is in place and its
-/// durability unknown. A started replace runs every step however its future was dropped.
+/// which `app` reads as "no save directory"), its source a [`DurabilityUnknown`]: the new
+/// content is in place and its durability unknown. A started replace runs every step however
+/// its future was dropped.
 fn replace(
     swept: &Mutex<HashSet<PathBuf>>,
     path: &Path,
@@ -569,15 +573,35 @@ fn replace(
     }
 }
 
-/// What a replace tells of its steps, and how it syncs the directory: the pool passes
-/// observers that do nothing outside the crate's tests, and [`sync_directory`].
+/// What a replace tells of its steps, and what fails one: the pool passes observers that do
+/// nothing outside the crate's tests, and a [`fault`] that fails nothing outside a test.
 struct Steps<'a> {
     /// Told the temporary's path once it is created, before anything is written to it.
     created: &'a Told<'a>,
     /// Told by [`sync_file`] and [`sync_directory`] what they synced.
     synced: &'a Told<'a>,
-    /// The directory sync after the rename, given `synced`.
-    sync_directory: fn(&Path, &Told<'_>) -> std::io::Result<()>,
+    /// Asked before each step it names; an error it returns is that step's.
+    fault: &'a dyn Fn(ReplaceStep) -> std::io::Result<()>,
+}
+
+/// A step of a replace that a test fails (`hooks::fail_next_replace`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReplaceStep {
+    /// The temporary's sync, every byte written: where a full disk may first be reported.
+    SyncTemporary,
+    /// The directory's sync, the new content renamed into place.
+    SyncDirectory,
+}
+
+/// The failure a test armed for `step` of the next replace of `path`, taken: `Ok` where
+/// none is, which is always but with the feature `test-hooks`.
+fn fault(path: &Path, step: ReplaceStep) -> std::io::Result<()> {
+    #[cfg(feature = "test-hooks")]
+    if let Some(kind) = crate::hooks::take(path, step) {
+        return Err(std::io::Error::from(kind));
+    }
+    let _ = (path, step);
+    Ok(())
 }
 
 /// An observer of one kind of step of a replace, told the path the step was about.
@@ -599,14 +623,19 @@ fn write_and_rename(
     sweep(swept, directory);
     let (temporary, mut file) = create_temporary(directory, name)?;
     (steps.created)(&temporary);
-    let written = file.write_all(bytes).and_then(|()| sync_file(&file, &temporary, steps.synced));
+    let written = file
+        .write_all(bytes)
+        .and_then(|()| (steps.fault)(ReplaceStep::SyncTemporary))
+        .and_then(|()| sync_file(&file, &temporary, steps.synced));
     // Closed before the rename: Windows renames an open file only with delete sharing.
     drop(file);
     if let Err(error) = written.and_then(|()| std::fs::rename(&temporary, path)) {
         let _ = std::fs::remove_file(&temporary);
         return Err(os_error(error, REPLACE));
     }
-    (steps.sync_directory)(directory, steps.synced).map_err(|error| {
+    let synced = (steps.fault)(ReplaceStep::SyncDirectory)
+        .and_then(|()| sync_directory(directory, steps.synced));
+    synced.map_err(|error| {
         Error::new(
             ErrorKind::Io,
             format!(
@@ -614,7 +643,7 @@ fn write_and_rename(
                 path.display()
             ),
         )
-        .with_source(error)
+        .with_source(DurabilityUnknown(error))
     })
 }
 
@@ -807,15 +836,41 @@ mod tests {
         let path = scratch.path("slot");
         std::fs::write(&path, b"old").unwrap();
         let swept = Mutex::new(HashSet::new());
-        let fails =
-            |_: &Path, _: &Told<'_>| Err(std::io::Error::from(std::io::ErrorKind::NotFound));
-        let steps = Steps { created: &|_| {}, synced: &|_| {}, sync_directory: fails };
+        let fails = |step: ReplaceStep| match step {
+            ReplaceStep::SyncDirectory => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            ReplaceStep::SyncTemporary => Ok(()),
+        };
+        let steps = Steps { created: &|_| {}, synced: &|_| {}, fault: &fails };
         let bytes = b"new".to_vec();
         let pointer = bytes.as_ptr();
         let failed = replace(&swept, &path, bytes, &steps).unwrap_err();
         assert_eq!(failed.error.kind(), ErrorKind::Io, "{}", failed.error);
+        assert!(DurabilityUnknown::is_cause_of(&failed.error));
         assert_eq!(failed.bytes.as_ptr(), pointer);
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         assert_eq!(scratch.temporaries(), 0);
+    }
+
+    #[test]
+    fn a_failure_before_the_rename_leaves_the_path_and_no_temporary() {
+        let scratch = Scratch::new();
+        let path = scratch.path("slot");
+        std::fs::write(&path, b"old").unwrap();
+        let swept = Mutex::new(HashSet::new());
+        for (os, kind) in [
+            (std::io::ErrorKind::StorageFull, ErrorKind::StorageFull),
+            (std::io::ErrorKind::PermissionDenied, ErrorKind::Io),
+        ] {
+            let fails = |step: ReplaceStep| match step {
+                ReplaceStep::SyncTemporary => Err(std::io::Error::from(os)),
+                ReplaceStep::SyncDirectory => Ok(()),
+            };
+            let steps = Steps { created: &|_| {}, synced: &|_| {}, fault: &fails };
+            let failed = replace(&swept, &path, b"new".to_vec(), &steps).unwrap_err();
+            assert_eq!(failed.error.kind(), kind, "{}", failed.error);
+            assert!(!DurabilityUnknown::is_cause_of(&failed.error), "{}", failed.error);
+            assert_eq!(std::fs::read(&path).unwrap(), b"old");
+            assert_eq!(scratch.temporaries(), 0);
+        }
     }
 }

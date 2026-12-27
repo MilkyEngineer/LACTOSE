@@ -15,14 +15,6 @@ loads, of the dependencies a set lacks, of the ask at a step's end and of the or
 call's asks (amended with D175), which both stores keep ("Residency", "What a store
 charges").
 
-**One method is a facade: `AssetResidency::hold_table` (D201).** Its signature and its
-rules are final ("Residency", *A hold on a table*); its body is `todo!()` in the reference
-store and in `lactose-asset`'s, and no check of the suite holds its rules yet. Lane
-`table-hold` builds it in both stores, and in the store of a world with no cooked content
-that `lactose-app` keeps (`CookedWorld::empty`), adds its checks to
-`conformance::run_residency` with their broken-store switches, and removes this paragraph.
-Nothing calls it until lane `client-worlds` does, which is built after it.
-
 Amending a signature is allowed in the change that needs it. Say so in the change description
 and list what changed, because `ecs`, `sim`, `bundle`, `asset`, `app`, the renderer and the
 cooker are written against this surface.
@@ -45,7 +37,7 @@ cooker are written against this surface.
 | `CookedAsset`, `CookedHeader` | A processor's output, and the part of it a pack index records |
 | `PublishedAssets` | The `dyn` resource a boundary world receives: request and lookup by exact version. `pin_table` is provided: one `get` for each entry, which a store with a published state overrides to read that state once for the whole table |
 | `AssetCatalog` | The `dyn` resource code outside the boundary receives: adds newest, `resolve` and `generation` |
-| `AssetResidency` | The `dyn` resource the streaming driver receives: `hold`, `hold_table` (D201, facade), `pinned`, `release`, `unload`, `set_budgets`, `stats`. A catalogue too |
+| `AssetResidency` | The `dyn` resource the streaming driver receives: `hold`, `hold_table` (D201), `pinned`, `release`, `unload`, `set_budgets`, `stats`. A catalogue too |
 | `HoldId` | The name of one hold, on a set or on a table. Process-local, never persisted, never a key of anything inside the boundary |
 | `Readiness<T>`, `AssetFailure` | The values that cross the store |
 | `LoadPriority` | The order in which waiting loads start |
@@ -784,10 +776,6 @@ until then.
 
 ## What holds each rule
 
-The rules of *A hold on a table* are held by no check yet: `hold_table` is a facade (D201).
-Lane `table-hold` adds a check for each of its seven rules to `run_residency`, a row here
-for each, and a broken-store switch where a store could drop the rule in a step.
-
 Each rule above is held by a check of `conformance::run_residency` that fails when a store
 drops it. For each rule a store here breaks, the reference store with that one rule broken
 fails the check on the check's own message: the tests in `src/conformance/reference/broken.rs`,
@@ -834,6 +822,15 @@ thread or because it never renews a load, the row names the SILO test and mutati
 | A withdrawal renames a load a hold wanted by the renaming rule: it is cancelled, and the hold is asked for again, which records the failure of an asset the index names no more | `a_withdrawn_load_a_hold_wanted_is_asked_for_again` | A store that lets a hold's load whose version is withdrawn run to its end and records nothing |
 | A withdrawal that leaves an asset only a claim asked for named by no version records `NotFound` for `newest` in its step, and cancels nothing | `a_withdrawn_load_only_a_claim_wanted_runs_on_unnamed` | A store that records nothing there, so `newest` stays `Pending` |
 | A version made current again asks for each dependency that has no current version, since one may have been unloaded while it was not current; `resolve` is `Pending` until that dependency is current, no failure being recorded for it (a recorded failure of a lacked dependency is the check `a_hold_is_pending_while_a_load_of_its_own_is_in_flight`'s) | `a_version_current_again_asks_for_its_dependencies` | A store that makes a resident version current and asks for nothing, so `resolve` stays `Pending` |
+| *A hold on a table*, *Its step* (D201): what `request` of each entry does, the lowest first, each ask whole before the next, the retry of a failed version included, and no claim; a version no source holds fails in the step; an empty table is a hold, `Ready` with the empty table | `a_hold_on_a_table_requests_each_entry_and_claims_none`, whose orders are read from which load the memory budget refuses | One for each message: a hold that asks for its entries from the highest down; one that asks for the newest version of each asset; one that retries no failed version; one that asks for no dependency; one that asks for every entry before any entry's dependencies; one that claims as a caller's requests would; an empty table that is no hold; a store that counts the holds on sets alone |
+| *What it keeps and wants*: each version its table names, current or not and whatever the index names, and the load of each at the hold's priority for as long as it is live; what a version it keeps declares, while that version is current; and the hold's priority on what an entry declares; two versions of one asset that two tables name; nothing past its release | `a_hold_on_a_table_keeps_the_versions_it_names`: through another hold's newer version, the withdrawal of both, the `unload` of a claim on a load the hold found in flight and of one on a resident version, beside a hold on a table that names another version, and a release with its loads in flight | One for each message: a hold that keeps a version only while it is current; one whose version keeps nothing it declares; one whose version keeps what it declares when it is not current; one that wants no load it found in flight; one that gives its priority to no load; one whose priority stops at the versions its table names; a store that keeps one version of an asset for all its tables; an `unload` that unloads what a hold on a table keeps; a release that lets the loads only its hold wanted run |
+| *What it does not follow*: nothing is asked for on its account when the index names newer versions of an entry and of what it declares, or none; none of its entries' loads is renamed; and it lacks nothing at a step's end | `a_hold_on_a_table_follows_nothing` | A store that asks again for an asset a live table names; one that cancels the load the index renames where only a hold on a table wants it; one whose step's end asks for what an entry declares and has no current version |
+| *What a table hold does not pin*: an entry's load waits at the version the index names, so a refusal of that one fails the entry beside the table's own version, resident and kept, and fails a retry the same way; a published entry is kept as it is | `a_table_holds_load_waits_at_the_versions_the_index_names` | A store whose loads wait at the version a live hold's table names |
+| *Its own loads*: those in flight at the end of its step for a version its table names, accepted or found there, through a change of the index, and no load of what an entry declares | `a_table_holds_own_loads_are_those_of_its_entries` | A hold that owns only the loads its step accepted; one that owns its entries' dependencies' loads; one that loses a load the index renames |
+| The renewal of a load that is a table hold's own is its own in that one's place | None in `run_residency`, for the reason above | The reference store renews nothing. `lactose-asset`'s `tests/mounts.rs`, `a_table_hold_is_pending_through_the_renewal_of_its_own_load`, with the mutation that hands a renewed load's place to the holds on sets alone |
+| *Its answer*: the pinning of the table it was given, and `Pending` where that is `Failed` and any load of its own is in flight, so never a failure recorded before its step; `get` and `PinnedTable::pin` keep that failure | `a_hold_on_a_table_answers_as_its_tables_pin` | A `pinned` that is the pinning alone; one that waits for the failed entry's own load alone; one that answers with the current versions of the table's assets |
+| *Its answer and the generation*: a `Failed` stands while another call's retry is in flight, and takes that retry's outcome when the generation moves | `a_table_holds_answer_stands_while_the_generation_does` | A `pinned` that is `Pending` while any load of a version the table names is in flight |
+| *Two holds on one table, and a hold of each kind*: a second hold retries, and the first is released with nothing unloaded or cancelled that the second keeps or wants; a version a hold of each kind keeps is loaded and charged once and goes with the last of them, in either order; `release` and `stats` know both kinds | `holds_share_the_versions_their_tables_name` | A release that unloads what another hold on the table keeps; one that cancels what it wants; a hold that charges its resident entries again |
 | A check fed in pieces is the whole check | `pipeline::tests::a_check_in_pieces_is_the_whole_check` | Mutation: a `finish` that drops the carried bytes |
 | `load_checked` is `load` less the hash | `pipeline::tests::a_checked_load_skips_the_hash_and_nothing_else` | Mutation: a `load_checked` that skips the cooked format check |
 | The type-level promises | the static assertions in `lib.rs` and in `crates/asset/src/lib.rs` | A store that is not `Sync`, or a `HoldId` that can be zero, does not compile |
@@ -850,7 +847,7 @@ is given the suite's loaders and must build a store that starts with `Budgets::U
 `Harness` is unchanged by D173, and so is `conformance::run` but for one check:
 `mismatched_cooked_data_is_refused` expects a kind with no loader to be published from the
 index, where it expected `Unsupported`. `ResidencyHarness` and `run_residency` stand beside
-them with thirty-three checks.
+them with forty-one checks.
 `run_residency` needs loads to stay in flight in a store that loads on workers, so its
 loaders wait inside their calls while the check holds the suite's gate closed, and record the
 order in which calls began. With the window set to one load's size, the load that entered
@@ -873,7 +870,7 @@ again whole, from the claims and holds, at the end of every step that can change
 statement of the contract more than a fast one. The suite, not the reference store, is the
 statement of the contract: `tests/conformance.rs` runs `run` against twelve stores that each
 break one rule, to show it notices, and the reference store's own tests run `run_residency`
-against fifty-four ("What holds each rule"). The five oldest break broad rules and fail
+against eighty-five ("What holds each rule"). The five oldest break broad rules and fail
 several checks. The seven that break a rule D136 added each fail exactly one check, on that
 check's own message, and each of the six checks D136 added fails at least one of them; the
 first of the six fails two, a store whose generation stands still at a cook and one whose

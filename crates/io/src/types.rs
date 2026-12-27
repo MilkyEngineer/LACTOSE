@@ -58,11 +58,41 @@ pub enum EntryKind {
 /// Converts into its `error` with `?` where only the error matters.
 #[non_exhaustive]
 pub struct ReplaceFailed {
-    /// What went wrong; its kind says whether `path` may hold the new content
-    /// (`README.md`, "The atomic replace").
+    /// What went wrong. [`DurabilityUnknown::is_cause_of`] it says whether `path` holds the
+    /// new content (`README.md`, "The atomic replace").
     pub error: Error,
     /// The bytes the replace was given, as they were.
     pub bytes: Vec<u8>,
+}
+
+/// What a replace's error has as its source when the replace failed after its rename: the
+/// new content is in place under `path`, and whether it survives a power loss is unknown
+/// (`README.md`, "The atomic replace"). The one such failure is the directory's sync, whose
+/// own error this one's source is. Its kind, `Io`, is also a kind of failures that leave
+/// `path` as it was, so a caller that must tell the two apart asks
+/// [`is_cause_of`](Self::is_cause_of), of [`ReplaceFailed::error`] or of the [`Error`] it
+/// converted into.
+#[derive(Debug)]
+pub struct DurabilityUnknown(pub(crate) std::io::Error);
+
+impl DurabilityUnknown {
+    /// Whether `error` is a replace's whose new content is in place.
+    #[must_use]
+    pub fn is_cause_of(error: &Error) -> bool {
+        std::error::Error::source(error).is_some_and(|source| source.is::<Self>())
+    }
+}
+
+impl fmt::Display for DurabilityUnknown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the directory's sync after the rename failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for DurabilityUnknown {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
 }
 
 impl fmt::Debug for ReplaceFailed {

@@ -60,29 +60,40 @@ impl CookedWorld {
     }
 }
 
-/// The store of [`CookedWorld::empty`]: it publishes nothing, so every hold on an asset
-/// fails as `NotFound` and a hold on no asset is `Ready` with an empty table.
+/// The store of [`CookedWorld::empty`]: it publishes nothing, so every hold on an asset or
+/// on a version of one fails as `NotFound`, and a hold on none is `Ready` with an empty
+/// table.
 #[derive(Default)]
 struct Nothing {
-    holds: Mutex<BTreeMap<u64, AssetSet>>,
+    /// What each live hold answers: the failure of the lowest asset it names, if it names
+    /// one.
+    holds: Mutex<BTreeMap<u64, Option<AssetFailure>>>,
     next: AtomicU64,
 }
 
 impl Nothing {
-    fn holds(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, AssetSet>> {
+    fn holds(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, Option<AssetFailure>>> {
         self.holds.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn take(&self, lacks: Option<AssetFailure>) -> HoldId {
+        // Relaxed: a counter that makes names unique; nothing is published through it.
+        let bits = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        self.holds().insert(bits, lacks);
+        HoldId::from_bits(bits).expect("numbered from one")
     }
 }
 
-fn not_found(id: AssetId) -> AssetFailure {
-    AssetFailure { id, version: None, kind: ErrorKind::NotFound }
+/// `version` is the one asked for, or `None` where the newest was.
+fn not_found(id: AssetId, version: Option<AssetVersion>) -> AssetFailure {
+    AssetFailure { id, version, kind: ErrorKind::NotFound }
 }
 
 impl PublishedAssets for Nothing {
     fn request(&self, _: AssetId, _: AssetVersion, _: LoadPriority) {}
 
-    fn get(&self, id: AssetId, _: AssetVersion) -> Readiness<UntypedHandle> {
-        Readiness::Failed(not_found(id))
+    fn get(&self, id: AssetId, version: AssetVersion) -> Readiness<UntypedHandle> {
+        Readiness::Failed(not_found(id, Some(version)))
     }
 }
 
@@ -90,12 +101,12 @@ impl AssetCatalog for Nothing {
     fn request_newest(&self, _: AssetId, _: LoadPriority) {}
 
     fn newest(&self, id: AssetId) -> Readiness<UntypedHandle> {
-        Readiness::Failed(not_found(id))
+        Readiness::Failed(not_found(id, None))
     }
 
     fn resolve(&self, set: &AssetSet) -> Readiness<VersionTable> {
         match set.iter().next() {
-            Some(id) => Readiness::Failed(not_found(id)),
+            Some(id) => Readiness::Failed(not_found(id, None)),
             None => Readiness::Ready(VersionTable::new()),
         }
     }
@@ -107,22 +118,17 @@ impl AssetCatalog for Nothing {
 
 impl AssetResidency for Nothing {
     fn hold(&self, set: &AssetSet, _: LoadPriority) -> HoldId {
-        // Relaxed: a counter that makes names unique; nothing is published through it.
-        let bits = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-        self.holds().insert(bits, set.clone());
-        HoldId::from_bits(bits).expect("numbered from one")
+        self.take(set.iter().next().map(|id| not_found(id, None)))
     }
 
-    /// Not built (D201): lane `table-hold` builds it. A table that names a version fails
-    /// as `NotFound` here, as a set that names an asset does, and an empty one is `Ready`.
-    fn hold_table(&self, _: &VersionTable, _: LoadPriority) -> HoldId {
-        todo!()
+    fn hold_table(&self, table: &VersionTable, _: LoadPriority) -> HoldId {
+        self.take(table.iter().next().map(|(id, version)| not_found(id, Some(version))))
     }
 
     fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>> {
-        let set = self.holds().get(&hold.to_bits())?.clone();
-        Some(match set.iter().next() {
-            Some(id) => Readiness::Failed(not_found(id)),
+        let lacks = *self.holds().get(&hold.to_bits())?;
+        Some(match lacks {
+            Some(failure) => Readiness::Failed(failure),
             None => Readiness::Ready(
                 PinnedTable::from_handles(VersionTable::new(), Vec::new())
                     .expect("an empty table and no handle agree"),
@@ -985,6 +991,50 @@ impl Drop for Streamer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The store of a world with no cooked content answers a hold on a table as it answers
+    /// one on a set: `NotFound` where the table names a version, for its lowest entry and
+    /// as pinning the table says it, and `Ready` where it names none. `release` ends each,
+    /// and `stats` counts them.
+    #[test]
+    fn a_hold_on_a_table_in_a_world_with_no_cooked_content_is_not_found_or_empty() {
+        let world = CookedWorld::empty();
+        let store: &dyn AssetResidency = &*world.store;
+        let version = |bits| AssetVersion::from_bits(bits).expect("a version");
+        let mut table = VersionTable::new();
+        for id in ["one asset", "another"] {
+            table.set(AssetId::from_name(id), version(7));
+        }
+        let (lowest, at) = table.iter().next().expect("two entries");
+        let named = store.hold_table(&table, LoadPriority(0));
+        let empty = store.hold_table(&VersionTable::new(), LoadPriority(0));
+        assert_eq!(store.stats().holds, 2);
+
+        let missing = AssetFailure { id: lowest, version: Some(at), kind: ErrorKind::NotFound };
+        let answer = store.pinned(named).expect("a live hold");
+        assert!(matches!(answer, Readiness::Failed(failure) if failure == missing), "{answer:?}");
+        let pinned = PinnedTable::pin(store, &table);
+        assert!(matches!(pinned, Readiness::Failed(failure) if failure == missing), "{pinned:?}");
+        let answer = store.pinned(empty).and_then(Readiness::ready).expect("an empty table");
+        assert!(answer.table().is_empty() && answer.handles().is_empty());
+
+        // Holds that name two versions of one asset each answer for their own, whatever claim
+        // is withdrawn and whichever is released.
+        table.set(lowest, version(8));
+        let other = store.hold_table(&table, LoadPriority(9));
+        store.unload(lowest, at);
+        store.release(named).expect("live");
+        let missing = AssetFailure { version: Some(version(8)), ..missing };
+        let answer = store.pinned(other).expect("a live hold");
+        assert!(matches!(answer, Readiness::Failed(failure) if failure == missing), "{answer:?}");
+
+        for hold in [other, empty] {
+            store.release(hold).expect("live");
+            assert!(store.pinned(hold).is_none(), "released");
+            assert_eq!(store.release(hold).unwrap_err().kind(), ErrorKind::NotFound);
+        }
+        assert_eq!(store.stats().holds, 0);
+    }
 
     fn urgency(priority: u32, distance: u32) -> RegionUrgency {
         RegionUrgency { priority, distance }

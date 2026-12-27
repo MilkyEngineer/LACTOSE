@@ -1,6 +1,6 @@
 //! The interpolation buffer (architecture sections 5.3 and 9.3): per remote entity, the
 //! received states by server tick, written by the network thread and sampled by the
-//! presentation schedule each frame, about two send intervals in the past, through a
+//! presentation schedule each frame, about three send intervals in the past, through a
 //! sequence lock per slot and a batch call that fills the caller's buffer without
 //! locking. It never feeds simulation rows.
 //!
@@ -16,7 +16,7 @@ use lactose_net_api::InterpolationSlot;
 use crate::seqlock::{self, Native};
 
 /// How many received states one slot keeps: the newest eight by tick, about 270
-/// milliseconds at a 30 Hz send rate, so the sampling point two send intervals back has
+/// milliseconds at a 30 Hz send rate, so the sampling point three send intervals back has
 /// a state on either side under jitter.
 pub const STATES_PER_SLOT: usize = 8;
 
@@ -87,8 +87,8 @@ pub struct ReceivedState {
 }
 
 /// A point in server time to sample at: a tick and a fraction of the way to the next, in
-/// 65536ths. The presentation schedule computes it from the clock estimate, about two
-/// send intervals behind the newest received tick.
+/// 65536ths. The presentation schedule computes it from the client's clock, about three
+/// send intervals behind the server time of the states then arriving (D204).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct PresentationTime {
     /// The tick.

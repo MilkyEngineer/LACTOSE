@@ -18325,6 +18325,113 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   - What would change it: a replay on a build that is not the recorder's, which the header's build
     ID refuses by design; a joint in a shipped world, which lifts the refusal of a checkpoint and
     gives the solver's bytes a new version.
+- Addendum (lane `table-hold`, 26 December 2026): *a hold on a table is built, in the three
+  stores.* No rule of `crates/asset-api/README.md`, "Residency", *A hold on a table*, was found
+  wrong and no two of them conflict; the signature stands. What the build decided or found:
+  - *The rules are eight, not seven*: what a table hold does not pin is a rule of its own, and has
+    its check. `run_residency` runs forty-one checks, eight of them these, and `lactose-asset-api`
+    breaks the reference store in 85 ways, 31 of them new, each red on the message of its rule.
+  - *An entry of a live table is to `lactose-asset`'s keeping what a claimed version is*, reached
+    by its own name at the hold's priority. So the step finds what it raised, and the release what
+    it lowered, by the entries, and a hold on a table in a store of 1,000 assets visits what it does
+    in a store of 100.
+  - *An own load that a mount or a retirement renames stays a table hold's own*, where a hold on a
+    set gives it up for its replacement: the table hold still wants that version, and an answer that
+    dropped the load would give the failure recorded before it. A renewed load hands its place on,
+    for both kinds.
+  - *The conformance suite cannot renew a load*, since the reference store renews none, so that
+    rule is `lactose-asset`'s own test (`tests/mounts.rs`), as it is for a hold on a set.
+  - *The store of a world with no cooked content names the version it was asked for.* Its `get`
+    answered `NotFound` with no version to a request by exact version; the failure now carries it,
+    as the other stores' does, and so does the `Failed` of a hold on a table that names one.
+  - *The pack of an entry the index names is found by one map search*, not by a search of every
+    mounted pack: `named` holds the latest place that has the asset, so no later pack has it at that
+    version, and the answer is the search's. The step no longer grows with the packs for such an
+    entry; for an entry at a version that the index does not name it still does.
+  - *A load read again asks the budgets* (an older fault, found in this lane's review): a damaged
+    copy that waited for its dependency while `set_budgets` narrowed the window was queued again at
+    a size the window could never admit, and nothing behind it in the queue ran. It is now refused
+    in that step with `ResourceExhausted`, as `set_budgets` refuses a waiting load, and it is
+    counted at the length that the newer entry states, which the damaged one's need not be.
+  - *What it costs*, beside a hold on the set that reaches the same versions, medians of 201 whole
+    calls, what follows the lock's release included, made from the test's thread with one pack and
+    nothing else under way (M1, release, load averages 2.74 10.23 13.94; before the search was
+    saved). At 129 entries, a region of `field-500k`: the call that accepts every load 325
+    microseconds and a set's 282, the call with every version resident 54 and 37, `pinned` 3.2 once
+    `Ready` and 21.5, the release that unloads all 157 and 154. At 10 entries, `walkers`' largest
+    region: 13.1, 2.3, 0.4 and 8.2. The longest call that accepts 129 loads took 1.06 ms, and a
+    set's 0.62. Either kind of hold can pass section 5.1's 0.5 ms, and does so more on a busy
+    machine: for steering, the review's calls on a `Background` worker at a load average of 7 took
+    0.59 ms at the median and 1.87 at the longest, the lock held for 0.49 and 0.61 of it, and a
+    worker preempted in the step at a load of 24 to 33 held the lock for up to 110 ms. A step
+    cannot yield, so lane `client-worlds` takes its holds on a `Background` task, as this entry's
+    tries do.
+  - *The tasks of cancelled loads can hold back a wanted one* (an older weakness, found when this
+    lane's threaded test stalled for a minute; the store before the lane has it). A load that is
+    cancelled leaves the window at once and its task stays in the `Background` queue until a worker
+    takes it. Nothing bounds that queue, and a load that is wanted goes to its end at its start and
+    at each wake. Where loads are cancelled faster than the workers clear them, it waits as long as
+    that lasts. No load is lost: once the changes stopped, every wait ended within 0.4 seconds.
+    Holds taken and released in a loop on an M1 under other load: at about 450 a second every load
+    asked for beside them came, the longest after 3.1 seconds, and at about 1,350 a second one did
+    not come. A server's regions come and go far more slowly, so nothing is built here; the test
+    changes the index once for each round that ends. The fix is a row of `docs/verification.md`.
+  - What would change it: a program that mounts a pack after its start (milestone 5, *What a table
+    hold does not pin*); a region whose table is much larger than 129 entries, whose step would
+    then be cut in parts.
+- Addendum (lane `save-paths`, 27 December 2026): *the disk-full and corrupt-save paths are built,
+  and a damaged section keeps its binds.*
+  - *`Source::Section` is `Log` under every table*, milestone 1's and milestone 2's too, where the
+    entry above says that every new source is `Stop` under the earlier tables. It is no session's
+    source: any world may start from a save, `Headless` and a shown server among them, and one
+    region that stays out is no reason to end a run whatever table the world was built with.
+  - *Where it is decided.* A section that `load` carried fails at one of two places, and
+    `lactose-app` hands both to the policy in the step that every driver of a server runs, so
+    `Server::step` and `frame` for a caller of its own, `Headless` and the shown server report
+    alike. The one is the wait before the simulation's step: each `StreamRefusal::Load` of a region
+    whose stored state is a `StoredRegion::Section`. The other is the sync point: the `LoadFailure`
+    of such a region, whose bundle the driver built and the world refused, as it refuses the second
+    of two regions that hold one entity. A wait that fails and keeps the server has reported too.
+    One that loses the server, by an unload's diff that failed or by the executor's shutdown, drops
+    what its polls refused: the driver's log line is all there is of it, and the run ends with the
+    wait's own error.
+  - *What is not a section's.* A cooked region's refusal, there being no section; a
+    `StoredRegion::Records`', which this process made at its own registry's schemas and no file ever
+    held; the refusals of a budget or a loader; `Cancelled`, the executor shutting down; and, under
+    `Anchored`, the `LoadFailure` of a region that is not requested when the step ends, since a
+    caller's entry for a region nobody is near is refused for the region and not for the section.
+  - *Once* is once a request. The driver tries a refused request again only when the region has left
+    the ring and is wanted again, which reads the section again and reports it again. Under either
+    control each entry a frame carries for the region asks anew and is reported anew, also while its
+    request stands.
+  - *A region the first step from a save waits for*, every saved region under `Directed` and a saved
+    pinned one under `Anchored`, is reported, and where the driver refused it that step fails, the
+    server kept. Where the world refused it the step returns `Ok` and the world steps on without the
+    region: the wait had the bundle it waited for, and the step has run when the refusal is known,
+    so there is no server at the save's tick to hand back. "Its region stays out alone" holds for a
+    region wanted later and for one the world refuses.
+  - *What `load` refused before D175 and no longer reads.* A counter that is not above a section's
+    runtime `NetId` loads, and the region's load moves the counter past it; one entity held by two
+    sections loads, and the world refuses the second region. No world's own save holds either, but
+    for a direct spawn under a `NetId` of a region the store still keeps, which `encode_save` cannot
+    see without decoding that section.
+  - *A damaged section's binds stand* (D142; the binds row, part 2). They are read from the block
+    beside the index before any section, so the world holds them from its start and nothing takes
+    them back. An owner in the region that is out is read by its predicted key from a region that
+    did load, and the next save states the same list. Dropping them would load that row under the
+    owner's `Net` key, a value no unsaved world held, and lose them for the build that can read the
+    section. Where the block's list is not the section's, the block's is the world's and the
+    section's decode is refused.
+  - *A section that is not the bytes its entry states* is refused at `load` with the whole file, as
+    D175 left it: ruled, for bytes that changed since they were written are a fault of the file. A
+    tool that recovers what it can reads the index and each section itself.
+  - *A failed directory sync is told from a save that is not in the slot* by the error's source, a
+    new type of `lactose-io`, `DurabilityUnknown`, and `DurabilityUnknown::is_cause_of(&error)`: its
+    kind is `Io`, which failures before the rename have too. No signature changed. `lactose-io`
+    gains the dev-only feature `test-hooks`, listed in `crate-tiers.toml`'s `[dev_only_features]`,
+    by which another crate's test fails a replace before its rename or after it. A replace that
+    fails before its rename removes its temporary as well as it can: what the removal leaves keeps
+    its disk space until the next process's first replace into the directory sweeps it.
 
 **D202. Only a push narrows: a SOUR mode after its baseline launches the tests that opened a session in it, a nightly and a named mode launch every test, and a session is a harness test's only way to its configuration** (§8.3, `tools/xtask`, `.github/workflows/nightly.yml`, `CLAUDE.md`, `docs/agents.md`)
 - Why: SOUR launched every test of the harness packages in every configuration. 116 of 1,553 open a
@@ -18786,3 +18893,39 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
     the buffer runs the phase through the rest of the clip within one gap. The walker's machine
     has no such transition; a machine that has one must cure it, with a word that tells one entry
     of a state from the next.
+- Addendum (lane `net-rate`, 27 December 2026): *the packer's half is built, and every bound the
+  plan gives it holds with the weights as decided, 128 and 12.*
+  - *A gain is told until it is acknowledged.* The mirror keeps the tick of each gain beside the
+    row. A row of a listed component goes, with the value it has then, in each update until the
+    client acknowledges one sent since the gain: four of them for an entity sent every second tick
+    and acknowledged six ticks late. The mirror keeps every change of its value, and such a change
+    makes no entity due.
+  - *Both distances include their end,* 8 m and 32 m, compared by their squares in the scalar's own
+    arithmetic. An entity without a `Transform`, or a player whose entity never had one, is weighed
+    by region.
+  - *A wait is counted where both its sends fell at one distance,* and a full frame or the entity's
+    end forgets the first. A crowd is more than sixteen unclaimed entities within 8 m, whether or
+    not anything of them changed: they are the ones a client draws.
+  - *What stands near is paid for by all the others.* Among 256 entities on a grid of 6 m that all
+    change at every tick, at the default budget, the mean waits within 8 m, within 32 m and beyond
+    are 3.9, 33 and 96 ticks with four within 8 m, 5.7, 46 and 134 with sixteen, 5.9, 55 and 165
+    with twenty, and 8.9, 86 and 260 with forty. At a tenth of what sixty entities need the longest
+    wait is 254 ticks with four near and 1,033 with forty.
+  - *The packer does not check the keys it is given to leave out.* The transform's own key there
+    would stop the movement of every unclaimed entity, so whoever builds the configuration from a
+    registry refuses that key and one the registry does not have.
+  - *With an empty set and a player with no transform the packer sends what `net-pack`'s did, byte
+    for byte:* three digests recorded on that packer are held by a test. The scripts of
+    `lactose-net-host` were run over 64 seeds by either rule. One script's seeds changed, from 1, 2
+    and 3 to 3, 10 and 11, since at seeds 1 and 2 the new order of sending meets no departure.
+  - *The scripts' check of cooked rows knew one way a departure reaches a client, and there are
+    two.* It counted a `Left` tombstone. A document of the region stamped while the entity was away,
+    in a full frame or by itself, takes the entity from the client as well, and it comes back by a
+    spawn without its cooked rows. By that fault the script of cooked churn failed at seed 35 over
+    `net-pack`'s packer, and the other at seed 56 over both packers, though only in a run that hid
+    the player's transform and not as committed. The check counts both ways now, and the two scripts
+    hold over seeds 1 to 64 on both packers, with the transform and without.
+  - *What a pass costs:* over `walkers` at 32 clients, 0.74 ms at the median by region and 0.85 with
+    each client placed among the crowd, where `net-pack`'s packer takes 0.65 on the same machine by
+    turns: release, Apple M1, load averages of 7 to 12, two readings of each. At 17 to 34 each takes
+    1.0 to 2.1 ms. Steering and no gate.

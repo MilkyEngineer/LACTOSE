@@ -268,7 +268,7 @@ impl PublishedAssets for Store {
     /// at milestone 1. A request for `AssetId::NONE` does nothing.
     fn request(&self, id: AssetId, version: AssetVersion, priority: LoadPriority) {
         if !id.is_none() {
-            self.inner().step(|step| step.exact(id, version, priority));
+            self.inner().step(|step| step.exact(id, version, priority, "exact", true));
         }
     }
 

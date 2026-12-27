@@ -12,6 +12,7 @@
 //! which this type owns one of for each admitted connection.
 
 mod client;
+mod distance;
 mod entries;
 mod frames;
 mod mirror;
@@ -19,11 +20,11 @@ mod state;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use lactose_core::{PlayerId, Result, StableKey, Tick};
+use lactose_core::{ComponentKey, PlayerId, Result, StableKey, Tick};
 use lactose_ecs::RegionId;
 use lactose_net_api::{RegionChange, RegionRelevance, StagingFrame};
 use lactose_net_host::ClientInterest;
@@ -111,6 +112,18 @@ pub struct PackerConfig {
     pub budget: SendBudget,
     /// The join budget.
     pub join: JoinBudget,
+    /// The replicated components an update leaves out of an entity the receiving player has
+    /// not claimed (D204). A row of one is sent whenever the entity is sent whole, and from the
+    /// tick the entity gains the component in each update until the client acknowledges one
+    /// sent since; a change of its value alone is not sent and makes no entity due, so what a
+    /// client holds of it is as old as the last send that carried it. For what a client does
+    /// not read of an entity it does not predict. Empty leaves out nothing.
+    ///
+    /// The packer does not check the keys. The key of the schema's transform here would stop
+    /// every unclaimed entity where its last whole send had it, and a key the registry does
+    /// not have leaves out nothing: whoever builds the configuration from a registry refuses
+    /// both.
+    pub unclaimed_omits: BTreeSet<ComponentKey>,
 }
 
 /// A request for documents, unique for the packer's life.
@@ -352,6 +365,24 @@ pub enum PackerOutput {
     },
 }
 
+/// The ticks that divide the [`Waits`].
+pub const WAIT_TICKS: [u32; 4] = [2, 4, 6, 8];
+
+/// Waits between two sends of one entity to one client, by their length: `waits[n]` counts
+/// those of at most `WAIT_TICKS[n]` ticks and of more than the one before it, and the last
+/// those longer than all of them.
+pub type Waits = [u64; WAIT_TICKS.len() + 1];
+
+/// What was sent of entities at one distance from the receiving client's own, over all
+/// clients.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct SendCounters {
+    /// State datagrams' entities, each for every datagram it was in.
+    pub sends: u64,
+    /// The waits whose two sends both fell at this distance.
+    pub waits: Waits,
+}
+
 /// What a packer has counted.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct PackerCounters {
@@ -388,6 +419,18 @@ pub struct PackerCounters {
     /// Inputs ignored: for a connection that is not established, or a `Relevant` given
     /// as a region's change.
     pub ignored: u64,
+    /// Of entities the client's player has claimed.
+    pub claimed: SendCounters,
+    /// Of unclaimed ones within eight metres of the client's own, less the waits of
+    /// [`close_in_crowd`](Self::close_in_crowd).
+    pub close: SendCounters,
+    /// The waits within eight metres that ended while more than sixteen unclaimed entities
+    /// stood there: more than the send budget keeps at the pace the others have.
+    pub close_in_crowd: Waits,
+    /// Of unclaimed ones within thirty-two metres and not within eight.
+    pub around: SendCounters,
+    /// Of every other, those with no place to measure among them.
+    pub rest: SendCounters,
 }
 
 /// The server's sender. See the module's text and the crate's README, "The packer".
@@ -806,8 +849,7 @@ impl Packer {
         let shared = &mut self.shared;
         shared.frames += 1;
         shared.documents.clear();
-        let room = state::room(&shared.config);
-        let absorbed = shared.mirror.absorb(frame, &shared.config.schema, room);
+        let absorbed = shared.mirror.absorb(frame, &shared.config);
         while let Some(at) = shared.scales.iter().position(|&(from, _)| !tick_after(from, tick)) {
             shared.time_scale = shared.scales.remove(at).1;
         }
@@ -815,7 +857,7 @@ impl Packer {
         let (shared, clients) = self.split();
         for client in clients {
             client.stream.gathered(tick);
-            client.find_home(shared);
+            client.find_own(shared);
             if frame.full {
                 client.asked.clear();
                 client.frames.regather(shared);

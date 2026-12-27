@@ -8,7 +8,9 @@ use crate::common;
 
 use common::*;
 use lactose_asset::Storage;
-use lactose_asset_api::{AssetCatalog, AssetResidency, LoadPriority, PublishedAssets, Readiness};
+use lactose_asset_api::{
+    AssetCatalog, AssetResidency, CookedAsset, LoadPriority, PublishedAssets, Readiness,
+};
 use lactose_core::ErrorKind;
 
 const NOW: LoadPriority = LoadPriority(0);
@@ -66,6 +68,55 @@ fn a_retirement_renames_by_the_mount_order_and_reloads_what_it_renamed() {
         assert_eq!(error.kind(), ErrorKind::NotFound, "{path:?}");
     }
     assert_eq!(store.generation(), generation);
+    env.shutdown();
+}
+
+/// An exact version is read from the pack with the latest place that holds it, whichever
+/// version the index names: seen by which packs hold it damaged, through mounts and
+/// retirements that name it, name another version and name it again.
+#[test]
+fn an_exact_version_is_read_from_the_latest_pack_that_holds_it() {
+    let env = Env::new("retire_source");
+    let (loaders, _) = test_loaders();
+    let store = env.store(loaders);
+    let a = id("a");
+    let (one, two) = (text(b"one", []), text(b"two", []));
+    let intact = |cooked: &CookedAsset| pack(&[(a, cooked.clone())], Storage::Raw);
+    let mut damaged = intact(&one);
+    damaged[0] ^= 1;
+    let read = |step: &str, expected: std::result::Result<(), ErrorKind>| {
+        store.request(a, one.version(), NOW);
+        env.settle(&store);
+        let answer = match store.get(a, one.version()) {
+            Readiness::Ready(_) => Ok(()),
+            Readiness::Failed(failure) => Err(failure.kind),
+            Readiness::Pending => panic!("{step}: settled"),
+        };
+        assert_eq!(answer, expected, "{step}");
+        store.unload(a, one.version());
+    };
+    let mount = |bytes: Vec<u8>| {
+        let path = env.write(bytes);
+        env.mount(&store, path.clone()).unwrap();
+        path
+    };
+
+    let first = mount(intact(&one));
+    read("the only pack", Ok(()));
+    let second = mount(damaged);
+    read("named, by a later pack that is damaged", Err(ErrorKind::InvalidData));
+    let other = mount(intact(&two));
+    read("another version named, the damaged pack the later of two", Err(ErrorKind::InvalidData));
+    let last = mount(intact(&one));
+    read("named again, by the latest", Ok(()));
+    store.retire(&last).unwrap();
+    read("the latest retired", Err(ErrorKind::InvalidData));
+    store.retire(&second).unwrap();
+    read("the damaged pack retired, the other version named", Ok(()));
+    store.retire(&other).unwrap();
+    read("named by the first pack once more", Ok(()));
+    store.retire(&first).unwrap();
+    read("held by none", Err(ErrorKind::NotFound));
     env.shutdown();
 }
 

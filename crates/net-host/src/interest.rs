@@ -60,7 +60,8 @@ pub struct EntityInterest {
     /// The newest tick of its state the client has acknowledged, or `None` until the
     /// first acknowledgement: the entity is then sent whole, every replicated component
     /// from the packer's mirror, until one is acknowledged, and by the rows changed since
-    /// `acked` afterwards. An entity the receiving player has claimed is sent whole in
+    /// `acked` afterwards, less what the packer's configuration leaves out of an unclaimed
+    /// entity's updates (D204). An entity the receiving player has claimed is sent whole in
     /// every packet that carries it (architecture section 9.4), whatever `acked` says.
     pub acked: Option<Tick>,
     /// The packet its newest state went out in and is not yet acknowledged, if any; a

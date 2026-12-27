@@ -85,6 +85,9 @@ game-sim.workspace = true
 # `tests/shown.rs`: the sample the render side latches, which the binary publishes and
 # `lactose-app` never names.
 lactose-input-host.workspace = true
+# `tests/proof/failed_save.rs`: a full disk and a failed directory sync, which the pool's own
+# hook makes a replace fail with. A dev-only feature.
+lactose-io = { workspace = true, features = ["test-hooks"] }
 # The compile-only sketches in `tests/` write a game crate the way `game-sim` will: its
 # components through the reflect macros.
 lactose-reflect.workspace = true

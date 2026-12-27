@@ -69,7 +69,7 @@ reshape.
 | `app` (server, the relevance message) | The message for a region that became relevant to a client, through the same records a save holds | `RegionRecords::from_export(export, &baseline, &schemas)?.to_relevance(stamp, mode, table)`, on the export `app` takes for the region between runs; `net` sends it. One rule for `Cooked` and one canonicalisation, both `from_export`'s |
 | `app` (a fresh process) | The tick, the counter and the save's binds into the builder; one bundle per region into the first frame | `Container::decode` (a whole file in memory), `ContainerHeader::{tick, next_net_id}` into `SimulationBuilder::{tick, next_net_id}`; `Loader::new(&schemas, &migrations)`, `Loader::binds` over every section, migrated, into `SimulationBuilder::binds` (D142); `Loader::bundle(records, baseline, mode, assets)` per section into `TickInput::loaded`; every player joins again through `TickInput::sessions` |
 | `app` (a reload in place, one frame or two) | The same bundles, from the save or from the unload's exports | One frame: `unloaded` every loaded region and `loaded` the bundles of the save; two frames: `unloaded`, then `RegionLifecycle::take_exports` through `RegionRecords::from_export` and `Loader::bundle` into the next frame's `loaded` |
-| `app` (a save-slot browser; a streaming load; the corrupt-save path) | What a save holds without reading a section; one region alone; what is readable of a damaged file | `Container::index_len` over the first `PREAMBLE_BYTES`, `Container::index` over that prefix; `ContainerIndex::entry`, the section's bytes at its `offset`, `Container::decode_section`, then `Loader::bundle`; a damaged section fails alone and the others decode |
+| `app` (a save-slot browser; a streaming load); a tool that recovers what it can | What a save holds without reading a section; one region alone; what is readable of a damaged file, which `lactose-app`'s `load` does not ask: it refuses the file | `Container::index_len` over the first `PREAMBLE_BYTES`, `Container::index` over that prefix; `ContainerIndex::entry`, the section's bytes at its `offset`, `Container::decode_section`, then `Loader::bundle`; a damaged section fails alone and the others decode |
 | `app` (a patched baseline) | Carry a save over to re-cooked baselines | `Loader::migrate`, then `RegionRecords::rebase(&patched, &table)` per section before `Loader::bundle`, which refuses a mismatched hash; the dropped records go to the re-homing pass ("Not in this crate yet") |
 | `app`'s streaming driver (lane `stream-impl`) | A save read at start without its sections; a section read when its region is wanted; the region's records brought to its current baseline, and the set to hold for it; a save written with the regions it never loaded untouched; the binds of all of it | `Container::index_len`, `index`, `ContainerIndex::binds` and `Container::carry` per entry at start; `EncodedSection::decode`, `Loader::stage`, then `Loader::bundle` with the table the store pinned, each on a background worker; `RegionRecords::cooked` for a region with no section; `from_export` and `encode_section_with` on an unload and at a save, `assemble` over the encoded and the carried sections; `Container::binds` for a journal's checkpoint ("Streaming" below) |
 | `measure-m3`'s `region-cycle` | The unload's diff and the reload's decode and apply as separate calls it can time | `from_export`, `encode_section_with`, `EncodedSection::decode`, `Loader::stage`, `Loader::bundle`: each pure, each one call |
@@ -460,8 +460,9 @@ export:
   section's highest runtime spawn is one binary search and the duplicate pass sorts
   already-sorted runs; `tests/container.rs` pins both. A cooked entity a section spawns from
   the baseline while it is still an unchanged row of another section's baseline has no
-  record there, so it is not seen here: that takes the baselines, and `lactose_app::load`
-  checks it.
+  record there, so it is not seen here: that takes the baselines, which `lactose_app::load`
+  does not read. The world refuses the second of the two regions when it loads
+  ("Streaming" below).
 - A region is a section of its own, made and read on its own. `RegionRecords::encode_section`
   is one zstd frame at level 3 (measured, D129), without zstd's own checksum since the
   entry's xxh64 covers the frame, carrying its content size, whose content is the region,
@@ -511,9 +512,11 @@ export:
   section costs at most its stated size plus `lactose-bundle`'s bound on its documents.
   `decode_region` and `decode` are the in-memory shorthands over a whole file: the index,
   then one section (`NotFound` for a region the index lacks) or every section, each
-  checked against the binds the block states for it, failing on the first that does; the corrupt-save path of section 19 reads the index and each
-  section itself and decides what to do with the regions that fail (`tests/sketch.rs`,
-  `recover`).
+  checked against the binds the block states for it, failing on the first that does; a
+  tool that recovers what it can of a damaged file reads the index and each section itself
+  (`tests/sketch.rs`, `recover`). `lactose-app` does not: it carries every section at
+  `load`, which refuses a file with one section that is not the bytes its entry states
+  (`crates/app/README.md`, "Saves and loads", *A corrupt save*).
 - `assemble` is deterministic within one build (equal inputs give equal bytes) and not
   across builds (a zstd bump may change the bytes); a save's identity is the content of
   its sections (each overlay's digest, each baseline hash), never the file's bytes.
@@ -695,7 +698,8 @@ rule)
   the session never read. `check_sections` cannot read a carried section: it was
   checked by the save that wrote it, and a world's own exports cannot fail the check
   against it (D142), since a load gives the world its counter and its binds from the
-  same file.
+  same file. A direct spawn under a `NetId` the carried section holds is the exception
+  (`crates/app/README.md`, "Saves and loads").
 - A cooked entity that one section spawns from the baseline while it is still an
   unchanged row of its home region's baseline is not found at start by a streamed load:
   a cooked `NetId` does not name its home region, so the check would take every
@@ -812,12 +816,6 @@ and 15.5; D124, D126)
   world's refusal at the second region's load stands in its place. A tool that reads
   every baseline of a cooked world can run `lactose_app`'s milestone 1 check offline.
 - Player portability between hosts (architecture section 22.1, milestone 4).
-- What a save with a damaged section binds. The binds travel beside the index from
-  format 3 ("Streaming" above), so a damaged section no longer loses its binds with it:
-  the block's list survives. The corrupt-save path (architecture section 19, milestone
-  4) decides whether a load keeps the binds of a section it could not read, whose rows
-  never load, or drops them, so that a row that names an owner there loads under the
-  owner's `Net` key.
 - A serde bridge in `lactose-reflect`: not needed by this crate, whose documents are
   `lactose-bundle`'s canonical encodings and the container's (D129 proposes the
   amendment).

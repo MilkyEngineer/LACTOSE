@@ -8,6 +8,13 @@ publish.workspace = true
 license.workspace = true
 autotests = false
 
+[features]
+# What a test makes a replace fail with (`src/hooks.rs`): a full disk and a failed directory
+# sync, which no test can have the system report. For `[dev-dependencies]` only: nothing that
+# ships compiles it, which `cargo xtask tiers` holds by `[dev_only_features]` in
+# crate-tiers.toml.
+test-hooks = []
+
 [dependencies]
 # `Error`, `Result` and `ErrorKind` for every failure, `ThreadClass::Io` for the pool's
 # threads and `AllocTag::Io` for its buffers.
