@@ -216,6 +216,7 @@ fn settled_waits_for_the_task_of_a_load_cancelled_inside_its_call() {
     store.release(held).unwrap();
     let now = stats(&store);
     assert_eq!((now.cancelled, now.in_flight_bytes), (1, 0), "cancelled, out of the window");
+    assert_eq!((now.started, now.left_running), (1, 1), "and its task still runs");
 
     let mut settled = pin!(store.settled());
     for _ in 0..3 {
@@ -227,7 +228,52 @@ fn settled_waits_for_the_task_of_a_load_cancelled_inside_its_call() {
     env.wait(settled);
     assert_eq!(gate.returned(), [b"cancelled".to_vec()], "settled after the call returned");
     assert_eq!(store.newest(x).map(|_| ()), Readiness::Pending, "published nothing");
-    assert_eq!(stats(&store).resident_bytes, 0);
+    let now = stats(&store);
+    assert_eq!((now.resident_bytes, now.left_running, now.left_running_peak), (0, 0, 1));
+    env.shutdown();
+}
+
+/// The tasks of cancelled loads are counted each from its load's end to its own
+/// (`README.md`, "Settling"): with the one worker held in the first load's call, each round
+/// that holds two other assets and lets them go leaves two behind it, a version's later run
+/// beside its earlier ones, and all are gone once the worker has cleared them.
+#[test]
+fn the_tasks_of_cancelled_loads_are_counted_until_they_end() {
+    const ROUNDS: u64 = 4;
+    let env = Env::with_background_workers("settling_left_running", 1);
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let assets = [id("left a"), id("left b"), id("left c")];
+    let cooked = |n: usize| gated(&[b'a' + n as u8; 5], []);
+    env.provide(&store, &[0, 1, 2].map(|n| (assets[n], cooked(n))));
+    gate.hold(b"aaaaa");
+    let kept = store.hold(&set_of([assets[0]]), NOW);
+    gate.wait_entered(b"aaaaa");
+    for round in 1..=ROUNDS {
+        let held = store.hold(&set_of([assets[1], assets[2]]), NOW);
+        assert_eq!(stats(&store).left_running, 2 * (round - 1), "a wanted load's is not one");
+        store.release(held).unwrap();
+        let now = stats(&store);
+        assert_eq!((now.left_running, now.started), (2 * round, 1 + 2 * round));
+    }
+    gate.open(b"aaaaa");
+    env.settle(&store);
+    let now = stats(&store);
+    assert_eq!((now.left_running, now.left_running_peak), (0, 2 * ROUNDS));
+    assert_eq!((now.cancelled, now.started), (2 * ROUNDS, 1 + 2 * ROUNDS));
+    assert!(store.pinned(kept).unwrap().ready().is_some(), "the wanted load was not one of them");
+    assert_eq!(gate.entered(), [b"aaaaa".to_vec()], "and no cancelled one called its loader");
+    store.release(kept).unwrap();
+
+    // The peak stands when the count rises again to less.
+    gate.hold(b"aaaaa");
+    let again = store.hold(&set_of([assets[0]]), NOW);
+    eventually("the call began", || gate.entered().len() == 2);
+    store.release(again).unwrap();
+    let now = stats(&store);
+    assert_eq!((now.left_running, now.left_running_peak), (1, 2 * ROUNDS));
+    gate.open(b"aaaaa");
+    env.settle(&store);
     env.shutdown();
 }
 
@@ -251,9 +297,11 @@ fn a_stale_runs_result_is_dropped_while_a_later_run_of_its_version_is_in_flight(
     let second = store.hold(&set_of([x]), NOW);
     // Y waits for the window the second run of X holds.
     let other = store.hold(&set_of([y]), NOW);
-    assert_eq!(store.stats().cancelled, 1);
+    let now = stats(&store);
+    assert_eq!((now.cancelled, now.left_running), (1, 1), "the first run, beside the second");
     gate.open(b"xxxxx");
     env.settle(&store);
+    assert_eq!(stats(&store).left_running, 0, "the first ended while the second was in flight");
     let order = [b"xxxxx".to_vec(), b"xxxxx".to_vec(), b"yyyyy".to_vec()];
     assert_eq!(gate.entered(), order, "the second run read and loaded before the window let Y in");
     assert!(store.pinned(second).unwrap().ready().is_some());

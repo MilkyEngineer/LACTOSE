@@ -24,6 +24,7 @@ mod cycle;
 mod frame;
 mod headless;
 mod journal;
+mod measured;
 mod packed;
 mod schema_record;
 mod session;

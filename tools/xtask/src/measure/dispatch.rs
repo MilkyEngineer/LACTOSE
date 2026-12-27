@@ -55,10 +55,9 @@ use super::frame::{
     CACHE_VAR, Field, LAYOUT_VAR, PIPELINES_TEST, Rows, on_each, timed_in, untimed,
 };
 use super::{
-    Backend, Cut, Devices, Header, Load, Machine, Measurement, OnDevice, Options, Run,
-    SHADER_SOURCES, SHADERS_VAR, Sampler, Workspace, build, default_workers, device_rows, figures,
-    header, held, nextest_args, no_run, read_file, replace_dir, shell_line, short_env,
-    slang_compiler, surfaces, write,
+    Backend, Devices, Header, Load, Machine, Measurement, OnDevice, Options, Run, SHADER_SOURCES,
+    SHADERS_VAR, Sampler, Workspace, build, default_workers, device_rows, figures, header, held,
+    nextest_args, no_run, read_file, shell_line, short_env, slang_compiler, surfaces, write,
 };
 use crate::condition::{self, Evidence, Facts, Layout, Sample, Watch, Watched};
 use crate::test_targets::TARGET;
@@ -169,12 +168,10 @@ pub(super) fn run_surface_dispatch(
 ) -> Result<Vec<PathBuf>, String> {
     let dir = workspace.target_dir.join("measure").join(m.name);
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
-    let cut = Cut { root: workspace.root.clone(), sdk: None, home: home.map(PathBuf::from) };
     let shaders = dir.join(build_name(1)).join("shaders");
     let facts = Facts::read();
     let field = Field { workspace, options, machine, m, out, shaders, dir, facts };
-    let dispatch = Dispatch { field, cut };
+    let dispatch = Dispatch { field };
     let backends = backends(options, cfg!(target_os = "macos"));
     let parts = options.part.map_or_else(|| Part::ALL.to_vec(), |part| vec![part]);
     let mut written = Vec::new();
@@ -284,7 +281,6 @@ fn cooked_at(dir: &Path) -> Result<String, String> {
 /// What the parts share: `scene-500k`'s processes, on this measurement's builds.
 struct Dispatch<'a> {
     field: Field<'a>,
-    cut: Cut,
 }
 
 /// One process of a test of `scene.rs`.
@@ -336,11 +332,7 @@ impl Dispatch<'_> {
 
     /// `text` with no path of this machine in it.
     fn cut(&self, text: &str) -> String {
-        self.cut.text(&replace_dir(
-            text,
-            &self.field.workspace.target_dir.to_string_lossy(),
-            "target",
-        ))
+        self.field.machine.cut.text(text)
     }
 
     /// The process of `test` on `device` with the cooked shaders of the build `name` and

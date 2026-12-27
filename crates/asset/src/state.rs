@@ -550,11 +550,12 @@ impl State {
     /// Whether run `run` of the load `key` is still wanted: the store is open and the
     /// load is the one started for that run.
     pub(crate) fn wanted(&self, key: Key, run: u64) -> bool {
-        !self.closed
-            && self
-                .loads
-                .get(&key)
-                .is_some_and(|load| load.run == run && matches!(load.own, Own::Running))
+        !self.closed && self.running(key, run)
+    }
+
+    /// Whether the load `key` is in flight and in the window for its run `run`.
+    fn running(&self, key: Key, run: u64) -> bool {
+        self.loads.get(&key).is_some_and(|load| load.run == run && matches!(load.own, Own::Running))
     }
 
     fn pack_at(&self, place: usize) -> &Arc<Pack> {
@@ -1242,6 +1243,7 @@ impl<'a> Step<'a> {
             let stats = &mut self.out().stats;
             stats.in_flight_bytes += size;
             stats.in_flight_peak = stats.in_flight_peak.max(stats.in_flight_bytes);
+            stats.started += 1;
         }
     }
 
@@ -1255,7 +1257,11 @@ impl<'a> Step<'a> {
         run: u64,
         result: std::result::Result<UntypedHandle, (Error, Cause)>,
     ) {
-        self.state.runs.remove(&(seq, run));
+        let spawned = self.state.runs.remove(&(seq, run));
+        if spawned && !self.state.running(key, run) {
+            // `remove_load` counted it when it took the load from under this run.
+            self.out().stats.left_running -= 1;
+        }
         if !self.state.closed
             && let Some(load) = self.state.loads.get_mut(&key)
             && load.run == run
@@ -1933,7 +1939,13 @@ impl<'a> Step<'a> {
             Own::Waiting => {
                 self.state.waiting.remove(&(Reverse(load.priority), load.seq, key));
             }
-            Own::Running => self.out().stats.in_flight_bytes -= load.size,
+            Own::Running => {
+                let stats = &mut self.out().stats;
+                stats.in_flight_bytes -= load.size;
+                // Its run is still to end, with no load to end with it.
+                stats.left_running += 1;
+                stats.left_running_peak = stats.left_running_peak.max(stats.left_running);
+            }
             Own::Done(_) => {}
         }
         for dependency in load.dependencies() {
@@ -2565,6 +2577,13 @@ impl<'a> Step<'a> {
         let loads: BTreeSet<Key> = state.loads.keys().copied().collect();
         assert_eq!(wanted, loads, "the loads in flight are those the claims and holds want");
         assert_eq!(kept, state.resident, "the resident versions are those they keep");
+        let running = state.loads.values().filter(|load| matches!(load.own, Own::Running));
+        let runs: BTreeSet<(u64, u64)> = running.clone().map(|load| (load.seq, load.run)).collect();
+        let left = state.runs.difference(&runs).count() as u64;
+        let stats = &state.published.stats;
+        assert_eq!(stats.left_running, left, "the tasks that run for no load");
+        let bytes: u64 = running.map(|load| load.size).sum();
+        assert_eq!(stats.in_flight_bytes, bytes, "the window holds the loads that run");
         let found: BTreeMap<Key, (LoadPriority, bool)> = state
             .reach
             .iter()

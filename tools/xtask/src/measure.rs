@@ -67,8 +67,11 @@ pub enum Run {
     Test {
         /// The package.
         package: &'static str,
+        /// The test target: the package's one, [`TARGET`], or one that `[test_targets]` of
+        /// `ci-policy.toml` keeps a binary of its own (D150).
+        target: &'static str,
         /// Its integration test file, relative to the repository root: a module of the
-        /// package's one test target, `integration`, named after the file (D150).
+        /// target named after the file, or the target's own root.
         file: &'static str,
         /// The test's path inside the file's module.
         test: &'static str,
@@ -210,13 +213,18 @@ impl Run {
     /// The package, file and test of an ignored test, on a device or not.
     const fn ignored_test(self) -> Option<(&'static str, &'static str, &'static str)> {
         match self {
-            Self::Test { package, file, test }
+            Self::Test { package, file, test, .. }
             | Self::Device { package, file, test }
             | Self::GpuCost { package, file, test }
             | Self::SceneField { package, file, test }
             | Self::SurfaceDispatch { package, file, test } => Some((package, file, test)),
             _ => None,
         }
+    }
+
+    /// The test target of an ignored test.
+    const fn target(self) -> &'static str {
+        if let Self::Test { target, .. } = self { target } else { TARGET }
     }
 }
 
@@ -234,7 +242,7 @@ pub struct Measurement {
 }
 
 const fn test(package: &'static str, file: &'static str, test: &'static str) -> Run {
-    Run::Test { package, file, test }
+    Run::Test { package, target: TARGET, file, test }
 }
 
 const fn device(package: &'static str, file: &'static str, test: &'static str) -> Run {
@@ -242,7 +250,7 @@ const fn device(package: &'static str, file: &'static str, test: &'static str) -
 }
 
 /// Every measurement, in the order `--all` runs them.
-pub const MEASUREMENTS: [Measurement; 25] = [
+pub const MEASUREMENTS: [Measurement; 26] = [
     Measurement {
         name: "tick-100k",
         what: "Criterion 1: the median step of the 100k scene on one frame worker and on N, S and the projected eight-core tick",
@@ -276,6 +284,17 @@ pub const MEASUREMENTS: [Measurement; 25] = [
         what: "A region of 100,000 cooked rows, with every record an unload writes, let go and taken back sixty times by an anchor on a headless world over the asset store: the unload's diff, the reload's decode and apply, the baseline resident, the overlay whole-component and field-level, the store's steps and lookups, the hash over the loaded regions and each loader's longest call",
         threshold: "none: recorded (milestone 3 plan, section 4; docs/verification.md)",
         run: test("lactose-app", "crates/app/tests/cycle.rs", "cost_of_a_region_cycle"),
+    },
+    Measurement {
+        name: "server-regions",
+        what: "The headless binary's world over `field-500k` with thirty-two scripted players apart, together and apart again for ten minutes, no network and no device: what a resident region costs a server in bytes, rows and a step, the step that takes one in and the step that lets some go for each number that occurs, the step that lets six go, how long a region is waited for, the loads cancelled, and what stands at the end that no region holds",
+        threshold: "milestone 4 plan, decision 5.10: 4 ms at the median for the most regions a step lets go",
+        run: Run::Test {
+            package: "lactose-app",
+            target: "server_regions",
+            file: "crates/app/tests/server_regions.rs",
+            test: "cost_of_a_servers_regions",
+        },
     },
     Measurement {
         name: "bone-bodies",
@@ -1174,6 +1193,8 @@ struct Header {
     load: Load,
     /// Rows beside the standard ones.
     notes: Vec<(String, String)>,
+    /// The machine's directories, cut from every line of the files.
+    cut: Cut,
 }
 
 fn load_text(load: &Load) -> (&'static str, String) {
@@ -1448,36 +1469,96 @@ fn debug_fields(line: &str) -> Option<Vec<(String, String)>> {
     Some(fields)
 }
 
-/// The directories of the machine a result file names by no absolute path: the repository's
-/// root, the SDK's and the home directory.
+/// The directories of the machine a result file names by no path of the machine: the
+/// repository's root, the SDK's, the home directory, and the two a run is given, its output's
+/// and the build's.
+#[derive(Clone, Debug, Default)]
 struct Cut {
     root: PathBuf,
     sdk: Option<PathBuf>,
     home: Option<PathBuf>,
+    /// The output directory and the target directory, absolute, each where it is not the one
+    /// a checkout has. They may be anywhere, so neither is written relative to the repository,
+    /// which would name what stands between.
+    given: Vec<PathBuf>,
 }
 
 impl Cut {
+    /// Of a run in `workspace` that writes its files into `out`, on a machine whose user's
+    /// directory is `home`. No SDK: a measurement that finds one names it.
+    fn new(workspace: &Workspace, out: &Path, home: Option<PathBuf>) -> Self {
+        let root = workspace.root.clone();
+        let usual = [root.join(RESULTS), root.join("target")];
+        let given = [out, &workspace.target_dir].map(|dir| root.join(dir));
+        let given = given.into_iter().filter(|dir| !usual.contains(dir)).collect();
+        Self { root, sdk: None, home, given }
+    }
+
     /// A value that may be a path, as [`cut_path`] writes it.
     fn value(&self, value: &str) -> String {
         cut_path(value, &self.root, self.sdk.as_deref())
     }
 
-    /// `text` with each of the directories in it written as `<sdk>`, relative to the
-    /// repository, or as `~`, in that order: the SDK may be inside either.
+    /// `text` with each of the directories in it written as `<sdk>`, as `.../` and its own
+    /// name for one a run was given, relative to the repository, or as `~`, in that order:
+    /// the SDK may be inside any other, and a given one inside the repository or the home.
     fn text(&self, text: &str) -> String {
-        let mut text = text.to_owned();
-        let named =
-            [(self.sdk.as_deref(), "<sdk>"), (Some(&*self.root), "."), (self.home.as_deref(), "~")];
-        for (dir, name) in named {
-            let Some(dir) = dir.map(|dir| dir.to_string_lossy().into_owned()) else { continue };
-            text = replace_dir(&text, &dir, name);
+        let mut named: Vec<(String, String)> = Vec::new();
+        let mut name = |dir: &Path, name: &str| {
+            named.extend(spellings(dir).into_iter().map(|dir| (dir, name.to_owned())));
+        };
+        if let Some(sdk) = &self.sdk {
+            name(sdk, "<sdk>");
         }
-        text
+        // The inner of two first, where one holds the other.
+        let mut given: Vec<&Path> = self.given.iter().map(|dir| &**dir).collect();
+        given.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+        for dir in given {
+            let Some(own) = dir.file_name() else { continue };
+            let own = format!(".../{}", own.to_string_lossy());
+            name(dir, &own);
+            // As the command names one inside the repository. A name alone says nothing of the
+            // machine, and may be any word of the text.
+            if let Ok(inside) = dir.strip_prefix(&self.root)
+                && inside.components().count() > 1
+            {
+                name(inside, &own);
+            }
+        }
+        name(&self.root, ".");
+        if let Some(home) = &self.home {
+            name(home, "~");
+        }
+        named.iter().fold(text.to_owned(), |text, (dir, name)| replace_dir(&text, dir, name))
     }
 }
 
-/// `text` with the directory `dir` written as `name` wherever it starts a path: not where it
-/// is the end of another path or the start of a longer name, and never for a directory of no
+/// `dir` as a result file may hold it: as the machine writes it and, where that has a
+/// backslash, with slashes and as a JSON string escapes it. macOS has `/tmp`, `/var` and
+/// `/etc` as links into `/private`, so a directory in one of them has two names, of which a
+/// program that resolves its path prints the longer.
+fn spellings(dir: &Path) -> Vec<String> {
+    let linked = ["/tmp", "/var", "/etc"];
+    let twin = match dir.strip_prefix("/private") {
+        Ok(rest) => {
+            Some(Path::new("/").join(rest)).filter(|t| linked.iter().any(|l| t.starts_with(l)))
+        }
+        Err(_) if linked.iter().any(|l| dir.starts_with(l)) => {
+            dir.strip_prefix("/").ok().map(|rest| Path::new("/private").join(rest))
+        }
+        Err(_) => None,
+    };
+    let dir = dir.to_string_lossy().into_owned();
+    if !dir.contains('\\') {
+        let twin = twin.map(|twin| twin.to_string_lossy().into_owned());
+        return std::iter::once(dir).chain(twin).collect();
+    }
+    vec![dir.replace('\\', "\\\\"), dir.replace('\\', "/"), dir]
+}
+
+/// `text` with the directory `dir` written as `name` wherever it starts a path, that of a
+/// `file://` address too: not where it is the end of another path or the start of a longer
+/// name, which a full stop after it does not make it, and never for a directory of no
 /// name, such as `/` or a drive's root, which would cut every path.
 fn replace_dir(text: &str, dir: &str, name: &str) -> String {
     if Path::new(dir).file_name().is_none() {
@@ -1486,10 +1567,11 @@ fn replace_dir(text: &str, dir: &str, name: &str) -> String {
     let in_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
     let (mut cut, mut from) = (String::with_capacity(text.len()), 0);
     for (at, _) in text.match_indices(dir) {
-        let before = text[..at].chars().next_back();
-        let after = text[at + dir.len()..].chars().next();
-        if before.is_some_and(|c| in_name(c) || matches!(c, '/' | '\\'))
-            || after.is_some_and(in_name)
+        let (before, after) = (&text[..at], &text[at + dir.len()..]);
+        let stops = after.strip_prefix('.').is_some_and(|rest| !rest.starts_with(in_name));
+        if (before.ends_with(|c| in_name(c) || matches!(c, '/' | '\\'))
+            && !before.ends_with("file://"))
+            || (after.starts_with(in_name) && !stops)
         {
             continue;
         }
@@ -1980,6 +2062,8 @@ struct Machine {
     default_workers: Option<String>,
     /// [`WORKERS_VAR`], where it is set and not empty.
     workers_override: Option<u32>,
+    /// What every file of the run is cut by.
+    cut: Cut,
 }
 
 /// Runs the selected measurements, each writing its files; one that fails is reported and
@@ -2004,6 +2088,7 @@ pub fn run(workspace: &Workspace, options: &Options) -> Result<Vec<PathBuf>, Str
         topology: None,
         default_workers: None,
         workers_override,
+        cut: Cut::new(workspace, &out, home()),
     };
     eprintln!(
         "measure: {} ({}), machine `{}`, commit {}, {}",
@@ -2075,6 +2160,11 @@ pub fn run(workspace: &Workspace, options: &Options) -> Result<Vec<PathBuf>, Str
     } else {
         Err(format!("{} failed: {}", failed.len(), failed.join(", ")))
     }
+}
+
+/// The home directory of whoever runs it, where the environment names one.
+fn home() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
 }
 
 /// The standard output of `program` given `args`, trimmed, where it ran and succeeded.
@@ -2339,6 +2429,7 @@ fn header(
         ran,
         load,
         notes: Vec::new(),
+        cut: machine.cut.clone(),
     }
 }
 
@@ -2367,12 +2458,12 @@ fn write(
     let stem = header_stem(header);
     let md = out.join(format!("{stem}.md"));
     let json_file = out.join(format!("{stem}.json"));
-    fs::write(&md, markdown(header, figures, output))
+    fs::write(&md, header.cut.text(&markdown(header, figures, output)))
         .map_err(|e| format!("{}: {e}", md.display()))?;
     if figures.is_empty() {
         return Ok(vec![md]);
     }
-    fs::write(&json_file, json(header, figures))
+    fs::write(&json_file, header.cut.text(&json(header, figures)))
         .map_err(|e| format!("{}: {e}", json_file.display()))?;
     Ok(vec![md, json_file])
 }
@@ -2598,7 +2689,7 @@ fn run_test_with(
     if let Some(device) = device {
         held(options.adapter.as_deref(), device.chosen.as_ref())?;
     }
-    let args = nextest_args(m.run, TARGET);
+    let args = nextest_args(m.run, m.run.target());
     build(workspace, &no_run(&args))?;
     let env = short_env(options);
     let mut command = Command::new(&workspace.cargo);
@@ -4060,7 +4151,7 @@ fn run_task_bench(
         if extension == "md" {
             text = format!("{preface}{text}");
         }
-        fs::write(&to, text).map_err(|e| format!("{}: {e}", to.display()))?;
+        fs::write(&to, machine.cut.text(&text)).map_err(|e| format!("{}: {e}", to.display()))?;
         moved.push(to);
     }
     if moved.is_empty() {
@@ -4290,15 +4381,15 @@ fn run_conformance(
     let file = workspace.root.join(vulkan::PIN_FILE);
     let pin = fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     let pin = vulkan::Pin::parse(&pin)?;
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    let home = home();
     let sdk = vulkan::sdk_root(
         host,
         &pin,
         &workspace.target_dir,
         std::env::var_os("VULKAN_SDK"),
-        home.clone(),
+        home.map(PathBuf::into_os_string),
     );
-    let cut = Cut { root: workspace.root.clone(), sdk: sdk.ok(), home: home.map(PathBuf::from) };
+    let cut = Cut { sdk: sdk.ok(), ..machine.cut.clone() };
     let gate = std::env::current_exe().map_err(|e| format!("this binary's path: {e}"))?;
     let (mut written, mut failed) = (Vec::new(), Vec::new());
     for driver in options.drivers() {
@@ -4445,7 +4536,7 @@ mod tests {
     fn a_measured_test_is_never_retried() {
         for run in [PROBE, REPLAYS[0].run()].into_iter().chain(MEASUREMENTS.iter().map(|m| m.run)) {
             if let Some((_, _, test)) = run.ignored_test() {
-                let args = nextest_args(run, TARGET);
+                let args = nextest_args(run, run.target());
                 let at = args.iter().position(|arg| arg == "--retries").unwrap();
                 assert_eq!(args[at + 1], "0", "{test}");
             }
@@ -4475,6 +4566,11 @@ mod tests {
         let at = args.iter().position(|arg| arg == "--test").unwrap();
         assert_eq!(args[at + 1], "memory");
         assert_eq!(args.last().unwrap(), "test(=a)");
+        let run = find("server-regions").unwrap().run;
+        let args = nextest_args(run, run.target());
+        let at = args.iter().position(|arg| arg == "--test").unwrap();
+        assert_eq!(args[at + 1], "server_regions");
+        assert_eq!(args.last().unwrap(), "test(=cost_of_a_servers_regions)");
     }
 
     /// Review r1 of spike-net-file, M1: serde_json's default float parse is not correctly
@@ -4684,6 +4780,7 @@ mod tests {
             file_stem("tick-100k", "apple-m1", "2026-11-15", true),
             "tick-100k-apple-m1-2026-11-15-short"
         );
+        assert!(find("server-regions").unwrap().run.cut_by_short());
     }
 
     /// A measurement run under each driver writes each driver's files apart, named and
@@ -5814,7 +5911,8 @@ mod tests {
         let root = home.join("repository");
         let sdk = home.join("VulkanSDK").join("1.4.363.1").join("macOS");
         let report = gate_report(&gate_text(&root, &sdk)).unwrap();
-        let cut = Cut { root: root.clone(), sdk: Some(sdk), home: Some(home.clone()) };
+        let cut =
+            Cut { root: root.clone(), sdk: Some(sdk), home: Some(home.clone()), ..Cut::default() };
         let header = ConformanceHeader {
             variant: "moltenvk".into(),
             machine: "apple-m1".into(),
@@ -5922,6 +6020,7 @@ mod tests {
             ran: "LACTOSE_MEASURE_SHORT=1 cargo nextest run".into(),
             load: Load::Averages { before: "1.0 2.0 3.0".into(), after: "2.0 2.0 3.0".into() },
             notes: Vec::new(),
+            cut: Cut::default(),
         }
     }
 
@@ -5993,17 +6092,98 @@ mod tests {
     /// directory that begins a sibling's name cut that name in two.
     #[test]
     fn a_directory_is_cut_where_it_starts_a_path_alone() {
-        let cut = Cut { root: PathBuf::from("/r"), sdk: None, home: Some(PathBuf::from("/")) };
+        let cut =
+            Cut { root: PathBuf::from("/r"), home: Some(PathBuf::from("/")), ..Cut::default() };
         assert_eq!(cut.text("expects VkImage in a/b/c"), "expects VkImage in a/b/c");
         let cut = Cut {
             root: PathBuf::from("/h/repo"),
             sdk: Some(PathBuf::from("/h/sdk")),
             home: Some(PathBuf::from("/h")),
+            ..Cut::default()
         };
         assert_eq!(
             cut.text("`/h/repo/target`, `/h/repository`, `/h/sdk/lib`, /h, /x/h/repo, (/h/a)"),
             "`./target`, `~/repository`, `<sdk>/lib`, ~, /x/h/repo, (~/a)"
         );
+        // The end of a sentence, an address, and a name that goes on with a dot.
+        assert_eq!(
+            cut.text("in /h. In /h/repo.\nfile:///h/a, /h.old/a, /h/repo.git, x//h"),
+            "in ~. In ..\nfile://~/a, /h.old/a, ~/repo.git, x//h"
+        );
+        // macOS's two names of a directory, each as a run is given it.
+        for given in ["/tmp/x", "/private/tmp/x"] {
+            let cut = Cut { given: vec![PathBuf::from(given)], ..Cut::default() };
+            assert_eq!(
+                cut.text("/tmp/x/a, /private/tmp/x/a, file:///private/tmp/x/a, /y/tmp/x"),
+                ".../x/a, .../x/a, file://.../x/a, /y/tmp/x"
+            );
+        }
+        let cut = Cut { given: vec![PathBuf::from("/private/other")], ..Cut::default() };
+        assert_eq!(cut.text("/other, /private/other"), "/other, .../other");
+    }
+
+    /// A run's output directory and its build's target directory are cut from every line of
+    /// both files, wherever each is: milestone 3's record had both cut by hand. The places a
+    /// checkout has stay relative to the repository.
+    #[test]
+    fn the_output_and_the_target_directory_are_cut_from_every_line_of_a_file() {
+        let machine = std::env::temp_dir().join(format!("xtask-cut-{}", std::process::id()));
+        let root = machine.join("someone").join("repository");
+        let files = |out: PathBuf, target_dir: PathBuf| {
+            let workspace = Workspace { cargo: "cargo".into(), root: root.clone(), target_dir };
+            let inside = out.strip_prefix(&root).unwrap_or(&out).display().to_string();
+            let target = workspace.target_dir.display().to_string();
+            let mut header = sample_header();
+            header.command = format!("cargo xtask measure tick-100k --out {inside}");
+            header.ran = format!("LACTOSE_GPU_SHADERS={target}/measure/shaders cargo nextest");
+            header.notes = vec![("Environment".to_owned(), format!("`VK_LAYER_PATH={target}`"))];
+            header.cut = Cut::new(&workspace, &out, Some(machine.join("someone")));
+            let figures = [("pack".to_owned(), format!("{target}/tmp/content.pack"))];
+            let output =
+                format!("panicked at {}/a.rs, wrote {}/b.md\n", root.display(), out.display());
+            fs::create_dir_all(&out).unwrap();
+            let written = write(&out, &header, &figures, &output).unwrap();
+            written.iter().map(|file| fs::read_to_string(file).unwrap()).collect::<Vec<_>>()
+        };
+        let named = |text: &str, whole: &[&str], left: &[&str]| {
+            for expected in whole {
+                assert!(text.contains(expected), "{expected} in\n{text}");
+            }
+            for path in left {
+                assert!(!text.contains(path), "{path} in\n{text}");
+            }
+        };
+        let own = std::process::id().to_string();
+
+        // Both outside the repository, one in the other.
+        let elsewhere = machine.join("elsewhere");
+        let cut = files(elsewhere.join("build").join("files"), elsewhere.join("build"));
+        let left = [own.as_str(), "elsewhere", "someone"];
+        named(
+            &cut[0],
+            &[
+                "--out .../files",
+                "LACTOSE_GPU_SHADERS=.../build/measure/shaders",
+                "VK_LAYER_PATH=.../build`",
+                "| `pack` | .../build/tmp/content.pack |",
+                "panicked at ./a.rs, wrote .../files/b.md",
+            ],
+            &left,
+        );
+        named(&cut[1], &[".../build/tmp/content.pack", ".../files"], &left);
+
+        // Both inside it, where the command names the output's relative to it.
+        let trees = root.join(".trees").join("one");
+        let cut = files(root.join("drafts").join("run").join("files"), trees.join("target"));
+        let left = [own.as_str(), "someone", ".trees", "drafts"];
+        named(&cut[0], &["--out .../files", "VK_LAYER_PATH=.../target`", ".../files/b.md"], &left);
+        named(&cut[1], &[".../target/tmp/content.pack", ".../files"], &left);
+
+        // A checkout's own.
+        let cut = files(root.join(RESULTS), root.join("target"));
+        let left = [own.as_str(), "someone", "..."];
+        named(&cut[0], &["VK_LAYER_PATH=./target`", "wrote ./docs/results/b.md"], &left);
+        fs::remove_dir_all(&machine).unwrap();
     }
 
     /// Review r1 of layer-windows, N4: a driver's line it wrote indented failed the case and

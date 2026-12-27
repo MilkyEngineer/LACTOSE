@@ -48,10 +48,10 @@ impl HoldId {
 
 /// What a store charges, has refused and has let go, as one consistent reading.
 ///
-/// Four fields are gauges, which rise and fall with the store's state: `resident_bytes`,
-/// `charged_bytes`, `in_flight_bytes` and `holds`. The two peaks are the highest values
-/// their gauges have had, and the four counts are of the store's whole life; neither ever
-/// falls. The sizes are those of `README.md`, "What a store charges": cooked bytes as a
+/// Five fields are gauges, which rise and fall with the store's state: `resident_bytes`,
+/// `charged_bytes`, `in_flight_bytes`, `holds` and `left_running`. The three peaks are the
+/// highest values their gauges have had, and the five counts are of the store's whole life;
+/// neither ever falls. The sizes are those of `README.md`, "What a store charges": cooked bytes as a
 /// loader is handed them.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct ResidencyStats {
@@ -78,6 +78,15 @@ pub struct ResidencyStats {
     pub cancelled: u64,
     /// Versions unloaded.
     pub unloaded: u64,
+    /// Loads started: each time one took its place in the window, a load that reads again
+    /// from another source counted again.
+    pub started: u64,
+    /// Started loads that are over while the store's work on them is not: cancelled, with a
+    /// task that has not ended. No budget counts one. A gauge, which the end of such a task
+    /// lowers; zero in a store that loads where it is asked and has no task.
+    pub left_running: u64,
+    /// The highest `left_running` so far.
+    pub left_running_peak: u64,
 }
 
 /// The part of a store that decides how long a published version stays: holds, unloading,

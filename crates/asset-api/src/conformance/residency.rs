@@ -781,6 +781,8 @@ fn a_cancelled_load_that_had_started_publishes_nothing<H: ResidencyHarness>(
         let now = stats(harness);
         assert_eq!((now.cancelled, now.holds), (1, 0));
         assert_eq!((now.charged_bytes, now.in_flight_bytes), (0, 0), "given back in the step");
+        let started = u64::from(workers);
+        assert_eq!((now.started, now.left_running), (started, started), "its call is held");
     }
     if workers {
         // The call returns now. The load's task ends by dropping what the call made,
@@ -798,12 +800,15 @@ fn a_cancelled_load_that_had_started_publishes_nothing<H: ResidencyHarness>(
     let now = stats(harness);
     assert_eq!((now.cancelled, now.unloaded, now.resident_bytes), (1, 0, 0));
     assert_eq!((now.charged_bytes, now.in_flight_bytes), (0, 0), "nothing is charged at its end");
+    let peak = u64::from(workers);
+    assert_eq!((now.left_running, now.left_running_peak), (0, peak), "the call returned");
     assert_eq!(gate.alive(), 0);
 
     let again = hold(harness, [A], 0);
     harness.settle();
     let published = harness.catalog().newest(A).ready().map(|handle| handle.version());
     assert_eq!(published, Some(a), "a cancelled load can be asked again");
+    assert_eq!(stats(harness).started, u64::from(workers) + 1, "and starts again");
     assert_eq!(gate.alive(), 1);
     release(harness, again);
 }

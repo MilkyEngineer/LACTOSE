@@ -16,7 +16,7 @@
 //!
 //! N, the frame workers of plan decision 5.1, follows the plan's section 4: the performance
 //! cores the platform reports or, on a part that reports no core types, its physical cores,
-//! at most eight; `LACTOSE_MEASURE_WORKERS` overrides it ([`measured_workers`]).
+//! at most eight; `LACTOSE_MEASURE_WORKERS` overrides it (`measured_workers`).
 
 #![forbid(unsafe_code)]
 #![allow(missing_docs)]
@@ -54,19 +54,10 @@ use lactose_physics_api::{
 use lactose_sim::{Simulation, SimulationBuilder, TickInput, TypeTable};
 use lactose_task::{Executor, Platform, StdPlatform};
 
+use crate::measured::{figure, measured_workers, short};
 use crate::spike::{RunnerSession, protocol_error};
 
 // ---- What every measurement shares ----
-
-/// Whether `cargo xtask measure --short` runs the test: fewer repetitions, the same figures.
-pub(crate) fn short() -> bool {
-    std::env::var_os("LACTOSE_MEASURE_SHORT").is_some()
-}
-
-/// One figure for `cargo xtask measure`, which reads the lines that start `measure: `.
-pub(crate) fn figure(name: &str, value: impl std::fmt::Display) {
-    println!("measure: {name} {value}");
-}
 
 fn micros(span: Duration) -> String {
     format!("{:.1}", span.as_secs_f64() * 1e6)
@@ -79,30 +70,6 @@ fn median(mut spans: Vec<Duration>) -> Duration {
 
 fn executor(workers: Option<u32>) -> Executor {
     start_executor(Workers { frame_workers: workers, ..Workers::default() }).unwrap()
-}
-
-/// The variable that sets N in place of the topology's, as `cargo xtask measure` passes it.
-const WORKERS_VAR: &str = "LACTOSE_MEASURE_WORKERS";
-
-/// N of plan decision 5.1, by the rule of the plan's section 4: the performance cores the
-/// platform reports or, on a part that reports no core types (efficiency zero), its
-/// physical cores, which `CoreTopology::homogeneous` stores as one more than its
-/// `performance`; at most eight. [`WORKERS_VAR`] overrides it, a whole number above zero;
-/// empty, it is unset, as `cargo xtask measure` reads it. `lactose-sim`'s cost test has a copy
-/// of this rule, and the two must match.
-pub(crate) fn measured_workers() -> u32 {
-    if let Some(value) = std::env::var_os(WORKERS_VAR).filter(|value| !value.is_empty()) {
-        let value = value.to_string_lossy();
-        return value
-            .parse::<u32>()
-            .ok()
-            .filter(|&n| n > 0)
-            .unwrap_or_else(|| panic!("{WORKERS_VAR} is `{value}`, not a count above zero"));
-    }
-    let topology = StdPlatform.topology();
-    let cores =
-        if topology.efficiency == 0 { topology.performance + 1 } else { topology.performance };
-    cores.min(8)
 }
 
 /// The worker counts a scene runs on: one, and N when that is more.

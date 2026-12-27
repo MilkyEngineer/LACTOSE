@@ -80,6 +80,16 @@ impl Field {
             .collect();
         Ok(CookedField { assets, handles, meshes })
     }
+
+    /// Every source of the field cooked by `lactose_cook::cook_in_memory`, the scene source
+    /// among them: what a pack of the scene holds, the mesh sources' assets with each region's
+    /// baseline and the region layout, each with the cook's name, ID and version, in the
+    /// cook's order. For a test that streams the scene's regions and may not name the cook.
+    pub fn cook_scene(&self) -> Result<Vec<(Published, CookedAsset)>> {
+        let held: BTreeMap<String, Vec<u8>> =
+            self.sources()?.into_iter().map(|source| (source.path, source.bytes)).collect();
+        cook_in_memory(&held)
+    }
 }
 
 impl CookedField {

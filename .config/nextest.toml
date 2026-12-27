@@ -47,6 +47,13 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 filter = 'test(=io_pool::the_walks_reads_by_pool_and_class)'
 slow-timeout = { period = "60s", terminate-after = 10 }
 
+# `server-regions`' full form (`crates/app/tests/server_regions.rs`) is ten minutes of ticks and
+# the walks beside them, paced by the tick and not by the machine: about fourteen minutes.
+# Twenty-five periods leave the half of that again and more. The short form takes one.
+[[profile.default.overrides]]
+filter = 'test(=cost_of_a_servers_regions)'
+slow-timeout = { period = "60s", terminate-after = 25 }
+
 # The longest test a push runs starts first. nextest starts tests by package, target and name,
 # so in a job of this package alone it would start among the last and end long after them. It
 # took 153 s of the 661 s the package's tests take together in `check (windows-latest, physics)`
