@@ -14,6 +14,7 @@ mod chunks;
 mod claims;
 mod commands;
 mod compile_fail;
+mod cost;
 mod erased;
 mod erased_rows;
 mod events;

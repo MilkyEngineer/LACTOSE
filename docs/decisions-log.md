@@ -5053,6 +5053,29 @@ relayed by an event when it acts on another body** (§6.1, §10, `lactose-ecs`,
   rounds each, at load 17.15 → 11.88 (1 min): T₁ 9.72–9.92 → 10.15–10.61 ms, T₄ 9.71–10.13 →
   3.31–4.16 ms, 7·T₄ − T₁ 58.0–61.2 → 13.1–18.5 ms against the 24 ms that steers. `ordered`
   reductions remain milestone 5 (verification row "`ordered` reductions").
+- Addendum (lane `region-walk`, 27 December 2026): *a region's rows are found by the region
+  column, and no index of them is kept.* `World::entities_in` walked the ordered map of every
+  entity and looked up each one's chunk; an export and an unload each called it, and so did a
+  load's check that its region is empty. All now pass over the chunks' region columns, as
+  `World::region` does, and `entities_in` sorts the keys it finds, so its answers and their
+  order are the map's as before.
+  - *An unload:* in a `Server` world of 144 regions of 347 rows, one with its export went from
+    0.95 to 2.1 ms at the median to 0.27 to 0.39, and a load from 0.81 to 1.5 ms to 0.43 to
+    0.58 (release, Apple M1, four readings of each by turns, 1-minute load averages of 9 to 30).
+    One pass with its sort is 24 to 41 us there. Rules out an index of a region's rows for an
+    unload: it could save two such passes, and every spawn, move, snapshot and rollback would
+    have to keep it.
+  - *A load that succeeds pays a whole pass:* the check before it ends at the first row found,
+    which only a refused load has.
+  - *A save is not mended here.* It exports every region, so it makes a pass a region, regions
+    times rows. Read by the review's probe, one export after another, the passes were 3.2 ms of
+    17 to 35 in the world above, and 47 to 89 ms of 104 to 116 in one of 576 regions and 200,000
+    rows, where the walks alone took 0.97 to 2.5 s. A world that needs it lower groups the rows
+    of all regions in one pass, or keeps the index.
+  - *The sort can cost more than the walk did* where one region holds nearly every row and they
+    lie out of key order in their chunks: 2.5 to 2.7 ms for 100,000 rows against 0.8 to 1.8 at
+    like loads, within an export and unload of about 60. A region that was loaded lies in order.
+  - *No public signature changed.*
 
 **D138. Milestone 0's unshown criteria are exit conditions of milestone 1** (§5.1, §20, §22, `lactose-task`, `docs/results`)
 - Why: milestone 1's lanes began with part of section 22's milestone 0 proof not shown, and no
