@@ -2453,6 +2453,10 @@ mod tests {
     #[component(key = "test::aged", persistent, replicated)]
     struct Aged(#[field(id = 1)] u32);
 
+    /// A second component, so a world has more sets of components.
+    #[component(key = "test::marked", persistent, replicated)]
+    struct Marked(#[field(id = 1)] u32);
+
     /// How many rows the reader saw since it was last asked.
     type Seen = Mutex<u32>;
 
@@ -2473,6 +2477,7 @@ mod tests {
         registry.register::<ClaimedBy>().unwrap();
         registry.register::<PredictedOrigin>().unwrap();
         registry.register::<Aged>().unwrap();
+        registry.register::<Marked>().unwrap();
         Arc::new(registry)
     }
 
@@ -2563,20 +2568,32 @@ mod tests {
         world.create_region(RegionConfig { id, seed: 1, mode: RegionMode::Simulated }).unwrap();
     }
 
+    /// The `n`th `Net` key of a history, one in four of them cooked: scattered, so the order of
+    /// the keys is not that of the rows.
+    fn scattered(n: u64) -> StableKey {
+        StableKey::Net(if n.is_multiple_of(4) {
+            NetId::cooked(n * 7_919)
+        } else {
+            NetId::from_bits(n * 7_919 % 10_007 + 1).unwrap()
+        })
+    }
+
     /// What reads a region's rows answers as the walk of every entity does, in content and in
     /// order, after every step of seeded histories: spawns under `Net` and `Predicted` keys into
     /// several archetypes, binds, components gained and lost, moves, despawns, unloads, rows
     /// permuted and snapshots restored, in chunks of one row, of three and of the derived
-    /// capacity. One region never holds a row and one is never created. An unload logs its
-    /// rows in the walk's order, and a load is refused exactly where the walk finds a row.
+    /// capacity, the chunks of one row more than 64 to an archetype outside Miri. The ids of
+    /// two regions differ in the high half alone. One region never holds a row and one is never
+    /// created. An unload logs its rows in the walk's order, and a load is refused exactly
+    /// where the walk finds a row.
     #[test]
     fn a_regions_rows_are_those_a_walk_of_every_entity_finds() {
         const A: RegionId = RegionId(1);
-        const B: RegionId = RegionId(2);
+        const B: RegionId = RegionId(1 << 32 | 1);
         const EMPTY: RegionId = RegionId(3);
         const UNKNOWN: RegionId = RegionId(4);
         let nothing = Baseline::from_rows(AssetSet::new(), [], []).unwrap();
-        let steps = if cfg!(miri) { 40 } else { 400 };
+        let (steps, first) = if cfg!(miri) { (40, 8) } else { (400, 80) };
         // How often a history met what it is here to meet, so that none passes by not doing it.
         let (mut unloaded, mut restored, mut bound, mut unsorted) = (0, 0, 0, 0);
         for (seed, chunk_rows) in (0..).zip([Some(1), Some(3), None, Some(3)]) {
@@ -2588,8 +2605,14 @@ mod tests {
                 create(&mut world, region);
             }
             let mut rng = LayoutRng::new(0xE6, seed, 0);
-            let mut snapshot = world.snapshot();
             let mut next = 0;
+            if chunk_rows == Some(1) {
+                for region in [A, B].into_iter().cycle().take(first) {
+                    next += 1;
+                    world.spawn(scattered(next), region, (Aged(1),)).unwrap();
+                }
+            }
+            let mut snapshot = world.snapshot();
             for step in 0..steps {
                 let context = format!("seed {seed}, step {step}, chunks of {chunk_rows:?}");
                 let live: Vec<StableKey> = world.storage.entities.keys().copied().collect();
@@ -2597,16 +2620,16 @@ mod tests {
                 let region = if rng.below(2) == 0 { A } else { B };
                 match (rng.below(16), one) {
                     (0..=3, _) => {
-                        // Scattered, so the order of the keys is not that of the rows.
                         next += 1;
-                        let id = NetId::from_bits(next * 7_919 % 10_007 + 1).unwrap();
-                        world.spawn(StableKey::Net(id), region, (Aged(1),)).unwrap();
+                        world.spawn(scattered(next), region, (Aged(1),)).unwrap();
                     }
                     (4..=6, _) => {
                         next += 1;
                         let ordinal = next as u32;
                         let player = PlayerId(1 + ordinal % 2);
-                        let key = PredictionKey { player, input_tick: Tick(3), ordinal };
+                        // Not in the order of the ordinals, which the key compares last.
+                        let input_tick = Tick(ordinal * 3 % 5);
+                        let key = PredictionKey { player, input_tick, ordinal };
                         world.spawn(StableKey::Predicted(key), region, (Aged(2),)).unwrap();
                         if ordinal.is_multiple_of(3) {
                             let id = NetId::from_bits(100_000 + next).unwrap();
@@ -2615,9 +2638,10 @@ mod tests {
                         }
                     }
                     (7, Some(key)) => drop(world.remove::<Aged>(key).unwrap()),
-                    (8, Some(key)) => {
+                    (8, Some(key)) if rng.below(2) == 0 => {
                         world.insert(key, ClaimedBy { player: PlayerId(1) }).unwrap();
                     }
+                    (8, Some(key)) => drop(world.insert(key, Marked(1)).unwrap()),
                     (9..=11, Some(key)) => world.move_to_region(key, region).unwrap(),
                     (12, Some(key)) => world.despawn(key).unwrap(),
                     (13, _) if rng.below(4) == 0 => {

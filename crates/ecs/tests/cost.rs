@@ -9,14 +9,15 @@ use crate::common::*;
 
 use lactose_asset_api::AssetSet;
 use lactose_bundle::{Baseline, BaselineRow, ComponentData};
-use lactose_core::NetId;
+use lactose_core::{NetId, StableKey};
 use lactose_ecs::{
     LayoutConfig, RegionConfig, RegionId, RegionMode, World, WorldBuilder, WorldKind,
 };
 use lactose_reflect::{Reflect, Registry};
 
-/// A cooked `NetId` as the cook makes one: a hash (the finaliser of splitmix64), so that the
-/// ascending order of a region's keys is not the order of its rows.
+/// A cooked `NetId` as the cook makes one: a hash (the finaliser of splitmix64). A load spawns
+/// a document's rows in ascending key order, so a region that was loaded lies in key order in
+/// its chunks, whatever the hashes; [`spawn`] makes one that does not.
 fn cooked(row: u64) -> NetId {
     let mut hash = row.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     hash = (hash ^ (hash >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -47,11 +48,24 @@ fn load(world: &mut World, region: u64, baseline: &Baseline) {
     world.load_region(id, baseline, None).unwrap();
 }
 
+/// The same region as [`load`] makes, its rows spawned in the order of their numbers, which is
+/// scattered against the order of their keys.
+fn spawn(world: &mut World, region: u64, rows: u64) {
+    let id = RegionId(region);
+    world.create_region(RegionConfig { id, seed: region, mode: RegionMode::Simulated }).unwrap();
+    for number in region * rows..(region + 1) * rows {
+        let key = StableKey::Net(cooked(number));
+        let row = (pos(1, 2), vel(3, 4), Health(5), Counter(number));
+        world.spawn(key, id, row).unwrap();
+    }
+}
+
 /// One region's unload with its export, and its load again, in a `Server` world of 1, of 35
 /// and of 144 regions of 347 rows and in one of a single region of 100,000 rows; and the
 /// list of the region's entities alone, which the export and the unload each make once. The
-/// regions leave in turn, and the structural log is trimmed before each, as the server's
-/// consumers trim it. Run with `cargo nextest run -p lactose-ecs --run-ignored only
+/// largest two are measured again with rows scattered in their chunks, where the list's sort
+/// has work to do. The regions leave in turn, and the structural log is trimmed before each,
+/// as the server's consumers trim it. Run with `cargo nextest run -p lactose-ecs --run-ignored only
 /// --cargo-profile release --no-capture -E 'test(cost_)'`.
 #[test]
 #[ignore = "a measurement, run by hand: timings are reported, not asserted"]
@@ -60,9 +74,14 @@ fn cost_of_a_region_leaving_and_entering() {
     use std::time::Instant;
 
     let registry = registry();
-    for (regions, rows, rounds) in
-        [(1, 347, 144), (35, 347, 144), (144, 347, 144), (1, 100_000, 48)]
-    {
+    for (regions, rows, rounds, scattered) in [
+        (1, 347, 144, false),
+        (35, 347, 144, false),
+        (144, 347, 144, false),
+        (144, 347, 144, true),
+        (1, 100_000, 48, false),
+        (1, 100_000, 48, true),
+    ] {
         let baselines: Vec<Baseline> =
             (0..regions).map(|region| baseline(&registry, region, rows)).collect();
         let mut world = WorldBuilder::new(WorldKind::Server, registry.clone())
@@ -70,7 +89,11 @@ fn cost_of_a_region_leaving_and_entering() {
             .build()
             .unwrap();
         for (region, baseline) in (0..).zip(&baselines) {
-            load(&mut world, region, baseline);
+            if scattered {
+                spawn(&mut world, region, rows);
+            } else {
+                load(&mut world, region, baseline);
+            }
         }
         let mut times = ["list", "export", "unload", "export and unload", "load"]
             .map(|name| (name, Vec::with_capacity(rounds)));
@@ -94,8 +117,13 @@ fn cost_of_a_region_leaving_and_entering() {
             for ((_, times), time) in times.iter_mut().zip(round) {
                 times.push(time);
             }
+            if scattered {
+                world.unload_region(id).unwrap();
+                spawn(&mut world, region, rows);
+            }
         }
-        println!("{regions} region(s) of {rows} rows, {rounds} rounds:");
+        let order = if scattered { "scattered" } else { "as loaded" };
+        println!("{regions} region(s) of {rows} rows {order}, {rounds} rounds:");
         for (name, times) in &mut times {
             times.sort_unstable();
             println!(
