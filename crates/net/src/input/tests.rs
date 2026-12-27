@@ -1,6 +1,7 @@
 //! The two ends of input as plain values: directed cases, then random scripts against a
 //! model, whose seed a failure prints.
 
+mod queue;
 mod sender;
 
 use lactose_input::{Actions, PlayerInput};
