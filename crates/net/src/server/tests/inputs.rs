@@ -167,6 +167,7 @@ fn each_mailbox_counts_input_datagrams_alone() {
 /// for any tick.
 #[test]
 fn no_client_moves_anothers_inputs() {
+    let ticks = if cfg!(miri) { 12 } else { 200_u32 };
     let script = |seed: Option<u64>| {
         let mut end = End::new();
         end.inputs(1);
@@ -174,7 +175,7 @@ fn no_client_moves_anothers_inputs() {
         let (mut forger, _) = end.admit(2, 2);
         let mut draws = Draws::new(seed.unwrap_or(0));
         let mut given = Vec::new();
-        for tick in 2..200_u32 {
+        for tick in 2..ticks {
             let newest = tick + 3;
             if !tick.is_multiple_of(5) {
                 honest.input(newest, (0..4).map(|back| facing((newest - back) as u16)).collect());
@@ -192,7 +193,7 @@ fn no_client_moves_anothers_inputs() {
         given
     };
     let alone = script(None);
-    assert!(alone.iter().flatten().count() > 190);
+    assert!(alone.iter().all(Option::is_some));
     for seed in 0..if cfg!(miri) { 1 } else { 8 } {
         assert_eq!(script(Some(seed)), alone, "seed {seed}");
     }

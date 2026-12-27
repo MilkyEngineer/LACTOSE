@@ -1124,7 +1124,8 @@ is proved here. The panic and the wait need no repeat.
 
 The nightly Miri job runs the crate under four seeds, its unit tests in one entry and its
 integration tests in another. It leaves out each test that opens a socket,
-`tests/hostile.rs`, whose allocator Miri runs only with Tree Borrows, and the bound on the
+`tests/hostile.rs`, whose allocator Miri runs only with Tree Borrows, the runs of the clock
+script, which are arithmetic on one thread, and the bound on the
 ended connections remembered, which takes a thousand dials; more are shorter there. Miri is
 what sees the ordering of the thread's flag: natively no test does. The server end's tests
 run there with the thread's, but for the two that answer a request for documents: that is

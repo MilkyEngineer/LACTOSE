@@ -17,8 +17,7 @@ use script::{Reading, STALL, Stalled, Trace, run};
 
 /// The spike's own seeds, then `n` for both.
 fn seeds() -> impl Iterator<Item = (u64, u64)> {
-    let most = if cfg!(miri) { 0 } else { 24 };
-    std::iter::once((0x0011_4C1D, 0x00C1_0C4D)).chain((1..=most).map(|seed| (seed, seed)))
+    std::iter::once((0x0011_4C1D, 0x00C1_0C4D)).chain((1..=24).map(|seed| (seed, seed)))
 }
 
 /// The frames of a run whose reading, and the second before it, the stall has no part in.
@@ -31,6 +30,7 @@ fn outside(trace: &Trace) -> impl Iterator<Item = &Reading> {
 /// the stall, whose last substitute falls within sixty frames of its end and which costs one
 /// resync, whether the whole client stood still or its frame loop alone.
 #[test]
+#[cfg_attr(miri, ignore = "fifteen hundred frames of arithmetic, on one thread")]
 fn the_stall_alone_costs_input_and_one_resync() {
     for (link, clock) in seeds() {
         for stalled in [Stalled::Client, Stalled::FrameLoop] {
@@ -48,6 +48,7 @@ fn the_stall_alone_costs_input_and_one_resync() {
 
 /// D204: the received time follows the mean transit, over the same runs.
 #[test]
+#[cfg_attr(miri, ignore = "fifteen hundred frames of arithmetic, on one thread")]
 fn the_received_time_is_now_less_the_mean_transit() {
     let mut worst: (f64, u32) = (0.0, 0);
     let mut least = f64::INFINITY;
@@ -94,6 +95,7 @@ fn the_received_time_is_now_less_the_mean_transit() {
 
 /// Row 97 of `docs/verification.md`: what eight samples a datagram cost the client upstream.
 #[test]
+#[cfg_attr(miri, ignore = "fifteen hundred frames of arithmetic, on one thread")]
 fn eight_samples_a_datagram_cost_ten_kilobytes_a_second() {
     let trace = run(0x0011_4C1D, 0x00C1_0C4D, Stalled::Client);
     let (bytes, most) = (trace.sent.iter().sum::<usize>(), trace.sent.iter().max());
@@ -111,6 +113,7 @@ fn eight_samples_a_datagram_cost_ten_kilobytes_a_second() {
 
 /// A run is a function of its seeds: not of the instant it begins at, nor of another run.
 #[test]
+#[cfg_attr(miri, ignore = "fifteen hundred frames of arithmetic, on one thread")]
 fn a_script_run_twice_reads_the_same() {
     let trace = run(7, 7, Stalled::Client);
     assert_eq!(trace, run(7, 7, Stalled::Client));

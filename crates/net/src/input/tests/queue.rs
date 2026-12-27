@@ -158,7 +158,7 @@ fn forged_script(seed: u64) -> Vec<Option<TakenInput>> {
     let mut began = None;
     let mut after_substitute = false;
     let mut given = Vec::new();
-    for step in 0..2_000 {
+    for step in 0..if cfg!(miri) { 200 } else { 2_000 } {
         for _ in 0..draws.below(5) {
             let tick = match draws.below(4) {
                 0 => draws.word() as u32,

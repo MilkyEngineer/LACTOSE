@@ -117,8 +117,9 @@ fn the_last_sixty_four_datagrams_are_remembered_over_the_wrap() {
     let start = Instant::now();
     let mut sender = InputSender::new();
     sender.push(Tick(1), PlayerInput::IDLE);
-    let mut newest = PacketSequence::default();
-    for _ in 0..(1 << 16) + 70 {
+    sender.next = PacketSequence(u16::MAX - 69);
+    let mut newest = sender.next;
+    for _ in 0..140 {
         newest = sender.datagram(start, None, &mut Vec::new()).expect("a sample was pushed");
     }
     assert_eq!(newest, PacketSequence(69));
