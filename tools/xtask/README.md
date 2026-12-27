@@ -614,8 +614,8 @@ whose build is done. CI never uses `heavy`: its runners are single-tenant.
 `cargo xtask measure (--all | <name>…) [--short] [--no-device] [--backend metal | [--driver
 <name>] [--adapter <name>]] [--part <name>] [--out <dir>]` runs the measurements the
 milestone criteria rest on and writes each one's result files to `docs/results` (or
-`<dir>`, which must be inside the repository; an absolute one is written relative to its
-root in the files), with the header of `docs/plans/milestone-1.md`, section 4. The names, what each
+`<dir>`, which must be inside the repository), every line of them cut of the machine's paths
+(`docs/results/README.md`), with the header of `docs/plans/milestone-1.md`, section 4. The names, what each
 runs and where each threshold is stated are in `docs/results/README.md`; `--all` runs every
 one in that order and, when one fails, still runs the rest and exits 2 at the end. It runs
 `cargo nextest run`, `cargo bench` and `cargo run`, all `--locked`, and their output goes to
