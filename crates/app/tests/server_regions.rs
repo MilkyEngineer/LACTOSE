@@ -150,6 +150,15 @@ struct Form {
     pace: Pace,
 }
 
+impl Form {
+    /// The paces a step is read at, each with what it adds to a figure's name: the run's own,
+    /// and one that keeps the core turning.
+    fn paces(self) -> [(&'static str, Pace); 2] {
+        let busy = if self.pace == Pace::Ticks { Pace::BusyTicks } else { self.pace };
+        [("", self.pace), (".on_a_busy_core", busy)]
+    }
+}
+
 /// The record's form.
 const WHOLE: Form = Form { ticks: TICKS, idle: 120, rounds: 20, alone: 20, pace: Pace::Ticks };
 /// `--short`'s: the same routes in half a minute.
@@ -163,15 +172,30 @@ fn on_a_frame_worker<T: Send + 'static>(
     executor.block_on(executor.spawn(WorkerClass::FrameCritical, body)).unwrap()
 }
 
+/// What the routes' steps read, with room for all of them before the server is built, so
+/// that no byte the measurement keeps is counted as the server's.
+struct Log {
+    steps: Vec<(Part, Step)>,
+    /// The loads the store had started and cancelled after each.
+    loads: Vec<(u64, u64)>,
+}
+
+impl Log {
+    fn with_room(ticks: u32) -> Self {
+        let ticks = ticks as usize;
+        Self { steps: Vec::with_capacity(ticks), loads: Vec::with_capacity(ticks) }
+    }
+}
+
 /// The ten minutes, and what stands before and after them. Prints every figure but decision
 /// 5.10's, and returns the session's refusals, which it leaves to its caller.
-async fn walked(mut session: Session, form: Form) -> Vec<StreamRefusal> {
+async fn walked(mut session: Session, form: Form, mut log: Log) -> Vec<StreamRefusal> {
     let routes = Routes::new(SEED, form.ticks);
     let whole = session.atlas.len();
     let players = || 0..PLAYERS;
 
     // Nobody in it: what the server is without a region.
-    session.idle(form.idle).await;
+    quiet_steps(&mut session, "no_region", form).await;
     let bare = session.over_floor();
     bytes("no_region", bare);
 
@@ -183,12 +207,11 @@ async fn walked(mut session: Session, form: Form) -> Vec<StreamRefusal> {
     figure("opening.steps_to_rest", opening.len());
     figure("opening.regions_wanted_most", joined.wanted_most);
     waits("opening", &joined.waits);
-    let entering: Vec<_> = opening.iter().filter(|step| step.entered > 0).copied().collect();
-    steps("opening.step_with_one_region_in", &entering);
+    entering("opening", &opening);
 
     // What the regions of a full grid hold, and each step over them.
     let rows = session.move_every_row();
-    session.idle(form.idle).await;
+    quiet_steps(&mut session, "resident", form).await;
     let full = session.over_floor();
     figure("resident.regions", whole);
     figure("resident.rows", rows);
@@ -204,14 +227,12 @@ async fn walked(mut session: Session, form: Form) -> Vec<StreamRefusal> {
 
     // The routes.
     let before = (session.store(), session.server().stream());
-    let mut walked: Vec<(Part, Step)> = Vec::new();
-    let mut loads = Vec::new();
     for tick in 0..routes.ticks() {
         let cells: Vec<_> = players().map(|player| routes.place(player, tick).cell()).collect();
         session.walk(&cells);
-        walked.push((routes.part(tick), session.step(TickInput::default()).await));
+        log.steps.push((routes.part(tick), session.step(TickInput::default()).await));
         let stats = session.store();
-        loads.push((stats.started, stats.cancelled));
+        log.loads.push((stats.started, stats.cancelled));
     }
     let after = (session.store(), session.server().stream());
     let tally = session.tally.take();
@@ -225,34 +246,7 @@ async fn walked(mut session: Session, form: Form) -> Vec<StreamRefusal> {
     let again = session.over_floor();
     session.tally.take();
 
-    let all: Vec<_> = walked.iter().map(|&(_, step)| step).collect();
-    figure("routes.ticks", form.ticks);
-    figure("routes.players", PLAYERS);
-    for part in Part::ALL {
-        let of: Vec<_> = walked.iter().filter(|(p, _)| *p == part).map(|&(_, step)| step).collect();
-        let name = format!("routes.{}", part.name());
-        let loaded = || of.iter().map(|step| step.loaded);
-        figure(&format!("{name}.regions_least"), loaded().min().unwrap_or(0));
-        figure(&format!("{name}.regions_most"), loaded().max().unwrap_or(0));
-        figure(&format!("{name}.regions_in"), of.iter().map(|step| step.entered).sum::<usize>());
-        figure(&format!("{name}.regions_out"), of.iter().map(|step| step.left).sum::<usize>());
-        steps(&format!("{name}.step"), &of);
-    }
-    steps("routes.quiet_step", &all.iter().filter(quiet).copied().collect::<Vec<_>>());
-    let only_in: Vec<_> = all.iter().filter(|s| s.entered > 0 && s.left == 0).copied().collect();
-    steps("routes.step_with_one_region_in", &only_in);
-    let both: Vec<_> = all.iter().filter(|s| s.entered > 0 && s.left > 0).copied().collect();
-    steps("routes.step_with_one_in_and_some_out", &both);
-    let mut out: BTreeMap<usize, Vec<Step>> = BTreeMap::new();
-    for step in all.iter().filter(|s| s.left > 0) {
-        out.entry(step.left).or_default().push(*step);
-    }
-    for (left, of) in &out {
-        steps(&format!("routes.step_with_{left}_out"), of);
-    }
-    figure("routes.most_out_in_a_step", out.keys().last().copied().unwrap_or(0));
-    share(&all);
-
+    routes_steps(&log.steps, form.ticks);
     figure("routes.regions_loaded_or_wanted_most", tally.loaded_or_wanted_most);
     figure("routes.regions_wanted_most", tally.wanted_most);
     figure("routes.resident_peak", after.1.resident_peak);
@@ -270,7 +264,7 @@ async fn walked(mut session: Session, form: Form) -> Vec<StreamRefusal> {
     figure("loads.started_a_second", format!("{:.2}", started as f64 / seconds));
     figure("loads.cancelled_a_second", format!("{:.2}", cancelled as f64 / seconds));
     let second = |of: fn(&(u64, u64)) -> u64| {
-        loads.windows(61).map(|w| of(&w[60]) - of(&w[0])).max().unwrap_or(0)
+        log.loads.windows(61).map(|w| of(&w[60]) - of(&w[0])).max().unwrap_or(0)
     };
     figure("loads.started_most_in_a_second", second(|load| load.0));
     figure("loads.cancelled_most_in_a_second", second(|load| load.1));
@@ -289,46 +283,50 @@ async fn walked(mut session: Session, form: Form) -> Vec<StreamRefusal> {
         }
     }
 
-    // One player leaves at a time.
-    for player in players() {
-        let loaded = session.loaded().len();
-        let left = session.settle(Session::leaves(std::iter::once(player))).await;
-        let out: usize = left.iter().map(|step| step.left).sum();
-        if out > 0 {
-            let most = left.iter().max_by_key(|step| step.left).expect("a step");
-            figure(&format!("leaving.player_{player}.regions_before"), loaded);
-            figure(&format!("leaving.player_{player}.most_out_in_a_step"), most.left);
-            figure(&format!("leaving.player_{player}.step_us"), micros(most.took));
+    // One player leaves at a time, and then every player at once, as from a server that loses
+    // its network.
+    for (suffix, pace) in form.paces() {
+        session.pace = pace;
+        if session.loaded().is_empty() {
+            let joined = session.settle(session.joins(players().map(home))).await;
+            entering(&format!("opening{suffix}"), &joined);
         }
+        let mut leaving = Vec::new();
+        for player in players() {
+            leaving.extend(session.settle(Session::leaves(std::iter::once(player))).await);
+        }
+        by_count_out(&format!("leaving{suffix}"), &leaving);
+        assert_eq!(session.loaded().len(), 0, "nobody is left to hold a region");
+        if suffix.is_empty() {
+            session.idle(form.idle).await;
+            bytes("everyone_gone", session.over_floor());
+            figure("everyone_gone.store_bytes", session.store().resident_bytes);
+            let (regions, kept) = session.kept();
+            figure("everyone_gone.regions_kept_as_records", regions);
+            figure("everyone_gone.records_bytes", kept);
+        }
+        session.settle(session.joins(players().map(home))).await;
+        by_count_out(
+            &format!("everyone_at_once{suffix}"),
+            &session.settle(Session::leaves(players())).await,
+        );
     }
-    session.idle(form.idle).await;
-    assert_eq!(session.loaded().len(), 0, "nobody is left to hold a region");
-    let empty = session.over_floor();
-    bytes("everyone_gone", empty);
-    figure("everyone_gone.store_bytes", session.store().resident_bytes);
-    let (regions, kept) = session.kept();
-    figure("everyone_gone.regions_kept_as_records", regions);
-    figure("everyone_gone.records_bytes", kept);
-
-    // Every player at once: a server that loses its network.
-    let home = |player| (player, routes.place(player, 0).cell());
-    session.settle(session.joins(players().map(home))).await;
-    let left = session.settle(Session::leaves(players())).await;
-    let most = left.iter().max_by_key(|step| step.left).expect("a step");
-    figure("everyone_at_once.most_out_in_a_step", most.left);
-    figure("everyone_at_once.step_us", micros(most.took));
 
     // One player alone, who joins and leaves: the whole ring in one step.
-    let mut ring = Vec::new();
-    for _ in 0..form.alone {
-        let centre = RegionCell { x: 0, y: 0 };
-        session.settle(session.joins(std::iter::once((0, centre)))).await;
-        session.idle(form.idle.div_ceil(10)).await;
-        let left = session.settle(Session::leaves(std::iter::once(0))).await;
-        ring.extend(left.into_iter().filter(|step| step.left > 0));
+    for (suffix, pace) in form.paces() {
+        session.pace = pace;
+        let mut ring = Vec::new();
+        for _ in 0..form.alone {
+            let centre = RegionCell { x: 0, y: 0 };
+            session.settle(session.joins(std::iter::once((0, centre)))).await;
+            session.idle(form.idle.div_ceil(10)).await;
+            ring.extend(session.settle(Session::leaves(std::iter::once(0))).await);
+        }
+        ring.retain(|step| step.left > 0);
+        assert!(ring.iter().all(|step| step.left == 25), "{ring:?}");
+        by_count_out(&format!("one_player_leaves{suffix}"), &ring);
     }
-    assert!(ring.iter().all(|step| step.left == 25), "{ring:?}");
-    steps("one_player_leaves.step_with_25_out", &ring);
+    session.pace = form.pace;
     session.idle(form.idle).await;
     bytes("everyone_gone_again", session.over_floor());
 
@@ -340,6 +338,56 @@ async fn walked(mut session: Session, form: Form) -> Vec<StreamRefusal> {
     let refusals = std::mem::take(&mut session.refusals);
     session.shutdown();
     refusals
+}
+
+/// Prints the steps with nothing asked over the regions loaded, at each pace.
+async fn quiet_steps(session: &mut Session, name: &str, form: Form) {
+    for (suffix, pace) in form.paces() {
+        session.pace = pace;
+        steps(&format!("{name}{suffix}.quiet_step"), &session.idle(form.idle).await);
+    }
+    session.pace = form.pace;
+}
+
+/// Prints those of `of` that took a region in and let none go.
+fn entering(name: &str, of: &[Step]) {
+    let only: Vec<_> = of.iter().filter(|s| s.entered > 0 && s.left == 0).copied().collect();
+    steps(&format!("{name}.step_with_one_region_in"), &only);
+}
+
+/// Prints those of `of` that let regions go, by how many they let go.
+fn by_count_out(name: &str, of: &[Step]) {
+    let mut out: BTreeMap<usize, Vec<Step>> = BTreeMap::new();
+    for step in of.iter().filter(|step| step.left > 0) {
+        out.entry(step.left).or_default().push(*step);
+    }
+    for (left, of) in &out {
+        steps(&format!("{name}.step_with_{left}_out"), of);
+    }
+    figure(&format!("{name}.most_out_in_a_step"), out.keys().last().copied().unwrap_or(0));
+}
+
+/// Prints the routes' steps, by the part of the script and by what each did.
+fn routes_steps(walked: &[(Part, Step)], ticks: u32) {
+    let all: Vec<_> = walked.iter().map(|&(_, step)| step).collect();
+    figure("routes.ticks", ticks);
+    figure("routes.players", PLAYERS);
+    for part in Part::ALL {
+        let of: Vec<_> = walked.iter().filter(|(p, _)| *p == part).map(|&(_, step)| step).collect();
+        let name = format!("routes.{}", part.name());
+        let loaded = || of.iter().map(|step| step.loaded);
+        figure(&format!("{name}.regions_least"), loaded().min().unwrap_or(0));
+        figure(&format!("{name}.regions_most"), loaded().max().unwrap_or(0));
+        figure(&format!("{name}.regions_in"), of.iter().map(|step| step.entered).sum::<usize>());
+        figure(&format!("{name}.regions_out"), of.iter().map(|step| step.left).sum::<usize>());
+        steps(&format!("{name}.step"), &of);
+    }
+    steps("routes.quiet_step", &all.iter().filter(quiet).copied().collect::<Vec<_>>());
+    entering("routes", &all);
+    let both: Vec<_> = all.iter().filter(|s| s.entered > 0 && s.left > 0).copied().collect();
+    steps("routes.step_with_one_in_and_some_out", &both);
+    by_count_out("routes", &all);
+    share(&all);
 }
 
 /// Prints how long regions waited, in ticks.
@@ -386,11 +434,11 @@ async fn six_let_go(mut session: Session, form: Form) -> Vec<StreamRefusal> {
     const LEGS: [((i32, i32), usize); 4] = [((0, 1), 0), ((2, 1), 6), ((2, 0), 0), ((0, 0), 6)];
     let centre = RegionCell { x: 0, y: 0 };
     session.settle(session.joins(std::iter::once((0, centre)))).await;
-    let busy = if form.pace == Pace::Ticks { Pace::BusyTicks } else { form.pace };
+    let [(_, pace), (suffix, busy)] = form.paces();
     let parts = [
-        ("six_let_go.as_cooked", false, form.pace),
-        ("six_let_go", true, form.pace),
-        ("six_let_go.on_a_busy_core", true, busy),
+        ("six_let_go.as_cooked".to_owned(), false, pace),
+        ("six_let_go".to_owned(), true, pace),
+        (format!("six_let_go{suffix}"), true, busy),
     ];
     for (name, changed, pace) in parts {
         session.pace = pace;
@@ -451,7 +499,8 @@ fn run(
     while mounted.store.stats().holds > 0 {
         std::thread::sleep(Duration::from_millis(1));
     }
-    refusals.extend(on_a_frame_worker(&executor, walked(server(&mounted), form)));
+    let log = Log::with_room(form.ticks);
+    refusals.extend(on_a_frame_worker(&executor, walked(server(&mounted), form, log)));
     drop(mounted);
     executor.shutdown();
     refusals

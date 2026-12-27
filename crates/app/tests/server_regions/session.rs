@@ -371,7 +371,11 @@ impl Session {
             .kept()
             .values()
             .map(|kept| match kept {
-                StoredRegion::Records { records, assets } => ((**records).clone(), assets.clone()),
+                StoredRegion::Records { records, assets } => {
+                    // The records share their overlay, which is most of them.
+                    let overlay = records.overlay.as_deref().cloned();
+                    ((**records).clone(), overlay, assets.clone())
+                }
                 StoredRegion::Section(_) => panic!("the server started fresh"),
             })
             .collect();
