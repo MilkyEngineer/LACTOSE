@@ -132,11 +132,13 @@ impl InputSender {
         Some(now.saturating_duration_since(sent.at).saturating_sub(held))
     }
 
-    /// The margin of a state datagram, if it tells of the client's ticks as they run now:
-    /// `None` until one has acknowledged an input datagram sent since they last jumped, and
-    /// of that one. What the server took before a jump says nothing of the clock after it,
-    /// and would have the estimator snap twice for one drift.
-    pub(crate) fn margin(&mut self, acks: Option<AckField>, margin: i8) -> Option<i8> {
+    /// The margin of a state datagram, if it tells of the client's ticks as they run now,
+    /// which is what [`ClockSample::margin`](crate::clock::ClockSample::margin) takes:
+    /// `None` until one has acknowledged an input datagram sent since they began or last
+    /// jumped, and of that one. What the server took before a jump says nothing of the clock
+    /// after it, and would have the estimator snap twice for one drift.
+    #[must_use]
+    pub fn margin(&mut self, acks: Option<AckField>, margin: i8) -> Option<i8> {
         let Some(awaited) = self.awaited else { return Some(margin) };
         if acks.is_some_and(|acks| !awaited.after(acks.latest)) {
             self.awaited = None;

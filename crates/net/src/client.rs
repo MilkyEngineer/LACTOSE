@@ -11,20 +11,38 @@
 //! Nothing of an end is global to a process: two ends share nothing, and an end reads no
 //! clock and no source of randomness but its transport's.
 
+mod steering;
+
+use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Instant;
 
 use lactose_core::{Result, Tick};
 use lactose_input::PlayerInput;
 use lactose_net_api::StagedFrame;
+use lactose_net_host::interpolation::PresentationTime;
 use lactose_net_host::message::{ClientReady, JoinAccepted, ResyncRequest};
 use lactose_net_host::transport::Transport;
 use lactose_net_host::{ClockEstimate, InterpolationReader};
 
 use crate::Ended;
 use crate::clock::ClockConfig;
+use crate::mailbox::Mailbox;
 use crate::receive::ReceiverCounters;
 use crate::wire::WireSchema;
+use steering::ClockSlot;
+
+/// What the two halves share of input and the clock.
+struct Shared {
+    to_network: Mailbox<ToNetwork>,
+    clock: ClockSlot,
+}
+
+/// What the session half hands the network half.
+enum ToNetwork {
+    /// For [`Steering::sample`](steering::Steering::sample).
+    Sample { tick: Tick, sample: PlayerInput },
+}
 
 /// How many staged frames may wait for [`ClientSession::poll`] before the network half
 /// stops keeping them: two seconds of frames at sixty a second. A frame loop that does
@@ -59,7 +77,8 @@ pub struct ClientConfig {
     pub slots: u32,
     /// The clock estimator's.
     pub clock: ClockConfig,
-    /// How many input datagrams a second leave at most, twenty to sixty.
+    /// How many input datagrams leave for each second of ticks the prediction world steps,
+    /// twenty to sixty.
     pub packets_per_second: u16,
 }
 
@@ -151,7 +170,9 @@ impl<T: Transport> ClientNetwork<T> {
 
 /// The session half of a client end.
 pub struct ClientSession {
-    _private: (),
+    shared: Arc<Shared>,
+    /// The estimator's count of snaps as of the last estimate given.
+    snaps: Cell<u32>,
 }
 
 impl ClientSession {
@@ -163,17 +184,35 @@ impl ClientSession {
     }
 
     /// The clock estimate at `now`, from the observations the network half had made by
-    /// its last pass; `None` before the first state datagram.
+    /// its last pass; `None` before the first state datagram. Its `snap` is set once for
+    /// each time the estimator decided one, however often this is called and however many
+    /// observations lie between two calls, so a caller moves its clock at each estimate
+    /// that says so.
     #[must_use]
     pub fn clock(&self, now: Instant) -> Option<ClockEstimate> {
-        todo!()
+        let estimator = self.shared.clock.read()?;
+        let estimate = estimator.estimate(now)?;
+        let snaps = estimator.snaps();
+        Some(ClockEstimate { snap: self.snaps.replace(snaps) != snaps, ..estimate })
     }
 
-    /// The client's own sample for `tick`, once a tick, ascending: the value its
-    /// prediction world simulates. Kept nowhere once the end is
+    /// The server time of the state a datagram arriving at `now` would carry, from the
+    /// same clone of the estimator as [`clock`](Self::clock)
+    /// ([`ClockEstimator::received_time`](crate::clock::ClockEstimator::received_time));
+    /// `None` before the first state datagram. A frame samples the interpolation buffer
+    /// at this less its sampling delay, six ticks by default (D204), and never at the
+    /// newest staged tick less a constant, which stalls at a loss.
+    #[must_use]
+    pub fn received_time(&self, now: Instant) -> Option<PresentationTime> {
+        self.shared.clock.read()?.received_time(now)
+    }
+
+    /// The client's own sample for `tick`, once a tick, ascending but where a resync moved
+    /// the prediction world: the value that world simulates, for every tick it steps, one
+    /// it steps again after its clock went back among them. Kept nowhere once the end is
     /// [`closed`](Self::closed), so a frame loop that goes on calling it grows nothing.
     pub fn input(&mut self, tick: Tick, sample: PlayerInput) {
-        todo!()
+        self.shared.to_network.push(ToNetwork::Sample { tick, sample });
     }
 
     /// The client has loaded a region in both of its worlds, from the document stamped
@@ -214,3 +253,6 @@ impl ClientSession {
         todo!()
     }
 }
+
+#[cfg(test)]
+mod tests;
