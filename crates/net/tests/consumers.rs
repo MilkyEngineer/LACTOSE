@@ -18,7 +18,9 @@ use lactose_ecs::RegionId;
 use lactose_input::PlayerInput;
 use lactose_net::Ended;
 use lactose_net::channel::{ChannelReceiver, ChannelSender, Direction};
-use lactose_net::client::{ClientConfig, ClientEvent, ClientNetwork, ClientSession, client};
+use lactose_net::client::{
+    ClientConfig, ClientEvent, ClientNetwork, ClientSession, ClockReading, client,
+};
 use lactose_net::clock::{ClockConfig, ClockEstimator, ClockSample};
 use lactose_net::input::{InputQueue, InputSender};
 use lactose_net::pack::{
@@ -504,8 +506,9 @@ fn client_worlds_frame(
         session.resync(request);
     }
     session.input(tick, sample);
-    let _estimate: Option<ClockEstimate> = session.clock(now);
-    let _received: Option<PresentationTime> = session.received_time(now);
+    let clock: Option<ClockReading> = session.clock(now);
+    let _paced: Option<ClockEstimate> = clock.map(|clock| clock.estimate);
+    let _sampled: Option<PresentationTime> = clock.map(|clock| clock.received);
     // Closed is not "nothing left to read": the reason may still wait, and a client
     // reads it before it dials again.
     if ended.is_none() && session.closed() {

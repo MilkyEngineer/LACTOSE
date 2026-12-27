@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use lactose_core::Tick;
 use lactose_net_host::clock::{ClockEstimate, MAX_RATE_ADJUST_THOUSANDTHS};
 use lactose_net_host::interpolation::PresentationTime;
-use lactose_sim::TICK_RATE_HZ;
+use lactose_sim::{TICK_RATE_HZ, TimeScale};
 
 /// The ticks of datagrams the mean transit is smoothed over: a little over a second.
 const TRANSIT_TICKS: f64 = 64.0;
@@ -23,6 +23,15 @@ pub(crate) const MOST_MOVED: f64 = 0.25;
 const TURNED_BACK: f64 = 0.25;
 /// The share of a new measurement in the smoothed round trip.
 const ROUND_TRIP_GAIN: f64 = 1.0 / 16.0;
+/// The most measurements the reach is the mean of.
+const REACH_MEASURED: f64 = 16.0;
+/// The longest reach, in periods: a minute. What a server says must not move the lead past
+/// what a tick can name.
+const MOST_REACH: f64 = 3600.0;
+/// The most input datagrams the spacing is the mean of.
+const SPACINGS: f64 = 64.0;
+/// The most ticks from one input datagram to the next that count: what a frame steps at most.
+const MOST_SPACED: u32 = 4;
 /// The ticks of datagrams the margin's error is smoothed over.
 const MARGIN_TICKS: f64 = 32.0;
 /// The rate a tick of smoothed error asks for, in thousandths.
@@ -51,7 +60,9 @@ const DRIFT_TICKS: f64 = 16.0;
 pub struct ClockConfig {
     /// By how many ticks the client's newest sample should reach the server ahead of the
     /// tick that consumes it: the jitter window. The estimator steers the lead until the
-    /// margin the server reports settles here.
+    /// margin the server reports settles here, for a client whose every tick leaves in a
+    /// datagram of its own. One whose frames step several ticks, or whose datagrams leave
+    /// further apart, is held further ahead ([`ClockEstimator::sent`]).
     pub target_margin: i8,
     /// The drift, in ticks, past which the estimate says `snap`: more than the rate
     /// adjustment recovers within the catch-up cap.
@@ -87,8 +98,14 @@ pub struct ClockSample {
 pub struct ClockEstimator {
     config: ClockConfig,
     received: Option<Received>,
-    /// The smoothed round trip, in ticks.
+    /// The ticks the server runs in one period of [`TICK_RATE_HZ`]: the replicated scale.
+    scale: f64,
+    /// The smoothed round trip, in periods.
     round_trip: Option<f64>,
+    reach: Reach,
+    /// The smoothed ticks from the newest sample of one input datagram to the next one's, and
+    /// how many it is the mean of.
+    spacing: (f64, f64),
     /// The smoothed error of the margin, in ticks: positive while the client is late.
     error: f64,
     /// How many ticks of datagrams `error` is of, at most `MARGIN_TICKS`.
@@ -113,8 +130,9 @@ struct Received {
     at: Instant,
     tick: Tick,
     fraction: f64,
-    /// The newest tick observed.
+    /// The newest tick observed, and when.
     newest: Tick,
+    heard: Instant,
     /// How many ticks of datagrams the mean is of, at most `TRANSIT_TICKS`.
     ticks: f64,
     /// Since when each transit was past the limit from the mean.
@@ -123,34 +141,53 @@ struct Received {
 
 impl Received {
     fn new(now: Instant, tick: Tick) -> Self {
-        Self { at: now, tick, fraction: 0.0, newest: tick, ticks: 1.0, drifted: None }
+        Self { at: now, tick, fraction: 0.0, newest: tick, heard: now, ticks: 1.0, drifted: None }
     }
 
-    /// The time at `now`, in ticks after `tick`.
-    fn time(&self, now: Instant) -> f64 {
-        self.fraction + ticks_between(self.at, now)
+    /// The time at `now`, in ticks after `tick`, of a server that runs at `scale`.
+    fn time(&self, now: Instant, scale: f64) -> f64 {
+        self.fraction + periods_between(self.at, now) * scale
     }
 
-    /// Moves the mean towards a datagram whose tick is `ahead` of the newest.
-    fn observe(&mut self, now: Instant, tick: Tick, ahead: i32, limit: f64) {
-        let time = self.time(now);
-        let error = f64::from(difference(tick, self.tick)) - time;
-        self.ticks = (self.ticks + f64::from(ahead)).min(TRANSIT_TICKS);
-        let gain = (f64::from(ahead) / self.ticks).min(1.0);
-        let since = ticks_between(self.at, now).max(0.0);
-        let least = -(since * TURNED_BACK).min(MOST_MOVED);
-        let time = time + (error * gain).clamp(least, MOST_MOVED);
+    /// Has the time at `now` be `time` ticks after `tick`.
+    fn set(&mut self, now: Instant, time: f64) {
         self.at = now;
         self.tick = after(self.tick, time);
         self.fraction = time - time.floor();
-        self.newest = tick;
+    }
+
+    /// Moves the mean towards a datagram whose tick is `ahead` of the newest.
+    fn observe(&mut self, now: Instant, tick: Tick, ahead: i32, limit: f64, scale: f64) {
+        let time = self.time(now, scale);
+        let error = f64::from(difference(tick, self.tick)) - time;
+        self.ticks = (self.ticks + f64::from(ahead)).min(TRANSIT_TICKS);
+        let gain = (f64::from(ahead) / self.ticks).min(1.0);
+        let since = (periods_between(self.at, now) * scale).max(0.0);
+        let least = -(since * TURNED_BACK).min(MOST_MOVED);
+        let time = time + (error * gain).clamp(least, MOST_MOVED);
+        self.set(now, time);
+        (self.newest, self.heard) = (tick, now);
         self.drifted = if error.abs() > limit { Some(self.drifted.unwrap_or(now)) } else { None };
     }
 }
 
-/// The least jitter margin: the margin asked for.
-fn least_jitter(config: ClockConfig) -> f64 {
-    f64::from(config.target_margin).clamp(0.0, MOST_JITTER)
+/// How long after the received time's a tick is at the server when an input datagram that
+/// leaves now arrives there, in periods: the round trip of a steady link, whatever its
+/// asymmetry. A state datagram measures it as its round trip and how far its tick is ahead of
+/// the received time, and what the way back did to that one datagram is in both and cancels:
+/// so does a wait on a client that stood still, and a delay the received time has yet to follow.
+#[derive(Clone, Copy, Debug, Default)]
+struct Reach {
+    mean: f64,
+    /// How many measurements it is the mean of. None: the next replaces it.
+    measured: f64,
+}
+
+impl Reach {
+    fn measure(&mut self, periods: f64) {
+        self.measured = (self.measured + 1.0).min(REACH_MEASURED);
+        self.mean += (periods - self.mean) / self.measured;
+    }
 }
 
 /// How far `tick` is after `other`, by wrapping difference: negative when it is before.
@@ -163,12 +200,16 @@ fn after(tick: Tick, ticks: f64) -> Tick {
     Tick(tick.0.wrapping_add(ticks.floor() as i64 as u32))
 }
 
-/// From `from` to `to` in ticks, negative when `to` is the earlier.
-fn ticks_between(from: Instant, to: Instant) -> f64 {
-    let ticks = |duration: Duration| duration.as_secs_f64() * f64::from(TICK_RATE_HZ);
+/// A duration in periods of [`TICK_RATE_HZ`].
+fn periods(duration: Duration) -> f64 {
+    duration.as_secs_f64() * f64::from(TICK_RATE_HZ)
+}
+
+/// From `from` to `to`, negative when `to` is the earlier.
+fn periods_between(from: Instant, to: Instant) -> f64 {
     match to.checked_duration_since(from) {
-        Some(after) => ticks(after),
-        None => -ticks(from.duration_since(to)),
+        Some(after) => periods(after),
+        None => -periods(from.duration_since(to)),
     }
 }
 
@@ -179,16 +220,57 @@ impl ClockEstimator {
         Self {
             config,
             received: None,
+            scale: 1.0,
             round_trip: None,
+            reach: Reach::default(),
+            spacing: (1.0, 0.0),
             error: 0.0,
             ticks: 0.0,
             trim: 0.0,
-            jitter: least_jitter(config),
+            jitter: f64::from(config.target_margin).clamp(0.0, MOST_JITTER),
             late: None,
             early: None,
             snap: false,
             snaps: 0,
         }
+    }
+
+    /// The server runs at `scale` from tick `from` on, as a message that arrived at `now`
+    /// says (`ServerMessage::TimeScale`, or a full frame for its own tick). Every tick this
+    /// estimator speaks of is one of simulation time: at half speed the received time
+    /// advances by thirty a second and the lead is half as many ticks, and while the scale is
+    /// zero neither moves (architecture section 9.2).
+    pub fn time_scale(&mut self, now: Instant, from: Tick, scale: TimeScale) {
+        let scale = f64::from(scale.thousandths) / 1000.0;
+        if scale == self.scale {
+            return;
+        }
+        if let Some(received) = &mut self.received {
+            // The ticks since `from` were counted at the scale before. A datagram of one of
+            // them says where the server is; without one it is not past it.
+            let time = if difference(received.newest, from) >= 0 {
+                f64::from(difference(received.newest, received.tick))
+                    + periods_between(received.heard, now) * scale
+            } else {
+                received.time(now, self.scale).min(f64::from(difference(from, received.tick)))
+            };
+            received.set(now, time);
+        }
+        self.scale = scale;
+    }
+
+    /// An input datagram left whose newest sample is `ticks` after that of the one before.
+    /// The ticks between them waited for it, and if it is lost they wait as long again, so
+    /// the margin aimed at is `target_margin` and twice what the mean of `ticks` has over one.
+    pub fn sent(&mut self, ticks: u32) {
+        let (mean, count) = &mut self.spacing;
+        *count = (*count + 1.0).min(SPACINGS);
+        *mean += (f64::from(ticks.clamp(1, MOST_SPACED)) - *mean) / *count;
+    }
+
+    /// The margin aimed at, in ticks.
+    fn target(&self) -> f64 {
+        f64::from(self.config.target_margin) + 2.0 * (self.spacing.0 - 1.0)
     }
 
     /// Takes what a datagram that arrived at `now` told. Datagrams may be observed out of
@@ -205,31 +287,35 @@ impl ClockEstimator {
                 if ahead <= 0 {
                     return;
                 }
-                received.observe(now, sample.tick, ahead, limit);
+                received.observe(now, sample.tick, ahead, limit, self.scale);
                 ahead
             }
         };
+        let snap = self.steer(now, sample, ahead, limit);
+        let received = self.received.as_mut().expect("observed above");
+        // How far the datagram's own transit is from the mean.
+        let off = f64::from(difference(sample.tick, received.tick)) - received.fraction;
         if let Some(measured) = sample.round_trip {
-            let measured = measured.as_secs_f64() * f64::from(TICK_RATE_HZ);
+            let measured = periods(measured);
             let round_trip = self.round_trip.get_or_insert(measured);
             *round_trip +=
                 ((measured - *round_trip) * ROUND_TRIP_GAIN).clamp(-MOST_MOVED, MOST_MOVED);
+            if self.scale > 0.0 {
+                self.reach.measure((measured + off / self.scale).clamp(0.0, MOST_REACH));
+            }
         }
-        let snap = self.steer(now, sample, ahead, limit);
-        let received = self.received.as_mut().expect("observed above");
-        let lasted = |since: Option<Instant>| {
-            since.is_some_and(|since| ticks_between(since, now) >= DRIFT_TICKS)
-        };
-        let moved = lasted(received.drifted);
-        if moved || self.early.is_some() && snap && received.drifted.is_some() {
+        if received.drifted.is_some_and(|since| periods_between(since, now) >= DRIFT_TICKS) {
+            // The server's time at which a datagram arrives there is what it was.
+            if self.scale > 0.0 {
+                self.reach.mean = (self.reach.mean - off / self.scale).clamp(0.0, MOST_REACH);
+            }
             *received = Received::new(now, sample.tick);
         }
-        if moved || snap {
+        if snap {
             self.snap = true;
             self.snaps = self.snaps.wrapping_add(1);
             (self.error, self.ticks) = (0.0, 0.0);
-            self.late = None;
-            self.early = None;
+            (self.late, self.early) = (None, None);
         }
     }
 
@@ -240,7 +326,8 @@ impl ClockEstimator {
             (self.error, self.ticks) = (0.0, 0.0);
             return false;
         };
-        let error = f64::from(self.config.target_margin) - f64::from(margin);
+        let target = self.target();
+        let error = target - f64::from(margin);
         if error.abs() <= limit {
             (self.snap, self.late, self.early) = (false, None, None);
             let ticks = f64::from(ahead).min(MARGIN_TICKS);
@@ -249,20 +336,24 @@ impl ClockEstimator {
             let most = f64::from(MAX_RATE_ADJUST_THOUSANDTHS);
             let lasting = if self.error.abs() <= MOST_LASTING { self.error * ticks } else { 0.0 };
             self.trim = (self.trim + lasting * INTEGRAL).clamp(-most, most);
-            self.jitter =
-                (self.jitter + lasting * JITTER).clamp(least_jitter(self.config), MOST_JITTER);
+            let least = target.clamp(0.0, MOST_JITTER);
+            self.jitter = (self.jitter + lasting * JITTER).clamp(least, MOST_JITTER);
             return false;
         }
-        // One drift is one snap, for as long as the client has not taken it.
+        // Decided, and not yet taken: a client that takes it tells of no margin from before.
         if self.snap {
             return false;
+        }
+        if self.late.is_none() && self.early.is_none() {
+            // What the link did to begin a drift is in what is measured from here on.
+            self.reach.measured = 0.0;
         }
         if error > 0.0 {
             self.early = None;
             difference(sample.tick, *self.late.get_or_insert(sample.tick)) >= LATE_TICKS
         } else {
             self.late = None;
-            ticks_between(*self.early.get_or_insert(now), now) >= DRIFT_TICKS
+            periods_between(*self.early.get_or_insert(now), now) >= DRIFT_TICKS
         }
     }
 
@@ -271,20 +362,23 @@ impl ClockEstimator {
     /// [`received_time`](Self::received_time) plus half [`round_trip`](Self::round_trip),
     /// rounded to a tick, so the mean transit of the datagrams observed anchors it and the
     /// newest one's does not (D204), and it advances between observations at the tick
-    /// rate; `lead_ticks` is half the smoothed round trip plus a jitter margin that rises while the reported margin is under the
-    /// target and falls while it is over; `rate_thousandths` stays within
-    /// `MAX_RATE_ADJUST_THOUSANDTHS` of 1000; `snap` is set once the drift has been past
-    /// `snap_ticks` for long enough to be one, until a margin is within it again or there
-    /// is none to tell.
+    /// rate; `lead_ticks` is from there to the server's tick when an input datagram that
+    /// leaves now arrives, which is the other half of the round trip, and a jitter margin
+    /// that rises while the reported margin is under the one aimed at and falls while it is
+    /// over; `rate_thousandths` stays within `MAX_RATE_ADJUST_THOUSANDTHS` of 1000; `snap` is
+    /// set once the client has been late or early by more than `snap_ticks` for long enough,
+    /// until a margin is within it again or there is none to tell.
     #[must_use]
     pub fn estimate(&self, now: Instant) -> Option<ClockEstimate> {
         let received = self.received?;
-        let half = self.round_trip.unwrap_or(0.0) / 2.0;
+        // Where the round trip fell and its mean has yet to follow, no more than the reach:
+        // the lead is not negative.
+        let half = (self.round_trip.unwrap_or(0.0) / 2.0).min(self.reach.mean) * self.scale;
         let most = f64::from(MAX_RATE_ADJUST_THOUSANDTHS);
         let adjust = (self.trim + self.error * PROPORTIONAL).clamp(-most, most);
         Some(ClockEstimate {
-            server_tick: after(received.tick, received.time(now) + half + 0.5),
-            lead_ticks: (half + self.jitter) as f32,
+            server_tick: after(received.tick, received.time(now, self.scale) + half + 0.5),
+            lead_ticks: (self.reach.mean * self.scale - half + self.jitter) as f32,
             rate_thousandths: (1000.0 + adjust).round() as u32,
             snap: self.snap,
         })
@@ -309,13 +403,15 @@ impl ClockEstimator {
     /// sixteen entities near, and six ticks behind the least transit in 75%. It keeps its
     /// fraction, advances with `now` at the tick rate, and moves by a quarter of a tick at
     /// the most at an observation, so that at sixty frames a second it never goes back
-    /// from one frame to the next; it steps only where the estimate says `snap`. It is
-    /// `server_tick` less half the round trip with the fraction kept, on a link of any
-    /// asymmetry.
+    /// from one frame to the next. It steps where every transit for sixteen ticks was more
+    /// than `snap_ticks` from the mean: a delay that changed, or a server that stood still.
+    /// That is no `snap`, which is of the client's clock and which the margins decide, so a
+    /// reader is ready for a step, either way, at any frame. It is `server_tick` less half
+    /// the round trip with the fraction kept, on a link of any asymmetry.
     #[must_use]
     pub fn received_time(&self, now: Instant) -> Option<PresentationTime> {
         let received = self.received?;
-        let time = received.time(now);
+        let time = received.time(now, self.scale);
         let fraction = ((time - time.floor()) * 65536.0) as u16;
         Some(PresentationTime { tick: after(received.tick, time), fraction })
     }

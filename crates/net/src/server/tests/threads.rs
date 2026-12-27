@@ -510,7 +510,7 @@ fn three_parts_on_three_threads_report_each_connection_once_and_in_order() {
     }
     println!("{made} connections, {told} events of the packer's, {received} samples, {packed:?}");
     assert!(made > 0 && told > 0);
-    assert!(cfg!(miri) || received > 0);
+    assert!(received > 0);
 }
 
 /// A sample that says which tick it is of.

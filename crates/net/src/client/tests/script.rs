@@ -13,10 +13,11 @@ use lactose_core::{Tick, xxh64};
 use lactose_input::PlayerInput;
 use lactose_net_host::ClockEstimate;
 use lactose_net_host::packet::{AckField, PacketSequence, TickHeader};
+use lactose_sim::TimeScale;
 use lactose_task::TickPacer;
 
 use super::super::steering::Steering;
-use super::super::{ClientSession, Shared, ToNetwork};
+use super::super::{ClientSession, ClockReading, Shared, ToNetwork};
 use super::{session, state};
 use crate::clock::ClockConfig;
 use crate::input::InputQueue;
@@ -32,7 +33,7 @@ const INITIAL_LEAD: u32 = 8;
 /// The server sends a state datagram every second tick.
 const SEND_INTERVAL: u32 = 2;
 /// The delay each way, in frames.
-const DELAY: u32 = 3;
+pub(super) const DELAY: u32 = 3;
 /// The share of datagrams the link loses, per thousand.
 const LOSS_PERMILLE: u64 = 10;
 const DRAW_LOSS: u8 = 1;
@@ -40,7 +41,7 @@ const DRAW_ORDER: u8 = 2;
 /// What `lactose-app` gives every pacer.
 const CATCH_UP_CAP: u32 = 4;
 /// The frames of a run, of which the client joins at the first.
-const FRAMES: Range<u32> = 1..1_500;
+pub(super) const FRAMES: Range<u32> = 1..1_500;
 
 /// What stands still in the stall.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -117,10 +118,10 @@ impl<D> Link<D> {
         xxh64(&bytes, self.seed)
     }
 
-    fn send(&mut self, frame: u32, sequence: PacketSequence, datagram: D) {
+    fn send(&mut self, frame: u32, delay: u32, sequence: PacketSequence, datagram: D) {
         if self.draw(DRAW_LOSS, frame, sequence.0) % 1000 >= LOSS_PERMILLE {
             let order = self.draw(DRAW_ORDER, frame, sequence.0);
-            self.under_way.insert((frame + DELAY, order, sequence.0), datagram);
+            self.under_way.insert((frame + delay, order, sequence.0), datagram);
         }
     }
 
@@ -168,9 +169,11 @@ impl Server {
 }
 
 /// The prediction world's tick and what moves it.
-struct World {
+pub(super) struct World {
     tick: u32,
     pacer: TickPacer,
+    /// The replicated scale, as the staged frames tell it.
+    pub(super) scale: TimeScale,
     lead: u32,
     estimate: Option<ClockEstimate>,
     granted: u32,
@@ -178,7 +181,20 @@ struct World {
 }
 
 impl World {
-    fn frame(&mut self, now: Instant, session: &mut ClientSession) {
+    /// One that joins at the server's tick `first`.
+    pub(super) fn new(first: u32, now: Instant) -> Self {
+        Self {
+            tick: first + INITIAL_LEAD,
+            pacer: TickPacer::new(now, TICK_PERIOD, CATCH_UP_CAP),
+            scale: TimeScale::REAL_TIME,
+            lead: INITIAL_LEAD,
+            estimate: None,
+            granted: 0,
+            pending_resync: false,
+        }
+    }
+
+    pub(super) fn frame(&mut self, now: Instant, session: &mut ClientSession) {
         if let (true, Some(estimate)) = (self.pending_resync, self.estimate) {
             self.pacer.resync(now);
             self.tick = estimate.server_tick.0 + self.granted + self.lead;
@@ -195,9 +211,10 @@ impl World {
         }
     }
 
-    fn clock(&mut self, estimate: ClockEstimate) {
+    pub(super) fn clock(&mut self, estimate: ClockEstimate) {
         self.lead = estimate.lead_ticks.ceil() as u32;
-        self.pacer.set_time_scale(f64::from(estimate.rate_thousandths) / 1000.0);
+        let scale = f64::from(self.scale.thousandths) / 1000.0;
+        self.pacer.set_time_scale(scale * f64::from(estimate.rate_thousandths) / 1000.0);
         self.pending_resync |= estimate.snap;
         (self.estimate, self.granted) = (Some(estimate), 0);
     }
@@ -211,22 +228,37 @@ fn pass(
     acks: Option<AckField>,
     steering: &mut Steering,
     shared: &Shared,
+    delay: u32,
     up: &mut Link<InputDatagram>,
 ) -> Option<usize> {
-    for ToNetwork::Sample { tick, sample } in shared.to_network.take() {
-        steering.sample(tick, sample);
+    for entry in shared.to_network.take() {
+        match entry {
+            ToNetwork::Sample { tick, sample } => steering.sample(tick, sample),
+            ToNetwork::Moved => steering.moved(),
+        }
     }
     let mut bytes = Vec::new();
     if !steering.datagram(now, acks, &mut bytes) {
         return None;
     }
     let Ok(FromClient::Input(input)) = parse_from_client(&bytes) else { panic!("input") };
-    up.send(frame, input.header.sequence, input);
+    up.send(frame, delay, input.header.sequence, input);
     Some(bytes.len())
 }
 
-/// The run of a pair of seeds.
+/// The run of a pair of seeds, over the spike's link.
 pub(super) fn run(link: u64, clock: u64, stalled: Stalled) -> Trace {
+    run_over(link, clock, stalled, &|_| (DELAY, DELAY))
+}
+
+/// The same over a link whose delay to the server and back, in frames, is what `delays` says
+/// of the frame a datagram is sent at.
+pub(super) fn run_over(
+    link: u64,
+    clock: u64,
+    stalled: Stalled,
+    delays: &dyn Fn(u32) -> (u32, u32),
+) -> Trace {
     let mut trace = Trace::default();
     let base = Instant::now();
     let at = |frame| base + since(frame, clock);
@@ -239,19 +271,12 @@ pub(super) fn run(link: u64, clock: u64, stalled: Stalled) -> Trace {
     };
     let (mut session, shared) = session();
     let mut steering = Steering::new(ClockConfig::default(), 60);
-    let mut world = World {
-        tick: FRAMES.start + INITIAL_LEAD,
-        pacer: TickPacer::new(base, TICK_PERIOD, CATCH_UP_CAP),
-        lead: INITIAL_LEAD,
-        estimate: None,
-        granted: 0,
-        pending_resync: false,
-    };
+    let mut world = World::new(FRAMES.start, base);
     let mut seen = BTreeSet::new();
     let mut acks = None;
     for frame in FRAMES {
         if let Some(state) = server.tick(frame, up.deliver(frame), &mut trace) {
-            down.send(frame, state.header.sequence, state);
+            down.send(frame, delays(frame).1, state.header.sequence, state);
         }
         let is_stalled = STALL.contains(&frame);
         if is_stalled && stalled == Stalled::Client {
@@ -267,12 +292,11 @@ pub(super) fn run(link: u64, clock: u64, stalled: Stalled) -> Trace {
         }
         if !is_stalled {
             world.frame(now, &mut session);
-            if let Some(estimate) = session.clock(now) {
+            if let Some(ClockReading { estimate, received }) = session.clock(now) {
                 world.clock(estimate);
                 if estimate.snap {
                     trace.snaps.push(frame);
                 }
-                let received = session.received_time(now).expect("observed");
                 trace.readings.push(Reading {
                     frame,
                     now: read,
@@ -284,10 +308,11 @@ pub(super) fn run(link: u64, clock: u64, stalled: Stalled) -> Trace {
                 });
             }
         }
-        trace.sent.extend(pass(now, frame, acks, &mut steering, &shared, &mut up));
+        let delay = delays(frame).0;
+        trace.sent.extend(pass(now, frame, acks, &mut steering, &shared, delay, &mut up));
         // A network half's thread comes back when it said it has something due.
         if let Some(due) = steering.due().filter(|&due| due < at(frame + 1)) {
-            trace.sent.extend(pass(due, frame, acks, &mut steering, &shared, &mut up));
+            trace.sent.extend(pass(due, frame, acks, &mut steering, &shared, delay, &mut up));
         }
     }
     trace

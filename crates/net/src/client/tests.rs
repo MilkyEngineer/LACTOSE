@@ -1,19 +1,24 @@
 //! What a client steers by, over the spike's clock script and link (`script`), and the parts
 //! of it by hand.
 
+mod link;
 mod script;
+mod threads;
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use lactose_core::Tick;
 use lactose_input::PlayerInput;
 use lactose_net_host::packet::{AckField, PacketSequence, TickHeader};
+use lactose_sim::TimeScale;
 
 use super::steering::Steering;
 use super::*;
 use crate::clock::MOST_MOVED;
-use crate::wire::{FromClient, StateDatagram, parse_from_client};
-use script::{Reading, STALL, Stalled, Trace, run};
+use crate::input::InputQueue;
+use crate::wire::{FromClient, InputDatagram, StateDatagram, parse_from_client};
+use script::{DELAY, Reading, STALL, Stalled, Trace, run, run_over};
 
 /// The spike's own seeds, then `n` for both.
 fn seeds() -> impl Iterator<Item = (u64, u64)> {
@@ -26,9 +31,10 @@ fn outside(trace: &Trace) -> impl Iterator<Item = &Reading> {
     trace.readings.iter().filter(move |read| read.frame < STALL.start || read.frame >= settled)
 }
 
-/// Row `net-input` of the plan: no input is substituted and the clock does not snap but for
-/// the stall, whose last substitute falls within sixty frames of its end and which costs one
-/// resync, whether the whole client stood still or its frame loop alone.
+/// Row `net-input` of the plan: the clock does not snap but for the stall, which costs one
+/// resync and whose last substitute falls within sixty frames of its end, whether the whole
+/// client stood still or its frame loop alone; and one input at the most is substituted in the
+/// rest of the run, which the link's loss alone may take.
 #[test]
 #[cfg_attr(miri, ignore = "fifteen hundred frames of arithmetic, on one thread")]
 fn the_stall_alone_costs_input_and_one_resync() {
@@ -38,10 +44,33 @@ fn the_stall_alone_costs_input_and_one_resync() {
             let within = STALL.start..STALL.end + 60;
             let told = format!("link {link:#x}, clock {clock:#x}, {stalled:?}");
             let lost: Vec<_> = trace.substituted.iter().filter(|at| !within.contains(at)).collect();
-            assert!(lost.is_empty(), "{told}: {lost:?} substituted");
+            assert!(lost.len() <= 1, "{told}: {lost:?} substituted");
             assert_eq!(trace.snaps.len(), 1, "{told}: snaps at {:?}", trace.snaps);
             assert!(within.contains(&trace.snaps[0]), "{told}: a snap at {:?}", trace.snaps);
             assert!(trace.substituted.len() > 20, "{told}: the stall is one");
+        }
+    }
+}
+
+/// A delay that steps at frame 700, either way and to any of fifteen each: no run is late for
+/// good, and none is told to snap more than twice for it. A clock that was told and is still
+/// late is told again, which one that lands on the tick after its newest needs.
+#[test]
+#[cfg_attr(miri, ignore = "fifteen hundred frames of arithmetic, on one thread")]
+fn a_delay_that_steps_is_followed() {
+    for up in 0..15 {
+        for down in 0..15 {
+            let seed = u64::from(up * 15 + down + 1);
+            let delays = |frame: u32| match frame {
+                0..700 => (DELAY, DELAY),
+                _ => (DELAY + up, DELAY + down),
+            };
+            let trace = run_over(seed, seed, Stalled::FrameLoop, &delays);
+            let told = format!("{up} up and {down} down, seed {seed}");
+            let late = trace.substituted.iter().filter(|&&at| at >= 1_000).count();
+            assert!(late <= 1, "{told}: {late} substituted from frame 1000 on");
+            let snaps = trace.snaps.iter().filter(|&&at| at >= 700).count();
+            assert!(snaps <= 2, "{told}: snaps at {:?}", trace.snaps);
         }
     }
 }
@@ -72,7 +101,7 @@ fn the_received_time_is_now_less_the_mean_transit() {
             let frames = pair[1].now - pair[0].now;
             let moved = (forward - frames).abs();
             // At most one datagram of the server's reaches a frame that did not stand still.
-            if pair[1].frame == pair[0].frame + 1 && !pair[1].snap {
+            if pair[1].frame == pair[0].frame + 1 {
                 assert!(moved <= MOST_MOVED + 1e-3, "{told}, frame {}: {moved}", pair[1].frame);
             }
             least = least.min(forward);
@@ -123,7 +152,7 @@ fn a_script_run_twice_reads_the_same() {
 /// The session's end of the two parts, with what the network half shares with it.
 fn session() -> (ClientSession, Arc<Shared>) {
     let shared = Arc::new(Shared { to_network: Mailbox::new(), clock: ClockSlot::default() });
-    (ClientSession { shared: Arc::clone(&shared), snaps: Cell::new(0) }, shared)
+    (ClientSession { shared: Arc::clone(&shared), snaps: 0 }, shared)
 }
 
 /// A state datagram that states nothing.
@@ -151,8 +180,11 @@ fn a_sample_is_handed_to_the_network_half() {
     let (mut session, shared) = session();
     session.input(Tick(4), PlayerInput::IDLE);
     session.input(Tick(5), PlayerInput::IDLE);
-    let ticks: Vec<_> =
-        shared.to_network.take().into_iter().map(|ToNetwork::Sample { tick, .. }| tick).collect();
+    let tick = |entry| match entry {
+        ToNetwork::Sample { tick, .. } => tick,
+        ToNetwork::Moved => panic!("nothing told it to move"),
+    };
+    let ticks: Vec<_> = shared.to_network.take().into_iter().map(tick).collect();
     assert_eq!(ticks, [Tick(4), Tick(5)]);
     shared.to_network.close();
     session.input(Tick(6), PlayerInput::IDLE);
@@ -209,9 +241,9 @@ fn the_samples_earn_their_datagrams() {
 fn a_snap_is_told_once() {
     let start = Instant::now();
     let at = |tick: u32| start + Duration::from_secs(1) / 60 * tick;
-    let (session, shared) = session();
+    let (mut session, shared) = session();
     let mut steering = Steering::new(ClockConfig::default(), 60);
-    assert!(session.clock(start).is_none() && session.received_time(start).is_none());
+    assert!(session.clock(start).is_none());
     let mut told = Vec::new();
     let mut late = |steering: &mut Steering, from: u32, jump: u32| {
         steering.sample(Tick(jump), PlayerInput::IDLE);
@@ -226,12 +258,81 @@ fn a_snap_is_told_once() {
             steering.observe(at(tick), &state(header, -20), &shared.clock);
         }
         for now in from + 40..from + 44 {
-            told.push(session.clock(at(now)).expect("observed").snap);
-            assert!(session.received_time(at(now)).is_some());
+            told.push(session.clock(at(now)).expect("observed").estimate.snap);
         }
     };
     late(&mut steering, 100, 90);
     late(&mut steering, 200, 230);
     let once = [true, false, false, false];
     assert_eq!(told, [once, once].concat());
+}
+
+/// A client that is late and never moves, or whose caller dropped the answer, is told again
+/// and again: each answer begins the clock anew, and the margins after it say the same. One
+/// told and moved onto the tick after its newest is no other case, since its samples run on.
+#[test]
+fn a_snap_that_nobody_takes_is_told_again() {
+    let start = Instant::now();
+    let at = |tick: u32| start + Duration::from_secs(1) / 60 * tick;
+    let (mut session, shared) = session();
+    let mut steering = Steering::new(ClockConfig::default(), 60);
+    let mut queue = InputQueue::new(Tick(1));
+    let (mut under_way, mut heard, mut told) = (VecDeque::new(), None, Vec::new());
+    for now in 1..1_000_u32 {
+        // The client's samples begin to come ten ticks late.
+        let delay = if now < 200 { 3 } else { 13 };
+        while under_way.front().is_some_and(|(due, _)| *due <= now) {
+            let (_, input): (u32, InputDatagram) = under_way.pop_front().expect("looked at");
+            heard = Some(AckField::received(heard, input.header.sequence));
+            queue.receive(&input);
+        }
+        let margin = queue.take(Tick(now)).expect("ascending").map_or(0, |taken| taken.margin);
+        if now.is_multiple_of(2) {
+            let header =
+                TickHeader { sequence: PacketSequence(now as u16), tick: Tick(now), ack: heard };
+            steering.observe(at(now), &state(header, margin), &shared.clock);
+        }
+        session.input(Tick(now + 5), PlayerInput::IDLE);
+        if session.clock(at(now)).is_some_and(|clock| clock.estimate.snap) {
+            told.push(now);
+        }
+        for entry in shared.to_network.take() {
+            match entry {
+                ToNetwork::Sample { tick, sample } => steering.sample(tick, sample),
+                ToNetwork::Moved => steering.moved(),
+            }
+        }
+        let mut bytes = Vec::new();
+        if steering.datagram(at(now), None, &mut bytes) {
+            let Ok(FromClient::Input(input)) = parse_from_client(&bytes) else { panic!("input") };
+            under_way.push_back((now + delay, input));
+        }
+    }
+    println!("told at {told:?}");
+    assert!(told[0] > 200, "in time until then: {told:?}");
+    // Eight late ticks and a flight each way.
+    assert!(told.windows(2).all(|pair| (16..=32).contains(&(pair[1] - pair[0]))), "{told:?}");
+    assert!(told.last().is_some_and(|&last| last > 960), "{told:?}");
+}
+
+/// The replicated scale reaches the session's clock with the message that says it, and not
+/// with the next state datagram, of which a pause has none.
+#[test]
+fn a_time_scale_reaches_the_session() {
+    let start = Instant::now();
+    // A little over a tick each, so that no reading lies on the edge of one.
+    let at = |tick: u32| start + Duration::from_millis(17) * tick;
+    let (mut session, shared) = session();
+    let mut steering = Steering::new(ClockConfig::default(), 60);
+    // One before the first observation has nothing to tell the session.
+    steering.time_scale(at(0), Tick(1), TimeScale::REAL_TIME, &shared.clock);
+    assert_eq!(session.clock(at(0)), None);
+    let header = TickHeader { sequence: PacketSequence(0), tick: Tick(100), ack: None };
+    steering.observe(at(103), &state(header, 2), &shared.clock);
+    let received = |session: &mut ClientSession, now: u32| {
+        session.clock(at(now)).expect("observed").received.tick
+    };
+    assert_eq!(received(&mut session, 113), Tick(110));
+    steering.time_scale(at(113), Tick(105), TimeScale::PAUSED, &shared.clock);
+    assert_eq!([113, 1_000].map(|now| received(&mut session, now)), [Tick(105); 2]);
 }

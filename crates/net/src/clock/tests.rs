@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use lactose_core::Tick;
+use lactose_sim::TimeScale;
 
 use super::{ClockConfig, ClockEstimator, ClockSample, MOST_MOVED};
 use crate::random::Draws;
@@ -168,7 +169,7 @@ fn datagrams_that_arrive_together_turn_nothing_back() {
 }
 
 /// A server that stands still for a second and goes on from the tick it stood at: one snap,
-/// and the received time steps back with it and at no other observation.
+/// which the margins decide, and one step back of the received time, which the transits do.
 #[test]
 fn a_server_that_stalls_costs_one_snap() {
     let mut hand = Hand::new();
@@ -182,7 +183,6 @@ fn a_server_that_stalls_costs_one_snap() {
         let after = hand.received(tick + 63, tick);
         if (after - before).abs() > MOST_MOVED + 1e-3 {
             steps.push(tick);
-            assert!(hand.snap(tick + 63), "tick {tick}: a step and no snap");
         }
     }
     assert_eq!((steps.len(), hand.estimator.snaps()), (1, 1), "{steps:?}");
@@ -207,8 +207,8 @@ fn a_server_that_catches_up_costs_no_snap() {
     assert!(close(hand.received(403, 400), 0.0) || hand.received(403, 400).abs() < 0.3);
 }
 
-/// Ticks that jump ahead and stay there are followed by one snap; one datagram's that do not
-/// stay move the time by a quarter of a tick; and ticks that go back leave the clock running.
+/// Ticks that jump ahead and stay there are followed by one step of the received time; ticks
+/// that go back leave it running; and neither is a snap, which the margins alone decide.
 #[test]
 fn a_server_whose_ticks_jump() {
     let mut hand = Hand::new();
@@ -216,11 +216,93 @@ fn a_server_whose_ticks_jump() {
     for tick in (200..300).step_by(2) {
         hand.hear(tick + 3, tick + 100_000);
     }
-    assert_eq!(hand.estimator.snaps(), 1);
     assert!(close(hand.received(303, 100_300), 0.0));
     hand.steady(0..200, 303);
     assert!(close(hand.received(503, 100_500), 0.0), "it coasts");
-    assert_eq!(hand.estimator.snaps(), 1);
+    assert_eq!(hand.estimator.snaps(), 0);
+}
+
+/// The lead reaches from the estimate to where an input datagram arrives, whatever the way
+/// back did to the datagram that measured it: one that waited for the client says the same as
+/// one that did not, and so does one of a way back that has changed.
+#[test]
+fn the_reach_is_of_the_way_there_alone() {
+    let mut hand = Hand::new();
+    let hear = |hand: &mut Hand, tick: u32, back: u32| {
+        // Five ticks there, always.
+        let round_trip = Some(TICK * (5 + back));
+        let sample = ClockSample { tick: Tick(tick), round_trip, margin: Some(2) };
+        hand.estimator.observe(hand.at(tick + back), sample);
+    };
+    // The tick of the server at which an input datagram that leaves at `now` arrives there.
+    let arrives = |hand: &Hand, now: u32| {
+        let estimate = hand.estimator.estimate(hand.at(now)).expect("observed");
+        f64::from(estimate.server_tick.0) + f64::from(estimate.lead_ticks) - 2.0
+    };
+    for tick in (0..200).step_by(2) {
+        hear(&mut hand, tick, 3);
+    }
+    assert!((arrives(&hand, 201) - 206.0).abs() <= 0.51, "{}", arrives(&hand, 201));
+    for tick in (200..230).step_by(2) {
+        hear(&mut hand, tick, 231 - tick);
+    }
+    assert!((arrives(&hand, 231) - 236.0).abs() <= 1.1, "{}", arrives(&hand, 231));
+    for tick in (230..400).step_by(2) {
+        hear(&mut hand, tick, 11);
+    }
+    assert!((arrives(&hand, 409) - 414.0).abs() <= 0.8, "{}", arrives(&hand, 409));
+    assert_eq!(hand.estimator.snaps(), 0);
+}
+
+/// A client whose datagrams leave three ticks apart is held four ticks further ahead than one
+/// that sends every tick.
+#[test]
+fn the_margin_aimed_at_follows_the_datagrams_sent() {
+    let rate = |spaced: u32, margin: i8| {
+        let mut hand = Hand::new();
+        for _ in 0..200 {
+            hand.estimator.sent(spaced);
+        }
+        hand.margin = margin;
+        hand.steady(0..100, 3);
+        let estimate = hand.estimator.estimate(hand.at(101)).expect("observed");
+        (estimate.rate_thousandths, estimate.snap)
+    };
+    assert_eq!(rate(1, 2), (1000, false));
+    assert_eq!(rate(3, 6), (1000, false));
+    assert!(rate(3, 4).0 > 1000 && rate(1, 4).0 < 1000);
+    // What was not sent for a while says nothing of how far apart they are.
+    assert_eq!(rate(u32::MAX, 8), (1000, false));
+}
+
+/// Every tick is one of simulation time: under a scale the received time advances by the
+/// server's ticks, a pause holds it at the tick it began at, and neither is a drift.
+#[test]
+fn a_time_scale_is_followed() {
+    let mut hand = Hand::new();
+    hand.steady(0..200, 3);
+    // Half speed from tick 200 on, told with the datagram of 200: a datagram every four.
+    hand.estimator.time_scale(hand.at(203), Tick(200), TimeScale { thousandths: 500 });
+    for tick in (200..260).step_by(2) {
+        let at = 203 + (tick - 200) * 2;
+        hand.hear(at, tick);
+        assert!(hand.received(at, tick).abs() < 0.3, "{}", hand.received(at, tick));
+        assert!((hand.received(at + 2, tick + 1)).abs() < 0.3);
+    }
+    // A pause from tick 260 on, told before the last datagram before it arrives.
+    let paused = 203 + 60 * 2;
+    hand.estimator.time_scale(hand.at(paused - 3), Tick(260), TimeScale::PAUSED);
+    let stood = hand.received(paused, 260);
+    assert!((-3.0..=0.0).contains(&stood), "{stood}");
+    assert_eq!(hand.received(paused + 6_000, 260), stood);
+    assert_eq!(hand.estimator.estimate(hand.at(paused + 6_000)).expect("observed").lead_ticks, 2.0);
+    // And on: the server's tick 262 arrives two ticks after the scale does.
+    hand.estimator.time_scale(hand.at(paused + 600), Tick(260), TimeScale::REAL_TIME);
+    for tick in (260..400).step_by(2) {
+        hand.hear(paused + 600 + tick - 260, tick);
+    }
+    assert!(hand.received(paused + 740, 400).abs() < 0.5);
+    assert_eq!(hand.estimator.snaps(), 0);
 }
 
 /// The margins of a stalled client tell of one drift for as long as it stands still, and a
@@ -289,6 +371,14 @@ fn a_server_that_says_anything_moves_nothing_past_the_bounds() {
                 _ => None,
             };
             let margin = (draws.below(4) != 0).then(|| draws.word() as i8);
+            match draws.below(16) {
+                0 => {
+                    let scale = TimeScale { thousandths: draws.below(4) as u32 * 500 };
+                    estimator.time_scale(now, Tick(draws.word() as u32), scale);
+                }
+                1..4 => estimator.sent(draws.word() as u32),
+                _ => {}
+            }
             let sample = ClockSample { tick: Tick(draws.word() as u32), round_trip, margin };
             estimator.observe(now, sample);
             let estimate = estimator.estimate(now).expect("observed");

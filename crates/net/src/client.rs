@@ -13,7 +13,6 @@
 
 mod steering;
 
-use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -42,6 +41,9 @@ struct Shared {
 enum ToNetwork {
     /// For [`Steering::sample`](steering::Steering::sample).
     Sample { tick: Tick, sample: PlayerInput },
+    /// [`ClientSession::clock`] gave a snap: for [`Steering::moved`](steering::Steering::moved).
+    /// The samples behind it are of the clock moved.
+    Moved,
 }
 
 /// How many staged frames may wait for [`ClientSession::poll`] before the network half
@@ -105,6 +107,19 @@ pub enum ClientEvent {
     Frame(Arc<StagedFrame>),
     /// The connection is over: the last event. The end is closed.
     Ended(Ended),
+}
+
+/// What [`ClientSession::clock`] reads, both of one state of the estimator.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ClockReading {
+    /// What paces the prediction world.
+    pub estimate: ClockEstimate,
+    /// The server time of the state a datagram arriving at that instant would carry
+    /// ([`ClockEstimator::received_time`](crate::clock::ClockEstimator::received_time)). A
+    /// frame samples the interpolation buffer at this less its sampling delay, six ticks by
+    /// default (D204), and never at the newest staged tick less a constant, which stalls at a
+    /// loss.
+    pub received: PresentationTime,
 }
 
 /// What a client's network half has counted.
@@ -172,7 +187,7 @@ impl<T: Transport> ClientNetwork<T> {
 pub struct ClientSession {
     shared: Arc<Shared>,
     /// The estimator's count of snaps as of the last estimate given.
-    snaps: Cell<u32>,
+    snaps: u32,
 }
 
 impl ClientSession {
@@ -183,28 +198,23 @@ impl ClientSession {
         todo!()
     }
 
-    /// The clock estimate at `now`, from the observations the network half had made by
-    /// its last pass; `None` before the first state datagram. Its `snap` is set once for
-    /// each time the estimator decided one, however often this is called and however many
-    /// observations lie between two calls, so a caller moves its clock at each estimate
-    /// that says so.
-    #[must_use]
-    pub fn clock(&self, now: Instant) -> Option<ClockEstimate> {
+    /// The clock at `now`, from the observations the network half had made by its last pass;
+    /// `None` before the first state datagram. The estimate's `snap` is set once for each time
+    /// the estimator decided one, however many observations lie between two calls, so a caller
+    /// moves its clock at each estimate that says so, before the next sample it gives. From
+    /// that answer on the estimator judges the clock anew, by what the server takes of the
+    /// samples given after it: a client that is still late or early, because the move did not
+    /// cure it or was not made, is told again. So this is for the one that moves the clock;
+    /// what others show of it they are given.
+    pub fn clock(&mut self, now: Instant) -> Option<ClockReading> {
         let estimator = self.shared.clock.read()?;
-        let estimate = estimator.estimate(now)?;
-        let snaps = estimator.snaps();
-        Some(ClockEstimate { snap: self.snaps.replace(snaps) != snaps, ..estimate })
-    }
-
-    /// The server time of the state a datagram arriving at `now` would carry, from the
-    /// same clone of the estimator as [`clock`](Self::clock)
-    /// ([`ClockEstimator::received_time`](crate::clock::ClockEstimator::received_time));
-    /// `None` before the first state datagram. A frame samples the interpolation buffer
-    /// at this less its sampling delay, six ticks by default (D204), and never at the
-    /// newest staged tick less a constant, which stalls at a loss.
-    #[must_use]
-    pub fn received_time(&self, now: Instant) -> Option<PresentationTime> {
-        self.shared.clock.read()?.received_time(now)
+        let mut estimate = estimator.estimate(now)?;
+        estimate.snap &= self.snaps != estimator.snaps();
+        self.snaps = estimator.snaps();
+        if estimate.snap {
+            self.shared.to_network.push(ToNetwork::Moved);
+        }
+        Some(ClockReading { estimate, received: estimator.received_time(now)? })
     }
 
     /// The client's own sample for `tick`, once a tick, ascending but where a resync moved

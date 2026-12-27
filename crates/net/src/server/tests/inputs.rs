@@ -137,6 +137,63 @@ fn the_events_a_tick_finds_are_reported_by_the_next_poll() {
     assert_eq!(end.poll(), []);
 }
 
+/// What the packer acknowledges is there for the tick after: the samples go to the session
+/// before their acknowledgement goes to the packer.
+#[test]
+fn a_datagrams_samples_are_handed_over_before_its_acknowledgement() {
+    let mut end = End::new();
+    let (mut bot, _) = end.admit(1, 1);
+    bot.sample(1);
+    let End { mut network, session, packer: _packer, now, .. } = end;
+    let shared = Arc::clone(&session.shared);
+    let is_input = |entry: &ToSession| matches!(entry, ToSession::Input { .. });
+    // The pump stands still where it tells the packer.
+    let telling = shared.to_packer.slot();
+    thread::scope(|scope| {
+        scope.spawn(move || network.pump(now));
+        until("the session to have the samples", || shared.to_session.count(is_input) > 0);
+        drop(telling);
+    });
+}
+
+/// A tick of a session whose end is over is given what waited, and tells nobody.
+#[test]
+fn a_closed_end_keeps_nothing_of_a_tick() {
+    let mut end = End::new();
+    let (mut bot, one) = end.admit(1, 1);
+    bot.input(2, vec![facing(2), facing(1)]);
+    end.pump();
+    end.applied();
+    end.inputs(1);
+    assert_eq!(end.applied(), [(one, 1, false, 1)]);
+    let End { network, mut session, packer: _packer, .. } = end;
+    drop(network);
+    assert!(session.closed());
+    let mut inputs = BTreeMap::new();
+    session.inputs(Tick(2), &mut inputs).expect("a tick after the last");
+    assert_eq!(inputs, [(player(1), received(2, 2))].into());
+    assert_eq!(session.shared.to_packer.count(|_| true), 0);
+}
+
+/// A server that stood still for a second finds what its client sent in time all at once, and
+/// the ticks it owes are given it.
+#[test]
+fn a_tick_that_catches_up_loses_nothing_that_came_in_time() {
+    let mut end = End::new();
+    end.inputs(9);
+    let (mut bot, _) = end.admit(1, 1);
+    let owed = 10..70;
+    for tick in owed.clone() {
+        let newest = tick + 2;
+        bot.input(newest, (0..8).map(|back| facing((newest - back) as u16)).collect());
+        end.pump();
+    }
+    assert_eq!(end.overflowed(), 0);
+    for tick in owed {
+        assert_eq!(end.inputs(tick), [(player(1), received(tick, tick as u16))].into());
+    }
+}
+
 /// A tick that stands still costs its connection samples past the cap, and the packer none
 /// of their acknowledgements; a packer that stands still the other way round.
 #[test]

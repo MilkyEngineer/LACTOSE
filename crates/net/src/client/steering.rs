@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use lactose_core::Tick;
 use lactose_input::PlayerInput;
 use lactose_net_host::packet::AckField;
-use lactose_sim::TICK_RATE_HZ;
+use lactose_sim::{TICK_RATE_HZ, TimeScale};
 
 use crate::clock::{ClockConfig, ClockEstimator, ClockSample};
 use crate::input::InputSender;
@@ -44,6 +44,8 @@ pub(crate) struct Steering {
     owed: u32,
     /// When the last one was sent.
     sent: Option<Instant>,
+    /// The newest tick sent, since the client's clock was last moved.
+    newest: Option<Tick>,
 }
 
 impl Steering {
@@ -56,6 +58,7 @@ impl Steering {
             packets_per_second: u32::from(packets_per_second),
             owed: 0,
             sent: None,
+            newest: None,
         }
     }
 
@@ -63,6 +66,28 @@ impl Steering {
     pub(crate) fn sample(&mut self, tick: Tick, sample: PlayerInput) {
         self.sender.push(tick, sample);
         self.owed = (self.owed + self.packets_per_second).min(MOST_OWED * TICK_RATE_HZ);
+    }
+
+    /// The session half gave a snap: the samples after this one's place in the mailbox are of
+    /// the clock moved, and no margin tells of it until the server has answered one.
+    pub(crate) fn moved(&mut self) {
+        self.sender.moved();
+        self.newest = None;
+    }
+
+    /// The server's scale from tick `from` on, of a message that arrived at `now`: of a
+    /// `ServerMessage::TimeScale`, and of a full frame for its own tick.
+    pub(crate) fn time_scale(
+        &mut self,
+        now: Instant,
+        from: Tick,
+        scale: TimeScale,
+        slot: &ClockSlot,
+    ) {
+        self.estimator.time_scale(now, from, scale);
+        if self.estimator.estimate(now).is_some() {
+            slot.write(self.estimator.clone());
+        }
     }
 
     /// Observes a state datagram that arrived at `now` and parsed, staged or not, and writes
@@ -90,7 +115,16 @@ impl Steering {
         }
         self.owed -= TICK_RATE_HZ;
         self.sent = Some(now);
-        self.sender.datagram(now, acks, out).is_some()
+        let has_new = self.sender.has_new();
+        let is_sent = self.sender.datagram(now, acks, out).is_some();
+        if let (true, Some(newest)) = (has_new, self.sender.newest()) {
+            let ticks = self.newest.map(|last| newest.0.wrapping_sub(last.0) as i32);
+            if let Some(ticks @ 1..) = ticks {
+                self.estimator.sent(ticks as u32);
+            }
+            self.newest = Some(newest);
+        }
+        is_sent
     }
 
     /// When [`datagram`](Self::datagram) has one due though no sample is given before then,

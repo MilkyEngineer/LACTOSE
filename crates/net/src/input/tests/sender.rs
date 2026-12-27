@@ -113,22 +113,22 @@ fn a_round_trip_is_measured_once_less_what_the_server_held() {
 }
 
 #[test]
-fn the_last_sixty_four_datagrams_are_remembered_over_the_wrap() {
+fn the_last_256_datagrams_are_remembered_over_the_wrap() {
     let start = Instant::now();
     let mut sender = InputSender::new();
     sender.push(Tick(1), PlayerInput::IDLE);
     sender.next = PacketSequence(u16::MAX - 69);
     let mut newest = sender.next;
-    for _ in 0..140 {
+    for _ in 0..330 {
         newest = sender.datagram(start, None, &mut Vec::new()).expect("a sample was pushed");
     }
-    assert_eq!(newest, PacketSequence(69));
+    assert_eq!(newest, PacketSequence(259));
     let later = start + Duration::from_secs(1);
     let measured = |sender: &mut InputSender, latest| sender.round_trip(later, ack(latest), 0);
-    assert_eq!(measured(&mut sender, 5), None, "the sixty-fifth");
-    assert_eq!(measured(&mut sender, 6), Some(Duration::from_secs(1)));
-    assert_eq!(measured(&mut sender, 69), Some(Duration::from_secs(1)));
-    assert_eq!(measured(&mut sender, 70), None, "never sent");
+    assert_eq!(measured(&mut sender, 3), None, "the 257th");
+    assert_eq!(measured(&mut sender, 4), Some(Duration::from_secs(1)));
+    assert_eq!(measured(&mut sender, 259), Some(Duration::from_secs(1)));
+    assert_eq!(measured(&mut sender, 260), None, "never sent");
 }
 
 /// The server's margin tells of the client's ticks from the first datagram acknowledged
