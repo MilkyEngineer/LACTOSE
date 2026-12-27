@@ -313,12 +313,14 @@ async fn walked(mut session: Session, form: Form, mut log: Log) -> Vec<StreamRef
             let joined = session.settle(session.joins(players().map(home))).await;
             entering(&format!("opening{suffix}"), &joined);
         }
-        let share = session.share;
+        // The share is of the starts, and a leave starts none.
+        let share = std::mem::replace(&mut session.share, [0; AllocTag::COUNT]);
         let mut leaving = Vec::new();
         for player in players() {
             leaving.extend(session.settle(Session::leaves(std::iter::once(player))).await);
         }
-        assert_eq!(session.share, share, "a share is of a start, and none starts here");
+        let left = std::mem::replace(&mut session.share, share);
+        assert_eq!(left, [0; AllocTag::COUNT], "a share read where no load starts");
         by_count_out(&format!("leaving{suffix}"), &leaving);
         assert_eq!(session.loaded().len(), 0, "nobody is left to hold a region");
         if suffix.is_empty() {
