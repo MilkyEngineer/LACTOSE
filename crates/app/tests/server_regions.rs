@@ -313,10 +313,12 @@ async fn walked(mut session: Session, form: Form, mut log: Log) -> Vec<StreamRef
             let joined = session.settle(session.joins(players().map(home))).await;
             entering(&format!("opening{suffix}"), &joined);
         }
+        let share = session.share;
         let mut leaving = Vec::new();
         for player in players() {
             leaving.extend(session.settle(Session::leaves(std::iter::once(player))).await);
         }
+        assert_eq!(session.share, share, "a share is of a start, and none starts here");
         by_count_out(&format!("leaving{suffix}"), &leaving);
         assert_eq!(session.loaded().len(), 0, "nobody is left to hold a region");
         if suffix.is_empty() {
@@ -328,12 +330,10 @@ async fn walked(mut session: Session, form: Form, mut log: Log) -> Vec<StreamRef
             figure("everyone_gone.records_bytes", kept);
         }
         session.settle(session.joins(players().map(home))).await;
-        let share = session.share;
         by_count_out(
             &format!("everyone_at_once{suffix}"),
             &session.settle(Session::leaves(players())).await,
         );
-        assert_eq!(session.share, share, "a share is of a start, and none starts here");
     }
 
     // One player alone, who joins and leaves: the whole ring in one step.
