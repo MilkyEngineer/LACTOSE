@@ -18379,6 +18379,59 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   - What would change it: a program that mounts a pack after its start (milestone 5, *What a table
     hold does not pin*); a region whose table is much larger than 129 entries, whose step would
     then be cut in parts.
+- Addendum (lane `save-paths`, 27 December 2026): *the disk-full and corrupt-save paths are built,
+  and a damaged section keeps its binds.*
+  - *`Source::Section` is `Log` under every table*, milestone 1's and milestone 2's too, where the
+    entry above says that every new source is `Stop` under the earlier tables. It is no session's
+    source: any world may start from a save, `Headless` and a shown server among them, and one
+    region that stays out is no reason to end a run whatever table the world was built with.
+  - *Where it is decided.* A section that `load` carried fails at one of two places, and
+    `lactose-app` hands both to the policy in the step that every driver of a server runs, so
+    `Server::step` and `frame` for a caller of its own, `Headless` and the shown server report
+    alike. The one is the wait before the simulation's step: each `StreamRefusal::Load` of a region
+    whose stored state is a `StoredRegion::Section`. The other is the sync point: the `LoadFailure`
+    of such a region, whose bundle the driver built and the world refused, as it refuses the second
+    of two regions that hold one entity. A wait that fails and keeps the server has reported too.
+    One that loses the server, by an unload's diff that failed or by the executor's shutdown, drops
+    what its polls refused: the driver's log line is all there is of it, and the run ends with the
+    wait's own error.
+  - *What is not a section's.* A cooked region's refusal, there being no section; a
+    `StoredRegion::Records`', which this process made at its own registry's schemas and no file ever
+    held; the refusals of a budget or a loader; `Cancelled`, the executor shutting down; and, under
+    `Anchored`, the `LoadFailure` of a region that is not requested when the step ends, since a
+    caller's entry for a region nobody is near is refused for the region and not for the section.
+  - *Once* is once a request. The driver tries a refused request again only when the region has left
+    the ring and is wanted again, which reads the section again and reports it again. Under either
+    control each entry a frame carries for the region asks anew and is reported anew, also while its
+    request stands.
+  - *A region the first step from a save waits for*, every saved region under `Directed` and a saved
+    pinned one under `Anchored`, is reported, and where the driver refused it that step fails, the
+    server kept. Where the world refused it the step returns `Ok` and the world steps on without the
+    region: the wait had the bundle it waited for, and the step has run when the refusal is known,
+    so there is no server at the save's tick to hand back. "Its region stays out alone" holds for a
+    region wanted later and for one the world refuses.
+  - *What `load` refused before D175 and no longer reads.* A counter that is not above a section's
+    runtime `NetId` loads, and the region's load moves the counter past it; one entity held by two
+    sections loads, and the world refuses the second region. No world's own save holds either, but
+    for a direct spawn under a `NetId` of a region the store still keeps, which `encode_save` cannot
+    see without decoding that section.
+  - *A damaged section's binds stand* (D142; the binds row, part 2). They are read from the block
+    beside the index before any section, so the world holds them from its start and nothing takes
+    them back. An owner in the region that is out is read by its predicted key from a region that
+    did load, and the next save states the same list. Dropping them would load that row under the
+    owner's `Net` key, a value no unsaved world held, and lose them for the build that can read the
+    section. Where the block's list is not the section's, the block's is the world's and the
+    section's decode is refused.
+  - *A section that is not the bytes its entry states* is refused at `load` with the whole file, as
+    D175 left it: ruled, for bytes that changed since they were written are a fault of the file. A
+    tool that recovers what it can reads the index and each section itself.
+  - *A failed directory sync is told from a save that is not in the slot* by the error's source, a
+    new type of `lactose-io`, `DurabilityUnknown`, and `DurabilityUnknown::is_cause_of(&error)`: its
+    kind is `Io`, which failures before the rename have too. No signature changed. `lactose-io`
+    gains the dev-only feature `test-hooks`, listed in `crate-tiers.toml`'s `[dev_only_features]`,
+    by which another crate's test fails a replace before its rename or after it. A replace that
+    fails before its rename removes its temporary as well as it can: what the removal leaves keeps
+    its disk space until the next process's first replace into the directory sweeps it.
 
 **D202. Only a push narrows: a SOUR mode after its baseline launches the tests that opened a session in it, a nightly and a named mode launch every test, and a session is a harness test's only way to its configuration** (§8.3, `tools/xtask`, `.github/workflows/nightly.yml`, `CLAUDE.md`, `docs/agents.md`)
 - Why: SOUR launched every test of the harness packages in every configuration. 116 of 1,553 open a

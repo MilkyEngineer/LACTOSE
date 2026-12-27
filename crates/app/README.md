@@ -146,7 +146,7 @@ which says whether the table has a session's rows.
 | Lane `server-net` | The frame of a server with clients in order, the seat rules, what a recorded run fixes, the driver's query, the handshake's values and the line it logs of them, and the policy's row for a drop | Module `net_server`, `handshake`; "The session", *A server with clients*, *Seats*, *A request's state*; `tests/session.rs`, section 2 |
 | Lane `client-worlds` | The replicated world and its steps, the pool, the hold and its limit, a region's tries and the holds they take on the store, the four faults and a region's standing, what is acknowledged and what is asked, each as a row of one table, the model of that table it ports over the real client, and the one older signature it changes | Module `hold`, `ClientOutput`; "The session", *A client's two worlds*, *A region's content*; `tests/content.rs`; `crates/asset-api/README.md`, "Residency", *A hold on a table*; `tests/session.rs`, section 3 |
 | Lane `hold`; `game-sim`'s mover (`net-scene`) | Readiness as the frame's field and the record a system reads; who puts the entries in | `crates/sim/README.md`, "Readiness"; "The session", *Seats*, *Readiness*; `crates/sim/tests/session.rs` |
-| Lane `save-paths` | A source for a saved section that cannot load | `Source::Section`, `Log`; `ErrorPolicy::MILESTONE_4` |
+| Lane `save-paths` | A source for a saved section that cannot load, `Log` under every table; what is counted once; what a caller of its own steps reads of it | `Source::Section`; "Saves and loads", *A corrupt save*, *A section that cannot load*, *A save that fails*; `tests/proof/damaged_save.rs`, `tests/proof/failed_save.rs`, `tests/frame/saved.rs` |
 | Lane `server-regions` | That a frame of joins with no readiness holds nobody, so its recorded stream stands | `crates/sim/README.md`, "Readiness", *Which worlds hold*; `tests/session.rs`, section 4 |
 | `lactose-app-server` (lane `server-bin`) | The order of a server's start and stop with its journal on, and what its transport is made with | `handshake`, `build_server`, `Server::start_journal`, `serve`, `NetServer::stop`, `Server::stop_journal`; `tests/session.rs`, section 5 |
 | `lactose-app-client` (lane `client-bin`) | The relay between the client end and `Client`, the world presentation reads remote entities from, a re-join, and how a `Stop` says why | `Client::push`, `ClientOutput::{request, ready, held}`, `Client::replicated`, `Client::rejoin`, `Client::stopped`; `tests/session.rs`, section 3 |
@@ -2455,9 +2455,12 @@ Without the third no frame is shed and `frame-pace` has no age at the display.
   | `Prediction { kept: true }` | `Resync` |
   | `Prediction { kept: false }` | `Stop` |
   | `Save` | `Log` |
+  | `Section` | `Log` |
   | `Cooked` | `Resync` |
 
-  A server failure stops whether or not the world was kept, because a server never rolls
+  `Section` is a row of every table, since a world built with any of them may start from a
+  save: one region stays out and the world runs ("Saves and loads", *A section that cannot
+  load*). A server failure stops whether or not the world was kept, because a server never rolls
   back and a prepare failure means an unjournaled edit removed what a system names: there
   is no state to go back to. A cooked-content failure in a client's fold resyncs because
   architecture section 14 makes a client-only asset failure a request for a resync rather
@@ -2478,7 +2481,7 @@ Without the third no frame is shed and `frame-pace` has no age at the display.
   | `Region { own: true }` | any | `Stop` |
   | `Save` | any | `Log`, as before |
   | `Load` | any | `Stop`, as before |
-  | `Section` | any | `Log` |
+  | `Section` | any | `Log`, as before |
   | `Journal` | any | `Log` |
   | `Net` | `Network` | `Disconnect` |
   | `Net` | any other | `Stop` |
@@ -2491,14 +2494,15 @@ Without the third no frame is shed and `frame-pace` has no age at the display.
   reconnect* is a seat taken, or a new join where the seat is gone ("The session",
   *Seats*), and `Client::rejoin` on the client. *A full disk* is `StorageFull` from
   `Source::Save`, and from `Source::Journal`: logged, and the server runs on, with its
-  last save in the slot and its journal ending before the failed segment. *A corrupt
-  save* is `InvalidData` or `VersionMismatch` from `Source::Load`, which starts no world,
-  and from `Source::Section`, where one region stays out and its section is carried
-  unchanged into the next save. None of the three rows reads the kind: the source decides
-  them. The first sketch of this table named `Source::Input` and `Response::Refuse`.
-  Neither exists: an input a client sent wrongly is refused in `lactose-net` and never
-  reaches this crate, and a join is refused by the transport's caps until milestone 5's
-  overload ladder.
+  last save in the slot and its journal ending before the failed segment ("Saves and
+  loads", *A save that fails*). *A corrupt save* is an error from `Source::Load`, which
+  starts no world, where the front or the bytes of a section are not what was written, and
+  from `Source::Section`, where one region stays out and its section is carried unchanged
+  into the next save, where they are and the section cannot load ("Saves and loads", *A
+  corrupt save*). None of the three rows reads the kind: the source decides them. The first
+  sketch of this table named `Source::Input` and `Response::Refuse`. Neither exists: an
+  input a client sent wrongly is refused in `lactose-net` and never reaches this crate, and
+  a join is refused by the transport's caps until milestone 5's overload ladder.
 - `ErrorPolicy::MILESTONE_2` is what `build_shown` builds with: milestone 1's
   rows, and one source more, the first whose response reads the error's kind.
 
@@ -3053,13 +3057,15 @@ D175" names what holds it.
     `Container::check_sections` runs over the records the session holds. A journal's
     `Checkpoint::binds` is `Container::binds` over the sections written.
   - A section that cannot load is found when its region is wanted, as
-    `StreamRefusal::Load` for that region alone; before D175 `load` found it before any
-    world existed.
+    `StreamRefusal::Load` for that region alone, or as the world's `LoadFailure`, which the
+    server gives the policy as `Source::Section` ("Saves and loads", *A section that cannot
+    load*); before D175 `load` found it before any world existed.
 - **The cooked-home check.** `load` no longer finds a cooked entity that one section
   spawns from the baseline while its home region, with no section in the file, still has
   it as a row: that takes every baseline of the layout. The world refuses the second of
   the two regions when it loads (`LoadFailure`); `refused` ends that load, and the region
-  is not offered again while the request stands.
+  is not offered again while the request stands. A region with a section is then told to
+  the policy as `Source::Section`.
 - **A start from a save.** `build_server` gives the driver the saved world's regions as
   its stored state and requests, at `RegionUrgency::PINNED`, each saved pinned region
   under `Anchored` and every saved region under `Directed`. The first step that runs the
@@ -3069,8 +3075,10 @@ D175" names what holds it.
   fails, the server kept and nothing stepped, with the kind of the lowest such region's
   refusal (`ResourceExhausted` for a budget's, `Unsupported` for `Loader`, `Load`'s own),
   and the next attempt is the first step again: a world started from a save does not step
-  without a region the save had loaded, and what `load` refused before any world existed
-  is refused here now. This replaces three milestone 1 rules
+  without the bundle of each region the save had loaded, and what `load` refused before any
+  world existed is refused here now. A bundle that entered and that the world refuses at the
+  sync point fails no step ("Saves and loads", *A section that cannot load*, *The
+  exception*). This replaces three milestone 1 rules
   (verification, the row on the store's frame-entry rule): no kept region loads `Frozen`
   with no table to wait for one; a pinned saved region's table need not be published
   before the build, only before the first step ends its wait; and the server still
@@ -3496,106 +3504,76 @@ a change to list, and each caller is in this repository)
 `RegionBaseline` and `Store`: a manifest and lock change, pushed alone (D125). The
 facade changes no manifest.
 
-**Saves and loads** (architecture sections 15.2, 15.3 and 15.5; D129;
+**Saves and loads** (architecture sections 15.2, 15.3, 15.5 and 19; D129, D175, D201;
 `crates/persist/README.md`; `crates/io/README.md`)
 
 - The store. A server holds the saved state of every region that is not loaded, in
-  `Server::kept`, as a `SavedRegion` (the records at the registry's schemas and the
-  baseline they were made against), so no region a save or an unload produced is lost
-  between saves. A region enters the store from a `Start::Loaded` saved world, or from the
-  export of its unload, which `Server::step` diffs with `RegionRecords::from_export` after
-  the step against the baseline the region had when it was exported: its
-  `Server::baseline` from before the step if it was loaded at the step's start (a
-  `Directed` unload runs before the frame's bundles), else the baseline of the bundle this
-  step loaded it with. Then every region `World::regions` holds after the step leaves the
-  store, and every region it does not leaves the baselines: the store is reconciled
-  against the world, never against the frame, because under `Anchored` the sync point
-  loads a frame's bundles before the region policy runs, so a bundle can load and its
-  region unload again in one step (a player joining, the server queuing the saved
-  neighbourhood, and the player's `Leave` arriving in the step that loads it), and under
-  `Directed` a region unloaded and reloaded in one frame whose reload bundle is refused is
-  not loaded after the step; either way the export is the region's saved state, and it
-  stays kept. The export of a region unloaded and reloaded in one frame and loaded after
-  it is not kept: the frame replaced it, as `crates/sim/README.md` says. So after every
-  step no region is both loaded and kept, and a region leaves the store only by being
-  loaded. A diff that fails (the registry and the schema table disagree, or the region
-  has no recorded baseline, `NotFound`) would lose that region's saved state: the step
-  finishes every other region's bookkeeping (the other exports, the baselines, the store,
-  the `Load` answers), then fails with the first such error in ascending region order and
-  `ServerError::server` `None`, so a server missing a region is never handed back to be
-  saved; the policy's response is `Stop`.
-- Reloads from the store. A kept region's `Load` is the streaming driver's: it reads the
-  stored records on a background task, brings them to the region's current baseline, and
-  bundles them with the table its hold pinned, and that bundle enters a later frame
-  ("Streaming", *A region's load*). A start from a save waits at its first step for every
-  region it must load, every saved region under `Directed` and every saved pinned region
-  under `Anchored`; one the store cannot give fails that step with its refusal's kind, or
-  `NotFound`, and the server is kept ("Streaming", *A start from a save*). A region
-  unloaded through `TickInput::unloaded` comes back when a frame names it in `loaded`
-  (next bullet).
-- A frame's own `loaded` entry for a region the store holds, or has queued, loads the
-  stored state: the entry lends its `mode` and, when `Some`, its `assets`; its `baseline`,
-  `overlay`, `resources` and `transient_resources` are dropped and logged at `info`, and
-  the baseline recorded for the region is the stored one. A stored state that cannot be
-  bundled (as at a request) is a `LoadFailure` at that step, the entry dropped and the
-  records kept. The rule is in that direction
-  because a saved region must not be lost by a caller that loads it fresh, which under
-  `Directed` is the only way to ask for it back; a reset to the cooked state is "Not in
-  this crate yet". `TickInput::loaded` is keyed by region, so there is no order between
-  the server's bundle and the frame's and no second bundle for the sync point to refuse:
-  one bundle goes in, and this rule says which.
-- Binds (D142). A server built `Start::Loaded` starts with the saved world's
-  binds. `build_server` reads them with `Loader::binds` over the records of every saved
-  region, the ones it queues for the first step and the ones that stay in the store
-  alike, and hands them to `SimulationBuilder::binds` beside the saved tick and counter,
-  so the world holds the bind of every saved entity with a predicted origin before any
-  region loads. A save writes an owner as its `NetId`, and a region loads to the bytes
-  its export read only in a world that holds its owners' binds: without them a row whose
-  owner resides in a region left in the store loads under the owner's `Net` key, where
-  the server that saved holds its predicted origin, and the resumed world hashes apart
-  from the one never saved until a player comes near enough for that region to load,
-  which is the normal resume under `Anchored` (`crates/persist/README.md`, "Binds";
-  `crates/sim/README.md`, "Saves and loads"). `load` makes the same call over the
-  sections it decoded, once migrated, and drops the result: a save whose sections bind one
-  prediction key to two `NetId`s fails there with `InvalidData`, before any world exists,
-  and a `SavedWorld` that a save point produced takes the same path at `build_server`,
-  which fails as `Loader::binds` or the builder does. Nothing else changes. A save
-  point's `SavedWorld` already holds every region the world has a bind for, loaded or
-  kept, so its binds need no field; the store answers a `Load` as before, and the world,
-  which held the owner's bind all along, loads the row under its origin. The journal
-  tooling records the same value at a checkpoint, `Loader::binds` over
-  `Server::save_point`'s regions, as `lactose_sim::journal::Checkpoint::binds`. All of this
-  reads the records of every saved region, which `load` and the store hold in memory at
-  milestone 1. A store that keeps unloaded regions' sections on disk cannot read them
-  this way: the binds then travel beside its index, and `build_server` takes them from
-  there (milestone 3; `crates/persist/README.md`, "Not in this crate yet").
+  `Server::kept`, which is the driver's `Streamer::stored`: a `StoredRegion::Section`, a
+  section of the save the session started from, which nothing has read, or a
+  `StoredRegion::Records`, the diff of an unload's export this process made. What enters it
+  and what leaves it, and when, is "Streaming", *Saves*, *What is stored*, and *An unload is
+  the save's code path*. No region is both loaded and kept, and no region a save or an
+  unload produced is lost between saves: a diff that fails would lose one, so it ends the
+  server with `ServerError::server` `None`, and a server that lacks a region is never handed
+  back to be saved.
+- Reloads from the store. A kept region's `Load` is the driver's ("Streaming", *A region's
+  load*). A start from a save waits at its first step for every region it must load, every
+  saved region under `Directed` and every saved pinned region under `Anchored` ("Streaming",
+  *A start from a save*). A region unloaded through `TickInput::unloaded` comes back when a
+  frame names it in `loaded` (next bullet).
+- A frame's own `loaded` entry for a region the store holds loads the stored state: the
+  entry lends its `mode`, its `baseline` and its `assets`, `None` included; its `overlay`,
+  `resources` and `transient_resources` are dropped, and that is logged at `info`
+  ("Streaming", *A caller's bundles*). A stored state that cannot be built is
+  `StreamRefusal::Load` at that step, the entry dropped and the stored state kept. The rule
+  is in that direction because a saved region must not be lost by a caller that loads it
+  fresh, which under `Directed` is the only way to ask for it back; a reset to the cooked
+  state is "Not in this crate yet".
+- Binds (D142). A server built `Start::Loaded` starts with every bind of the save,
+  `SavedWorld::binds`, which `build_server` hands to `SimulationBuilder::binds` beside the
+  saved tick and counter, so the world holds the bind of every saved entity with a predicted
+  origin before any region loads. From a file they are the block's, beside the index, and no
+  section is read for them; from a save point they are those of the records and of the
+  sections still carried, joined. A save writes an owner as its `NetId`, and a region loads
+  to the bytes its export read only in a world that holds its owners' binds: without them a
+  row whose owner resides in a region left in the store loads under the owner's `Net` key,
+  where the server that saved holds its predicted origin, and the resumed world hashes apart
+  from the one never saved until a player comes near enough for that region to load, which
+  is the normal resume under `Anchored` (`crates/persist/README.md`, "Binds";
+  `crates/sim/README.md`, "Saves and loads"). One prediction key bound to two `NetId`s, or
+  one `NetId` to two keys, is `InvalidData`: of a file at `load`, before any world exists, of
+  a live world at its save point, the server kept.
 - `Server::save_point` is `Simulation::save_point`, by value, then one
   `WorkerClass::Background` task per exported region running
   `RegionRecords::from_export(&export, &baseline, &schemas)` with the region's
-  `Server::baseline`, joined in ascending region order, and beside them every kept
-  region's `SavedRegion`, shared: a `SavedWorld` at the save's tick holding every region,
-  loaded or kept. A loaded region with no recorded baseline (one created through
-  `Simulation::world_mut`) is `NotFound`; a failed export or diff hands the server back
-  unchanged. A `SavedWorld` is also what `load` produces and what `Start::Loaded` takes, so
-  a save point can start a server with no file between.
+  `Server::baseline`, and beside them every kept region's stored state, shared: a
+  `SavedWorld` at the save's tick holding every region, loaded or kept, and every bind.
+  What it waits for is "Streaming", *Saves*. A loaded region with no recorded baseline (one
+  created through `Simulation::world_mut`) is `NotFound`; a failed export or diff hands the
+  server back unchanged. A `SavedWorld` is also what `load` produces and what
+  `Start::Loaded` takes, so a save point can start a server with no file between.
 - `Server::encode_save(executor, saved)` first runs `Container::check_sections` over the
-  header and every region's records on the calling thread, since `assemble` never reads the
-  records: a save the next start's `load` would refuse (a runtime `NetId` at or above the
-  counter, which the world's own export never holds since the world keeps its counter above
-  every runtime `NetId` it is given, D142; one entity held by two regions) fails there with
-  no task spawned. Then it spawns one `WorkerClass::Background` task per region of
-  `saved.regions`, each `records.encode_section()`, and once every task resolved,
-  `Container::assemble(&ContainerHeader::new(saved.tick, saved.next_net_id, schemas.hash()),
-  sections)` with the sections in ascending region order and this world's `Server::schemas`.
-  The future fails as `persist` fails and writes nothing, so under `Headless::save` the slot
-  keeps the previous save and the policy logs (`Source::Save`, `Log`). The world is not
-  touched: the encode runs beside the next frame.
+  header and the records the session holds, on the calling thread, since `assemble` never
+  reads them: a save with a runtime `NetId` at or above the counter, which the world's own
+  export never holds since the world keeps its counter above every runtime `NetId` it is
+  given (D142), or with one entity held by two regions, fails there with no task spawned.
+  A carried section is not in that check, which would have to decode it. The save that wrote
+  it checked it against that save's other regions; against this session's records a world's
+  own exports hold nothing of it, since the world has had the file's counter and its binds
+  from the start and allocates no `NetId` the section holds. What can is a direct spawn
+  through `Simulation::world_mut` under a `NetId` of a region the store still keeps, a bound
+  one of a region that was refused among them: it is saved, and from then on the world
+  refuses the second of the two regions wanted, also in a build that could read the section.
+  Game code spawns under allocated `NetId`s. Then one
+  `WorkerClass::Background` task per region encodes the records with the region's table, or
+  takes a `StoredRegion::Section` as it is, and once every task resolved
+  `Container::assemble` writes the sections in ascending region order. The future fails as
+  `lactose-persist` fails and writes nothing. The world is not touched: the encode runs
+  beside the next frame.
 - `Server::schemas` is `SchemaTable::from_registry(types.registry())` built once at
   `build_server`, so every save and relevance message of the world is written with the
   table the world was built with. `Server::baseline(region)` is the baseline of the bundle
-  that loaded the region, while it is loaded; it moves into the region's `SavedRegion` at
-  the unload and a reload records the reloading bundle's. Milestone 3 replaces the table
-  with the store's answer by hash and the signature is unchanged.
+  that loaded the region, while it is loaded.
 - The slot is written with `lactose_io::Io::replace(slot, bytes)` and nothing here wraps
   it: its contract (`crates/io/README.md`, "The atomic replace") is the slot's contract,
   the order of replaces per path, the `ReplaceFailed` that hands the bytes back and the
@@ -3604,31 +3582,108 @@ facade changes no manifest.
   `Io::create_dir_all` when it is `Some`, so a save never fails `NotFound` for a missing
   directory the binary meant to have; `Headless::shutdown` shuts the pool down before the
   executor, as `io` requires.
-- `load(game, bytes, cooked)` runs on the calling thread before any world exists:
-  `game.types()`, `SchemaTable::from_registry`, `game.migrations()`, `Container::decode`
-  over the whole file (which refuses, with `InvalidData`, a counter not above a runtime
-  `NetId` a section spawns and one entity held by two sections: the checks across
-  sections, `crates/persist/README.md`, "The container"), then every section's baseline
-  from `cooked.baseline(records.baseline_hash)`, then the check that needs them: a
-  `SpawnFromBaseline` of a cooked `NetId` that another section's baseline holds as a row,
-  where that section has no `Destroy` of it, is `InvalidData` naming both regions, since
-  the second region's load would find the entity live. Then for each section in ascending
-  region order `Loader::bundle(&records, baseline, RegionMode::Frozen, None)` to validate
-  the section (the bundle is dropped), and `Loader::migrate(&records)` as the entry's
-  records, so a save that cannot load fails at load and a kept region is re-saved at the
-  registry's schemas without a reload between. Then `Loader::binds` over the migrated
-  records of every section, its result dropped ("Binds" above; D142).
-  The first error ends the load with nothing built and nothing to undo. The result's
-  `tick` and `next_net_id` are the builder's; its `regions` are the store's. A save
-  carries no session state, so every player joins again through `TickInput::sessions`,
-  and under `Anchored` the regions they stand in come back from the store as the policy
-  requests them.
-- `Headless::save(slot)` is the three calls in turn from the calling thread, each blocked
-  on. A failed save copy is `Source::Server`, `Stop`: the error is returned and the server
-  is as it was. A failed encode or replace is `Source::Save`, `Log`: the error is returned
-  and the world is unchanged; the slot holds the previous save unless `Io::replace` failed
-  after its rename, as its contract states, and the bytes a `ReplaceFailed` hands back are
-  dropped, since a tool retries by saving again.
+- `load(game, bytes)` runs on the calling thread before any world exists and reads the
+  front of the file and nothing of what a section holds: `Container::index_len` and
+  `Container::index`, `ContainerIndex::binds`, and `Container::carry` for every entry, which
+  checks the section's length and its hash and decompresses nothing. It decodes no section,
+  migrates none and fetches no baseline. The result's `tick` and `next_net_id` are the
+  builder's; its `regions` are the store's, each a `StoredRegion::Section`. A save carries
+  no session state, so every player joins again through `TickInput::sessions`, and under
+  `Anchored` the regions they stand in come back from the store as the policy requests them.
+- *A corrupt save* is met at one of three places, by what is damaged.
+  - *At `load`, which starts no world*: a front that cannot be read (a file that is no
+    save, one of another container format, a block whose hash does not hold, a file cut
+    inside it), binds that contradict each other, and a section that is not the bytes its
+    entry states, by length or by hash. The last is refused for the whole file and not for
+    its region, although the other sections could be read: bytes that changed since they
+    were written are a fault of the file, and `carry` hands on no section it cannot vouch
+    for. The error names what is damaged, the region where it is a section; the policy hears
+    `Source::Load`, `Stop`; the first error ends the load with nothing built.
+  - *When its region is wanted, which keeps that region out alone*: a section whose hash
+    holds and which cannot load, by the driver's refusal or, where the driver built its
+    bundle, by the world's at the sync point: the next bullet.
+  - Two faults that `load` refused before D175 are met at the last of the three, since they
+    show only in what the sections hold. *A counter that is not above a runtime `NetId` of a
+    section* loads: the world moves its counter past the `NetId` when the region does, and
+    refuses the region only if the `NetId` was allocated to another entity before that.
+    *One entity held by two sections* loads until both regions are wanted, and the world
+    refuses the second. No world's own save holds either, but for the direct spawn that
+    `encode_save`'s bullet names.
+- *A section that cannot load.* It does not decode, migrate, rebase or bundle, or the
+  baseline the layout names for its region, or an asset its residents need, is in no pack
+  or fails to load: the driver ends that region's load as `StreamRefusal::Load`. Or it holds
+  what the world cannot take in beside what it has, an entity of another region that is
+  loaded: the world refuses the bundle at the sync point, a `LoadFailure`. Either way the
+  server gives the policy the error as `Source::Section`: `Log` under every table.
+  - *Where.* In the one wait every step makes, and after the simulation's step, which every
+    driver of a server runs too: so under `Server::step` and `Server::frame` for a caller of
+    its own, `Headless::step` and `Headless::run`, and a shown server's steps and frames
+    alike, whether or not the caller reads `StepOutput`. A wait that fails and keeps the
+    server has reported too. One that loses the server, by an unload's diff that failed or
+    by the executor shutting down, drops what its polls refused: the driver's log line is
+    all there is of it, and the run ends with the wait's own error.
+  - *Which.* A `Load` refusal, or a `LoadFailure`, of a region whose stored state is a
+    `StoredRegion::Section`. A cooked region's is not, there being no section, nor is a
+    `StoredRegion::Records`': those were made by this process at its own registry's schemas
+    and were never in a file, so what refuses them is no damage to a save. Each of those two
+    stays what it was, a value in the step's output and a line in the log. Nor are
+    `StreamRefusal`'s other variants, which refuse a budget or a loader and say nothing of
+    the section, or `Cancelled`, the executor shutting down. Nor, under `Anchored`, is the
+    `LoadFailure` of a region that is not requested when the step ends: a caller's entry for
+    a region nobody is near is refused for the region ("not wanted") and not for the
+    section, and a region the same step cancelled has nobody waiting for it. A caller's
+    entry for a region inside the release radius that was never requested is passed over
+    with them, whatever refused it.
+  - *Once a request.* A refused request stands and is not tried again, so the policy hears
+    of the region once, however many steps follow. When the region has left the ring and is
+    wanted again that is a new request: the section is read again, in case what was missing
+    has been published, and reported again if it is refused again. Under either control
+    each entry a frame carries for the region asks anew and is reported anew, also while
+    the region's request stands.
+  - *What the world does.* The region stays out, requested and not loaded; the world steps
+    on and loads the regions around it. A join into it stays held, as one into any region
+    that has not loaded does (`crates/sim/README.md`, "The input sync point").
+    The stored state stays as `load` carried it, so the next save writes the section and
+    its entry byte for byte as the file had them, but for where in the file it lies, and a
+    server started from that save refuses it the same. A build that can read it, or a pack
+    that holds what it lacked, loads it with nothing lost.
+  - *Its binds stand.* They are the block's, read before any section, and a section that
+    cannot load takes none of them back: the world holds `predicted origin -> NetId` for
+    each, an owner in the region is read by its predicted key from a region that did load,
+    as the world that saved it read it, although the owner itself is not there, and the
+    next save's block states the same list. Dropping them would load such a row under the
+    owner's `Net` key, a value no unsaved world held, and lose the binds for the build that
+    can read the section. Where the block's list for a region is not the section's own, the
+    block's is what the world holds from its start; the section's decode compares the two
+    and is refused (`InvalidData`), so the region stays out as any other, and the next save
+    carries the block's list. The two are never merged.
+  - *The exception is a region the first step waits for* ("Streaming", *A start from a
+    save*): every saved region under `Directed`, a saved pinned one under `Anchored`. The
+    policy hears `Source::Section` for it as for any other, and where it was the driver that
+    refused it the step then fails, `Source::Server { kept: true }`, `Stop`, naming the
+    region, as often as it is tried. Where it was the world, the first step returns `Ok` and
+    the world steps on without the region: the wait had the bundle it waited for, and the
+    step has run when the refusal is known, so there is no server at the save's tick to hand
+    back. A caller that must have every such region reads `failures.loads` of that step.
+- *A save that fails* leaves the world as it was, and the server steps on, with one
+  exception beside the executor's shutdown: a save point that finds the diff of an unload
+  failed ("Streaming", *Saves*) has lost that region's state, and hands no server back.
+  `Headless::save(slot)` is the save point, the encode and the replace in turn from the
+  calling thread, each blocked on. A failed save copy is `Source::Server`, `Stop`: the
+  error is returned. A failed encode or replace is `Source::Save`, `Log`: the error is
+  returned, and the bytes a `ReplaceFailed` hands back are dropped, since a tool retries by
+  saving again.
+  - *Before the slot is renamed over*, a full disk (`StorageFull`) as any other failure: the
+    slot holds the previous save byte for byte, and a later save into it is an ordinary save.
+    The temporary is removed as well as it can be: where the removal fails too it stays,
+    with the disk space it took, until the first replace into the directory of the next
+    process sweeps it (`crates/io/README.md`, "The atomic replace").
+  - *After it*, when the directory's sync fails: the new save is in the slot, whole, and
+    whether it outlasts a loss of power is unknown. The kind is `Io`, which other failures
+    have too, so a caller that must know which save the slot holds asks
+    `lactose_io::DurabilityUnknown::is_cause_of(&error)`; the policy's log line says that the
+    slot "was replaced but syncing its directory failed: its durability is unknown". Saving
+    again is the remedy for both.
 
 **Relevance** (architecture section 9.3; `crates/net-api/README.md`)
 
@@ -5225,6 +5280,31 @@ row is still owed. The third is what its brief holds it to beside the tests.
 | `Headless::start` awaits every `Mount` before it asks the store for anything, the layout's request included, and before the world is built; SOUR's sessions run the store with `MemoryBudget::UNBOUNDED`, and with the IO window set before the first hold and never changed; the wait's two checks, each an `error` log, a counter and a `debug_assert!`; every helper that opens a SOUR recorder for a world of this crate's asserts `StreamPace::Lockstep` first | *What `Lockstep` asks of the store*, *What the wait checks* |
 | The collision mesh's loader: in `simulation_loaders()` from whichever of `stream-impl` and `collision-impl` merges second | `the_loader_list_names_every_simulation_kind_of_the_engine` |
 
+## Proof for a damaged save and a failed one
+
+"Saves and loads", *A corrupt save* to *A save that fails*. The policy's calls are counted by
+the events `ErrorPolicy::decide` logs, and no test follows how long a load takes.
+`tests/proof/damaged_save.rs` but where a row names another file.
+
+| Test | The rule it fails without |
+|---|---|
+| `a_section_that_cannot_load_keeps_its_region_out_and_is_carried_into_the_next_save` | *A section that cannot load*, for five damages: bytes that decode to nothing, a schema no migration reaches, a record its baseline refuses, a baseline and an asset no pack holds. A player joins into the region; the refusal reaches the policy once over the steps that follow and with a second player beside it; the region stays out, the world steps on and loads the regions around it; the section's bytes, its entry and its binds are the same in the next save, from which a second server starts and does the same |
+| `a_damaged_region_asked_for_again_is_reported_again` | *Once a request*: a second visit is a second report, and leaving is none |
+| `a_frames_entry_for_a_damaged_region_is_reported_anew` | *Once a request*: under `Anchored`, while the region's request stands refused, each entry a frame carries for it is one more report, and the steps between are none |
+| `the_refusal_of_a_cooked_region_or_of_kept_records_is_no_sections` | *Which*: a cooked region's load refused and that of a region stored as records are values, and the policy is not asked |
+| `a_damaged_section_the_first_step_waits_for_is_reported_and_fails_the_step` | *The exception*, the driver's refusal: one report, and the step fails with the server kept as often as it is tried |
+| `a_section_the_world_refuses_is_reported_and_carried_too` | *A corrupt save*, the third place, and one entity held by two sections: a splice that `encode_save` writes and `load` carries; the world refuses the second region at the sync point, the policy hears of it once a visit, and the next save has the section, its entry and its binds as they were |
+| `a_first_step_whose_section_the_world_refuses_reports_it_and_steps_on` | *The exception*, the world's refusal, with both regions pinned and under `Directed`: one report, `Ok`, and the world steps on without the region |
+| `a_saved_region_that_nobody_wants_is_no_sections_failure` | *Which*: a caller's entry for a saved region outside every ring is a `LoadFailure`, the policy is not asked, and the region loads when a player joins it |
+| `a_load_the_shutdown_cuts_off_is_no_sections_failure` | *Which*: the loads of whole sections cut off by the executor's shutdown are refused as `Cancelled`, and the policy is not asked |
+| `the_headless_steps_and_runs_report_a_damaged_section_too`, `a_shown_server_reports_a_section_that_cannot_load_and_draws_on` (`tests/frame/saved.rs`) | *Where*: `Headless::step`, `Headless::run`, a shown server's steps and its paced frames, beside the `Server::step` of the rows above |
+| `a_front_or_a_hash_that_does_not_hold_fails_the_load` | *At `load`*: seven damages, each with its kind, the part the error names, one `Source::Load` that answers `Stop` and no `Source::Section` |
+| `a_region_that_stays_out_keeps_its_binds` | *Its binds stand*: the bind is in the world before any step and after the refusal, an owner in the region that is out is read by its predicted key from the pinned region, and two saves in a row state the same list |
+| `a_block_list_that_is_not_its_sections_is_the_worlds_and_the_region_stays_out` | *Its binds stand*, the block's list and not the section's |
+| `a_full_disk_is_logged_and_leaves_the_slot_and_the_server` (`tests/proof/failed_save.rs`) | *A save that fails*, before the rename: `StorageFull`, `Log`, the slot the previous save byte for byte, no temporary, the server stepping on, a later save into the slot. The pool's hook fails the temporary's sync (`crates/io/README.md`, "Verification") |
+| `a_directory_sync_that_fails_is_told_from_a_save_that_is_not_in_the_slot` (`tests/proof/failed_save.rs`) | *A save that fails*, after the rename: the new save is in the slot, the log line says that its durability is unknown, and `DurabilityUnknown::is_cause_of` tells it from an `Io` failure that left the slot |
+| `every_table_logs_a_saved_section_that_cannot_load` (`tests/session.rs`) | `Source::Section` is `Log` under each table, whatever the kind |
+
 ## Proof for D190
 
 Criterion 5(a) of the milestone 3 plan: `game-sim`'s walk (`game/game-sim/README.md`, "The
@@ -5364,7 +5444,7 @@ timing:
 | The fold before each step | A client that runs no frame for four periods, or six with a lead of two, then takes the queued frames in one of `CATCH_UP_CAP` ticks: a region the server unloads or loads (its table resident) in the frame due at the first step (the control), the second, the third or the last is unloaded, or loaded `Simulated` with its table, with no resync then or in twenty frames after; an `Irrelevant` and a `Relevant` of one region at two steps apply in the steps' order, both ways round, with no bundle refused, a table one step after its region makes it `Simulated`, and a full frame at the second step loads exactly its regions; a fold that fails at the second or last step is logged once and resyncs the content once, at the world's own tick after the steps, the pacer's deadline unchanged, and the row the first step's frame corrected keeps its correction; two folds that fail in one frame, the first step's among them or not, are logged twice and resync once |
 | The store | A region unloaded under `Directed` is in `kept` after the step and not in `baselines`; a frame that loads it fresh loads the stored state with the frame's mode and table, `info` logged; a `save_point` after the unload holds it; under `Anchored`, a saved world of N regions with one pinned, started `Loaded`, loads the pinned region at the first step, reports no refusal, and after a `Join` into a saved region the lifecycle's `Load` is answered from the store at the next step and the region leaves `kept`; a world resumed that way matches the one that was never saved, counter and hash, at every tick; such a resume fails at `build_server` with `NotFound` when the pinned region has no table and with the pin's error when its pin fails, and under `Directed` a pin failure at the build fails it while a missing table loads the region with none; a save after K ticks holds every one of the N regions; join then leave: a saved world of 25 regions started `Loaded` under `Anchored`, a `Join` whose `Load`s the store answers, and the player's `Leave` in the step that loads the 25 bundles, so every bundle is accepted and its region unloaded again in one step: all 25 are in `kept` after that step, none in the baselines, and a save then holds all 25; under `Directed`, a region unloaded and reloaded in one frame whose reload bundle is refused is in `kept` with its export's records and not in the baselines, and one whose reload is accepted is loaded, not kept, with the reloading bundle's baseline; an unload whose diff fails (a region created through `Simulation::world_mut`, no baseline) fails the step with `NotFound` and `server: None`; a kept region whose table cannot be pinned at a store answer is no refusal: it loads `Frozen` with no table and takes one through `TickInput::assets`; a region is never both loaded and kept |
 | Baselines | A region loaded, unloaded and saved is diffed against the bundle it was loaded with, also when its reload in the same frame is refused; a refused bundle records nothing; a reload records the reloading bundle's baseline |
-| Save and load | `save_point`, `encode_save`, `Io::replace` into a temporary directory, `load`, a `Start::Loaded` headless app stepped K ticks against the original stepped K more: equal hashes; the same through a `SavedWorld` with no file; a `Start::Loaded` with a corrupt section fails at `load`; a failed replace leaves the previous file; `tests/proof/cross_section.rs`: a direct runtime spawn above the counter fails `encode_save` with nothing written and the last save still loads, and a splice of a section spawning a cooked entity from the baseline with a home section that leaves the row unchanged (frozen) or changes it (simulated) is refused by `load` naming both regions, while each play's own save loads |
+| Save and load | `save_point`, `encode_save`, `Io::replace` into a temporary directory, `load`, a `Start::Loaded` headless app stepped K ticks against the original stepped K more: equal hashes; the same through a `SavedWorld` with no file; a section whose hash does not hold fails at `load`; a failed replace leaves the previous file ("Proof for a damaged save and a failed one" has both paths whole); `tests/proof/cross_section.rs`: a direct runtime spawn above the counter moves the counter past it, so the save encodes and loads and the next server allocates above it, and a splice of a section spawning a cooked entity from the baseline with a home section that leaves the row unchanged (frozen) or changes it (simulated) loads, and the world refuses the second of the two regions at the first step, while each play's own save loads |
 | Refusals | A bundle for a loaded region is a `LoadFailure` in `StepOutput::failures` and in `FrameOutput::failures`; a session event the applier refuses, or a `Join` for a region the atlas lacks under `Anchored`, and an asset failure the frame carries appear the same way; `is_empty` otherwise |
 | The client's frame | Over the proof's game: a full frame folded loads exactly its regions; a kept failure keeps the client and the next frame resyncs on entry and reports it; `clock` with `snap` resyncs at the next frame; a fold whose `Cooked` fails resyncs at the world's own tick with the pacer's deadline unchanged, and a failing frame that stays queued through a 120-frame pause resyncs once, not per frame, while a newer failing frame resyncs again; `build_client` under `Anchored` is `InvalidData`; after a backward resync the re-predicted ticks step with the history's samples and the sampler is not called; a stale estimate with `Behind` resyncs to at least `server + lead`, and `TooOld` to at least its `frame + lead`; an estimate taken, then a replicated pause of 120 frames and an unpause, then a resync with no hint lands at the estimate plus the ticks the pacer granted plus the lead, not the pause's length further; the history holds the last eight samples |
 | The fold's mode | A server and a client in one process, the server sent each tick the claimed entity's exact rows and the samples the client predicted with: after the join's full frame is folded the region is `Simulated`, the claimed counter stands ahead of the server's by exactly the ticks the client leads by, and the only correction in 60 frames is the first frame of the fold's tick restoring that tick (the full frame carries the join's rows, which the fold places `lead` ticks later); the same over 240 frames with the player a dynamic body falling onto a fixed slab, which rests at the server's height; a relevance message with no table folds the region `Frozen`, and the frame that brings the table as `RegionChange::Assets` makes it `Simulated`; a full frame after the table, or an `Irrelevant` between the table and a `Relevant` with none, in one fold, leaves the region `Frozen` with no table; a region the server holds `Frozen` with its table published folds `Frozen`, the client's counter stands where the server's does and no frame of 60 corrects it; a `Mode` behind an `Irrelevant` and a `Relevant` of one step applies, one for a region not loaded or behind an `Irrelevant` alone is dropped, and one ahead of a full frame of the step gives way to that frame's document; the mode is the same whichever of the table and the server's mode comes first |

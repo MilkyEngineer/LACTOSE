@@ -244,9 +244,11 @@ impl Headless {
     /// each blocked on in turn. A failed save copy is `Source::Server`, `Stop`: the error
     /// is returned and the server is as it was. A failed encode or replace is
     /// `Source::Save`, `Log`: the error is returned, the world is unchanged, and the slot
-    /// holds the previous save unless `Io::replace` failed after its rename, as its
-    /// contract states (`crates/io/README.md`, "The atomic replace"); the bytes a
-    /// `ReplaceFailed` hands back are dropped, since a tool retries by saving again.
+    /// holds the previous save, unless the replace failed after its rename: the new save is
+    /// then in the slot with its durability unknown, which
+    /// `lactose_io::DurabilityUnknown::is_cause_of` tells of the error (`README.md`, "Saves
+    /// and loads", *A save that fails*). The bytes a `ReplaceFailed` hands back are dropped,
+    /// since a tool retries by saving again.
     pub fn save(&mut self, slot: PathBuf) -> Result<()> {
         let server = self.server.take().ok_or_else(torn)?;
         let (server, saved) = match self.executor.block_on(server.save_point(&self.executor)) {

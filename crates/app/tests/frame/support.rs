@@ -20,10 +20,10 @@ use std::time::{Duration, Instant};
 use game_sim::Orbit;
 use lactose_app::{
     CookedWorld, CrateRegistration, Draw, Finished, FrameCounts, FrameTime, Game, PresentLane,
-    PresentReport, PresentSide, Region, RegionScene, RenderSide, Rendered, Server, Shown,
-    ShownError, ShownKept, ShownOutput, ShownStats, Start, StepOutput, Stopped, StreamConfig,
-    StreamPace, Submitted, TICK_PERIOD, TargetIndex, WorldConfig, build_server, build_shown,
-    show_again,
+    PresentReport, PresentSide, Region, RegionScene, RenderSide, Rendered, SavedWorld, Server,
+    Shown, ShownError, ShownKept, ShownOutput, ShownStats, Start, StepOutput, Stopped,
+    StreamConfig, StreamPace, Submitted, TICK_PERIOD, TargetIndex, WorldConfig, build_server,
+    build_shown, show_again,
 };
 use lactose_asset_api::{Asset, AssetId, AssetKind, AssetRef, AssetSet, UntypedHandle};
 use lactose_bundle::Baseline;
@@ -168,11 +168,16 @@ impl Asset for Stand {
 /// The frames of a world the driver loads the region for: player 1's join in the first,
 /// nothing after.
 pub fn joined() -> Box<dyn FnMut(Tick) -> Option<TickInput> + Send> {
+    joined_into(REGION)
+}
+
+/// [`joined`]'s frames, the join into `region`.
+fn joined_into(region: RegionId) -> Box<dyn FnMut(Tick) -> Option<TickInput> + Send> {
     let mut first = true;
     Box::new(move |_| {
         let mut input = TickInput::default();
         if std::mem::take(&mut first) {
-            input.sessions.insert(PlayerId(1), SessionEvent::Join { region: REGION });
+            input.sessions.insert(PlayerId(1), SessionEvent::Join { region });
         }
         Some(input)
     })
@@ -781,7 +786,7 @@ impl Rig {
         if let Some(retention) = setup.log_retention {
             config.log_retention = retention;
         }
-        Self::build(executor, script, &setup, config, CookedWorld::empty(), frames)
+        Self::build(executor, script, &setup, config, CookedWorld::empty(), Start::Fresh, frames)
             .expect("the shown world")
     }
 
@@ -791,7 +796,7 @@ impl Rig {
         let config = WorldConfig { stream, ..WorldConfig::shown() };
         let frames = frames(&Arc::new(InMemory::new(REGION)?));
         let (script, setup) = (Arc::new(Script::default()), Setup::new(2, false));
-        Self::build(executor, script, &setup, config, CookedWorld::empty(), frames)
+        Self::build(executor, script, &setup, config, CookedWorld::empty(), Start::Fresh, frames)
     }
 
     fn build(
@@ -800,11 +805,12 @@ impl Rig {
         setup: &Setup,
         config: WorldConfig,
         cooked: CookedWorld,
+        start: Start,
         frames: Box<dyn FnMut(Tick) -> Option<TickInput> + Send>,
     ) -> Result<Self> {
         let (lane, present) = present_thread(Arc::clone(&script));
         let render = Box::new(ScriptedRender::new(Arc::clone(&script), setup.shared));
-        let shown = build_shown(&executor, &GAME, config, Start::Fresh, cooked, render, lane)?;
+        let shown = build_shown(&executor, &GAME, config, start, cooked, render, lane)?;
         let (present, shared) = (Some(present), setup.shared);
         Ok(Self { executor, script, shown: Some(shown), frames, present, queued: 0, shared })
     }
@@ -840,10 +846,39 @@ impl Rig {
         let config = streamed(WorldConfig::shown(), &shown_store.cooked);
         let script = Arc::new(Script::default());
         let setup = Setup::new(frame_workers, false);
-        let rig =
-            Self::build(executor, script, &setup, config, shown_store.cooked.clone(), joined())
-                .expect("the shown world");
+        let rig = Self::build(
+            executor,
+            script,
+            &setup,
+            config,
+            shown_store.cooked.clone(),
+            Start::Fresh,
+            joined(),
+        )
+        .expect("the shown world");
         (rig, headless, [shown_store, headless_store])
+    }
+
+    /// A shown world resumed from `saved`, given the hash of the one baseline its regions
+    /// have: over a store of [`REGION`] and `beside`, `Anchored` with the first pinned, under
+    /// `Lockstep`, player 1 joining into `beside` in the first frame. With the store's owner,
+    /// which outlives the world.
+    pub fn resumed(beside: RegionId, saved: impl FnOnce(u64) -> SavedWorld) -> (Self, Packed) {
+        let executor =
+            Executor::builder().frame_workers(2).background_workers(1).build().expect("built");
+        let baseline = Baseline::from_rows(AssetSet::new(), [], []).expect("empty");
+        let regions = [(REGION.0, 0, 0, &baseline), (beside.0, 1, 0, &baseline)];
+        let store = packed(regions, |id, version| UntypedHandle::new(id, version, Stand));
+        let mut config = WorldConfig::shown();
+        config.stream.pace = StreamPace::Lockstep;
+        let atlas = RegionAtlas::from_layout(&store.cooked.layout).expect("the atlas");
+        config.regions = RegionControl::Anchored { atlas, pinned: BTreeSet::from([REGION]) };
+        let start = Start::Loaded(saved(baseline.content_hash()));
+        let (script, setup) = (Arc::new(Script::default()), Setup::new(2, false));
+        let cooked = store.cooked.clone();
+        let rig = Self::build(executor, script, &setup, config, cooked, start, joined_into(beside))
+            .expect("the shown world");
+        (rig, store)
     }
 
     pub fn shown(&mut self) -> &mut Shown {

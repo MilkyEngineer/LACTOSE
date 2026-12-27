@@ -121,7 +121,7 @@ condition that the owner's ruling on the M1's gate has since failed.
 
 | Row | Opening words | Owner | What closes it |
 |---|---|---|---|
-| 44 | Directory fsync after a rename (D130) | `save-paths` | The disk-full path treats a failed directory sync as content in place with its durability unknown, by a test through the pool's hook. The file systems still unmeasured stay open at 5 |
+| 44 | Directory fsync after a rename (D130) | `save-paths` | Milestone 4's part is done: the save path treats a failed directory sync as content in place with its durability unknown, says so in its log line, and a caller tells it from a save that is not in the slot, by a test through the pool's hook (`tests/proof/failed_save.rs`). The file systems still unmeasured stay open at 5 |
 | 61 | Player portability between hosts | This plan | Re-gated to 5 (decisions 5.8 and 5.11) |
 | 77 | Two section 5.2 and 9.7 features are not in the ECS facade | This plan | `decimate` re-gated to 5 with the ladder's climb (decision 5.11) |
 | 85 | `lactose-sim` (D118) is implemented and reviewed | `session-ci` | The x86 reading of the hash's cost: a hosted runner's figure is recorded as a runner's, and the bare-metal one is carried to 5 |
@@ -149,7 +149,7 @@ condition that the owner's ruling on the M1's gate has since failed.
 | 156 | `lactose-net-host` ships no conformance suite | `net-facade`, `net-transport` | The suite, and the UDP transport's run of it |
 | 157 | A region the server holds `Frozen` with its table published | `net-facade`, `net-api-m4` | The mode variant, decided in the facade and built before the packer |
 | 159 | Transient presence on the wire (D141) | `net-pack` | The statement kept, its size and the gather's reads at a region load |
-| 160 | Binds across a save (D142) | `save-paths` | Part (2) with the corrupt-save path, part (3) decided by D201, built with its caller |
+| 160 | Binds across a save (D142) | `save-paths` | Done: part (2) with the corrupt-save path, a damaged section's binds stand (D201's addendum); part (3) decided by D201, built with its caller, in the row that holds `Server::forget` |
 | 163 | The slot's record (D143) | `predict-budget` | Decided where the ring's depth is sized |
 | 164 | The netcode spike's baseline is result file `spike-net` | `pair-order`, `client-worlds` | Read, not closed. The pair order changes what the spike's eight replays count: `pair-order` reports the counts, and the file is written again in the first quiet window after its merge. `net-replay`'s eight re-based replays are compared with that file |
 | 169 | The frame re-simulation budget has no figure | `predict-budget` | The budget, its statistic, the derived depth and the ring's memory (decision 5.13) |

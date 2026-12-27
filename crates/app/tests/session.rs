@@ -279,9 +279,9 @@ async fn session_ci_lane(
     }
 }
 
-// 8. The policy's table (D201), which lanes `save-paths` (`Section`), `journal`
-// (`Journal`), `server-net` (`Net`) and `client-worlds` (`Replicated`, `Region`) route
-// their errors through.
+// 8. The policy's table (D201), which lanes `journal` (`Journal`), `server-net` (`Net`) and
+// `client-worlds` (`Replicated`, `Region`) route their errors through, and the row of a saved
+// section, which is no session's.
 
 fn error(kind: ErrorKind) -> Error {
     Error::new(kind, "a test's error")
@@ -301,12 +301,11 @@ const KINDS: [ErrorKind; 11] = [
     ErrorKind::Platform,
 ];
 
-const SESSION_SOURCES: [Source; 7] = [
+const SESSION_SOURCES: [Source; 6] = [
     Source::Replicated { kept: true },
     Source::Replicated { kept: false },
     Source::Region { own: true },
     Source::Region { own: false },
-    Source::Section,
     Source::Journal,
     Source::Net,
 ];
@@ -320,7 +319,6 @@ fn milestone_four_answers_each_source_of_a_session() {
         assert_eq!(policy.respond(Source::Replicated { kept: false }, &error), Response::Stop);
         assert_eq!(policy.respond(Source::Region { own: false }, &error), Response::Log);
         assert_eq!(policy.respond(Source::Region { own: true }, &error), Response::Stop);
-        assert_eq!(policy.respond(Source::Section, &error), Response::Log);
         assert_eq!(policy.respond(Source::Journal, &error), Response::Log);
         let net = if kind == ErrorKind::Network { Response::Disconnect } else { Response::Stop };
         assert_eq!(policy.respond(Source::Net, &error), net);
@@ -353,6 +351,17 @@ fn milestone_four_keeps_every_earlier_row() {
         // logged and a load's stops, whatever it was.
         assert_eq!(ErrorPolicy::MILESTONE_4.respond(Source::Save, &error), Response::Log);
         assert_eq!(ErrorPolicy::MILESTONE_4.respond(Source::Load, &error), Response::Stop);
+    }
+}
+
+/// Every world may be started from a save, so a section that cannot load is logged whatever
+/// table the world was built with.
+#[test]
+fn every_table_logs_a_saved_section_that_cannot_load() {
+    for policy in [ErrorPolicy::MILESTONE_1, ErrorPolicy::MILESTONE_2, ErrorPolicy::MILESTONE_4] {
+        for kind in KINDS {
+            assert_eq!(policy.respond(Source::Section, &error(kind)), Response::Log, "{kind:?}");
+        }
     }
 }
 

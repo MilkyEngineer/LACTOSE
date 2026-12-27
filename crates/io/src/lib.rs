@@ -23,7 +23,8 @@
 //! - [`Open`], [`ReadAt`], [`ReadFile`], [`Replace`], [`ReadDir`] and [`CreateDirAll`] are
 //!   the futures. Each submits at its first poll, resolves to all of what was asked or an
 //!   error, and cancels when dropped. A failed [`Replace`] hands its bytes back in a
-//!   [`ReplaceFailed`].
+//!   [`ReplaceFailed`], and [`DurabilityUnknown`] tells the failure that left the new
+//!   content in place.
 //!
 //! ```no_run
 //! use lactose_io::{Encoding, Io, IoConfig};
@@ -57,6 +58,9 @@ mod backend;
 mod config;
 mod decode;
 mod file;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod hooks;
 mod io;
 mod request;
 mod span;
@@ -67,7 +71,7 @@ mod types;
 pub use config::IoConfig;
 pub use file::{File, FileId, ReadAt};
 pub use io::{CreateDirAll, Io, Open, ReadDir, ReadFile, Replace};
-pub use types::{DirEntry, Encoding, EntryKind, MAX_READ_BYTES, ReplaceFailed};
+pub use types::{DirEntry, DurabilityUnknown, Encoding, EntryKind, MAX_READ_BYTES, ReplaceFailed};
 
 /// What the contract promises at the type level, pinned so the implementation cannot lose
 /// it without a compile error: the pool handle and an open file are shared across threads
