@@ -20,18 +20,19 @@ use lactose_app::{
 };
 use lactose_asset::{PackBuilder, RegionBaseline, Storage, Store};
 use lactose_asset_api::{
-    Asset, AssetCatalog, AssetFailure, AssetId, AssetKind, AssetResidency, AssetSet, AssetVersion,
-    Budgets, CookedAsset, ErasedLoader, HoldId, LoadPriority, Loader, MemoryBudget, PinnedTable,
-    PublishedAssets, Readiness, ResidencyStats, UntypedHandle, VersionTable,
+    Asset, AssetCatalog, AssetFailure, AssetId, AssetKind, AssetRef, AssetResidency, AssetSet,
+    AssetVersion, Budgets, CookedAsset, ErasedLoader, HoldId, LoadPriority, Loader, MemoryBudget,
+    PinnedTable, PublishedAssets, Readiness, ResidencyStats, UntypedHandle, VersionTable,
 };
 use lactose_bundle::{Baseline, ComponentData, LayoutEntry, RegionLayout, RegionLayoutLoader};
-use lactose_core::{AllocTag, ComponentKey, Error, ErrorKind, Result, Tick};
+use lactose_core::{AllocTag, ComponentKey, Error, ErrorKind, Result, StableKey, Tick};
 use lactose_ecs::{
     ClaimedBy, InRegion, OwnedBy, PredictedOrigin, RegionConfig, RegionId, RegionMode,
     WorldBuilder, WorldKind,
 };
 use lactose_io::{Io, IoConfig};
 use lactose_persist::{Migrations, SchemaTable};
+use lactose_present_api::{MeshAsset, MeshInstance};
 use lactose_reflect::Registry;
 use lactose_sim::{RegionExport, RegionUrgency, ResidentAssets, TickInput};
 use lactose_task::{Executor, WorkerClass};
@@ -555,6 +556,11 @@ fn stray() -> AssetId {
     AssetId::from_name("stream_test/stray")
 }
 
+/// A second such asset.
+fn spare() -> AssetId {
+    AssetId::from_name("stream_test/spare")
+}
+
 /// An asset no pack names, one for each region: what a resident names that the store
 /// cannot give.
 fn missing(region: RegionId) -> AssetId {
@@ -643,8 +649,7 @@ fn unloadable() -> AssetId {
 /// over the pack is behind a [`Gate`], its index fixed before anything is asked of it and
 /// its memory budget unbounded, as `Lockstep` asks. Each `asset_of`, `shared` and `stray`
 /// is a blob of the kind `stream_test/blob`, [`BLOB_BYTES`] long, whose loader waits for
-/// [`Content::loads`] before it returns. Schemas of a registry of the components every
-/// world maintains.
+/// [`Content::loads`] before it returns. Schemas of [`registry`].
 fn content(regions: &[RegionId]) -> Content {
     content_naming(regions, &[])
 }
@@ -654,7 +659,7 @@ fn content_naming(regions: &[RegionId], naming: &[(RegionId, AssetId)]) -> Conte
     let schemas = Arc::new(SchemaTable::from_registry(&registry()).unwrap());
     let migrations = Arc::new(Migrations::new());
     let mut assets: Vec<(AssetId, CookedAsset)> = Vec::new();
-    for id in [shared(), stray()] {
+    for id in [shared(), stray(), spare()] {
         assets.push((id, blob()));
     }
     for tag in [1, 2] {
@@ -1069,21 +1074,36 @@ fn the_highest_count_is_the_one_a_start_was_compared_at() {
     assert_eq!((stats.resident, stats.resident_peak), (0, 1));
 }
 
-/// The components every world maintains, and no other.
+/// The components every world maintains, and the one a resident names an asset by.
 fn registry() -> Registry {
     let mut registry = Registry::new();
     registry.register::<InRegion>().unwrap();
     registry.register::<OwnedBy>().unwrap();
     registry.register::<ClaimedBy>().unwrap();
     registry.register::<PredictedOrigin>().unwrap();
+    registry.register::<MeshInstance>().unwrap();
     registry
+}
+
+/// What a resident that names `asset` carries.
+fn mesh(asset: AssetId) -> MeshInstance {
+    MeshInstance::new(AssetRef::<MeshAsset>::new(asset))
 }
 
 /// An empty world's export of `region` over `baseline`.
 fn export_of(region: RegionId, baseline: &Baseline) -> RegionExport {
+    export_naming(region, baseline, None)
+}
+
+/// [`export_of`], a resident of the region naming `named`.
+fn export_naming(region: RegionId, baseline: &Baseline, named: Option<AssetId>) -> RegionExport {
     let mut world = WorldBuilder::new(WorldKind::Server, Arc::new(registry())).build().unwrap();
     world.create_region(RegionConfig { id: region, seed: 1, mode: RegionMode::Frozen }).unwrap();
     world.load_region(region, baseline, None).unwrap();
+    if let Some(asset) = named {
+        let key = StableKey::Net(world.allocate_net_id().unwrap());
+        world.spawn(key, region, (mesh(asset),)).unwrap();
+    }
     RegionExport { region, rows: world.export_region(region).unwrap() }
 }
 

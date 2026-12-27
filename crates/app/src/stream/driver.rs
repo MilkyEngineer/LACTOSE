@@ -142,7 +142,7 @@ pub(super) struct Load {
     staged: Option<Staged>,
     table: Option<PinnedTable>,
     try_id: TryId,
-    /// The last poll that took back a release that counts, another region's.
+    /// The last poll that took back a release that counts.
     let_go: Option<u64>,
 }
 
@@ -925,19 +925,14 @@ impl Streamer {
     fn released(&mut self, release: &Release) {
         let polls = self.state.polls;
         if release.counts {
-            for (&other, request) in &mut self.state.requests {
-                if other == release.region {
-                    continue;
-                }
+            for request in self.state.requests.values_mut() {
                 if let Some(wait) = &mut request.store {
                     wait.let_go = true;
                 }
             }
             // A load in flight can have been refused already, and says so at a later poll.
-            for (&other, load) in &mut self.state.loads {
-                if other != release.region {
-                    load.let_go = Some(polls);
-                }
+            for load in self.state.loads.values_mut() {
+                load.let_go = Some(polls);
             }
         }
         let Some(try_id) = release.try_id else { return };

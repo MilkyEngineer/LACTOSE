@@ -34,16 +34,14 @@
 
 use lactose_app::{CookedWorld, Server, Start, StoredRegion, WorldConfig, build_server, load};
 use lactose_bundle::{BaselineRow, Record};
-use lactose_core::{EntityRef, NetId, PlayerId, StableKey};
+use lactose_core::{EntityRef, NetId, PlayerId};
 use lactose_ecs::{World, document_schema};
 use lactose_input::player_entity;
 use lactose_physics_api::Physics;
-use lactose_present_api::{MeshAsset, MeshInstance};
 use lactose_reflect::Reflect;
 use lactose_sim::{RegionAtlas, RegionControl, RegionPolicy, SessionEvent};
 
 use game_sim::Counter;
-use lactose_asset_api::AssetRef;
 
 use super::recorded::{applied, configured};
 use crate::headless::{GAME, protocol_error};
@@ -89,10 +87,6 @@ fn net(id: NetId) -> StableKey {
 
 fn data<T: Reflect>(value: T) -> ComponentData {
     ComponentData { component: T::KEY, bytes: lactose_reflect::bytemuck::bytes_of(&value).to_vec() }
-}
-
-fn mesh(asset: AssetId) -> MeshInstance {
-    MeshInstance::new(AssetRef::<MeshAsset>::new(asset))
 }
 
 /// The cooked world, and the store's executor and pool, which outlive both sessions.
