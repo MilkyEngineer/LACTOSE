@@ -315,6 +315,24 @@ fn a_snap_that_nobody_takes_is_told_again() {
     assert!(told.last().is_some_and(|&last| last > 960), "{told:?}");
 }
 
+/// The ticks a clock jumps over when it is moved are no datagram's: a client that is moved
+/// early, when few were sent, would be held as far ahead as one that sends every fourth tick.
+#[test]
+fn a_move_says_nothing_of_how_far_apart_the_datagrams_are() {
+    let now = Instant::now();
+    let (mut session, shared) = session();
+    let mut steering = Steering::new(ClockConfig::default(), 60);
+    for tick in [1, 40] {
+        steering.moved();
+        steering.sample(Tick(tick), PlayerInput::IDLE);
+        assert!(steering.datagram(now, None, &mut Vec::new()));
+    }
+    let header = TickHeader { sequence: PacketSequence(0), tick: Tick(100), ack: None };
+    steering.observe(now, &state(header, 2), &shared.clock);
+    let lead = session.clock(now).expect("observed").estimate.lead_ticks;
+    assert_eq!(lead, f32::from(ClockConfig::default().target_margin));
+}
+
 /// The replicated scale reaches the session's clock with the message that says it, and not
 /// with the next state datagram, of which a pause has none.
 #[test]

@@ -305,6 +305,18 @@ fn a_time_scale_is_followed() {
     assert_eq!(hand.estimator.snaps(), 0);
 }
 
+/// A scale told after the datagrams of its ticks: they say where the server is, and what it ran
+/// since the newest of them it ran at that scale.
+#[test]
+fn a_time_scale_told_late_keeps_to_the_datagrams() {
+    let mut hand = Hand::new();
+    hand.steady(0..200, 3);
+    let half = TimeScale { thousandths: 500 };
+    hand.estimator.time_scale(hand.at(203), Tick(190), half);
+    // The datagram of 198 arrived two ticks before.
+    assert!(close(hand.received(203, 199), 0.0), "{}", hand.received(203, 199));
+}
+
 /// The margins of a stalled client tell of one drift for as long as it stands still, and a
 /// clock that was moved is judged by what the server took since.
 #[test]

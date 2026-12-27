@@ -27,8 +27,6 @@ const PERIOD: f64 = 1_000_000_000.0 / 60.0;
 const CHANGE: f64 = 10.0;
 /// The first tick a queue is asked for.
 const FIRST: u32 = 1_000;
-/// How long the server takes over one tick of those it owes, in nanoseconds.
-const TICK_COST: u64 = 2_000_000;
 
 /// What a run is of. The client's clock runs half a percent slow, a quarter of its frames wake
 /// late by up to three quarters of a frame, and the link loses one datagram in a hundred.
@@ -47,8 +45,13 @@ struct Case {
     server_stands: f64,
     client_stands: f64,
     frames_stand: f64,
+    /// How long the server takes over one tick of those it owes, in milliseconds.
+    tick_cost: f64,
     /// The time scale for five seconds from [`CHANGE`] on, in thousandths.
     scale: u32,
+    /// Whether a frame reads the clock before it steps the world, as `lactose-app`'s caller
+    /// does, or after.
+    clock_first: bool,
 }
 
 impl Default for Case {
@@ -63,16 +66,20 @@ impl Default for Case {
             server_stands: 0.0,
             client_stands: 0.0,
             frames_stand: 0.0,
+            tick_cost: 2.0,
             scale: 1000,
+            clock_first: false,
         }
     }
 }
 
-/// What a run read, each at its second: the ticks given a substitute, and the snaps.
+/// What a run read, each at its second: the ticks given a substitute, the snaps, and by how
+/// much the received time went another way than the frame's own time, where over a tick.
 #[derive(Default)]
 struct Read {
     substituted: Vec<f64>,
     snaps: Vec<f64>,
+    steps: Vec<(f64, f64)>,
 }
 
 impl Read {
@@ -146,6 +153,7 @@ fn run(case: &Case, seed: u64) -> Read {
     let (mut session, shared) = session();
     let mut steering = Steering::new(ClockConfig::default(), case.packets_per_second);
     let mut world = World::new(FIRST, base);
+    let mut received_at = None::<(u64, f64)>;
     let mut acks = None;
     events.put(0, Event::Frame(0));
 
@@ -193,7 +201,7 @@ fn run(case: &Case, seed: u64) -> Read {
                 }
                 tick += 1;
                 due += PERIOD * 1000.0 / f64::from(scale);
-                events.put((due as u64).max(now + TICK_COST), Event::Server);
+                events.put((due as u64).max(now + (case.tick_cost * MILLI) as u64), Event::Server);
             }
             Event::ToServer(input) => {
                 let ack = AckField::received(heard.map(|(ack, _)| ack), input.header.sequence);
@@ -252,12 +260,25 @@ fn run(case: &Case, seed: u64) -> Read {
                 if stands(now, case.client_stands.max(case.frames_stand)).is_some() {
                     continue;
                 }
-                world.frame(instant(now), &mut session);
-                if let Some(ClockReading { estimate, .. }) = session.clock(instant(now)) {
+                if !case.clock_first {
+                    world.frame(instant(now), &mut session);
+                }
+                if let Some(ClockReading { estimate, received }) = session.clock(instant(now)) {
+                    let time = f64::from(received.tick.0) + f64::from(received.fraction) / 65536.0;
+                    if let Some((at, last)) = received_at.replace((now, time)) {
+                        let scale = f64::from(world.scale.thousandths) / 1000.0;
+                        let step = time - last - (now - at) as f64 / PERIOD * scale;
+                        if step.abs() > 1.0 {
+                            read.steps.push((seconds(now), step));
+                        }
+                    }
                     world.clock(estimate);
                     if estimate.snap {
                         read.snaps.push(seconds(now));
                     }
+                }
+                if case.clock_first {
+                    world.frame(instant(now), &mut session);
                 }
                 // The network half's thread wakes a little after.
                 events.put(now + link.draws.below(1_000_000), Event::Pump);
@@ -267,13 +288,14 @@ fn run(case: &Case, seed: u64) -> Read {
     read
 }
 
-/// Runs `case` over a few seeds and holds each to `most` ticks given a substitute from the
-/// change on, one of them once `settled` seconds have gone by, and to `most_snaps` snaps.
+/// Runs `case` over a few seeds, in both orders of a frame, and holds each to `most` ticks
+/// given a substitute from the change on, one of them once `settled` seconds have gone by,
+/// and to `most_snaps` snaps.
 fn holds(what: &str, case: &Case, most: usize, most_snaps: usize, settled: f64) {
     let mut reads = Vec::new();
-    for seed in 1..=4 {
-        let read = run(case, seed);
-        let told = format!("{what}, seed {seed}");
+    for (seed, clock_first) in (1..=4).flat_map(|seed| [(seed, false), (seed, true)]) {
+        let read = run(&Case { clock_first, ..case.clone() }, seed);
+        let told = format!("{what}, seed {seed}, clock first: {clock_first}");
         let snaps: Vec<_> = read.snaps.iter().filter(|&&at| at >= CHANGE).collect();
         assert!(snaps.len() <= most_snaps, "{told}: snaps at {snaps:?}");
         let (lost, late) = (read.lost(CHANGE), read.lost(CHANGE + settled));
@@ -281,13 +303,81 @@ fn holds(what: &str, case: &Case, most: usize, most_snaps: usize, settled: f64) 
         assert!(late <= 1, "{told}: {late} substituted once it settled");
         reads.push((lost, snaps.len()));
     }
-    println!("{what}: substituted and snaps, by seed: {reads:?}");
+    println!("{what}: substituted and snaps, by seed and order: {reads:?}");
+}
+
+/// A client that joins over any delay is told to snap until its margin is the one aimed at and
+/// not after, however few datagrams it sends: twice at the most where a frame reads the clock
+/// before it steps. Where it reads it after, a snap is taken a frame late and lands short by
+/// that frame, which at twenty-five or thirty a second may take a few more.
+#[test]
+#[cfg_attr(miri, ignore = "four hours of the model's, on one thread")]
+fn a_join_settles_over_any_delay() {
+    let mut most = [0; 2];
+    for each in [1.0, 3.0, 6.0, 9.0, 12.0, 20.0, 30.0] {
+        for (frames_per_second, packets_per_second, jitter) in joins() {
+            for (seed, clock_first) in (1..=2).flat_map(|seed| [(seed, false), (seed, true)]) {
+                let (up, down) = ((each, each), (each, each));
+                let rates = Case { frames_per_second, packets_per_second, ..Case::default() };
+                let case = Case { seconds: 25, up, down, jitter, clock_first, ..rates };
+                let read = run(&case, seed);
+                let told = format!("{case:?}, seed {seed}: snaps at {:?}", read.snaps);
+                assert!(read.snaps.iter().all(|&at| at < 10.0), "{told}");
+                let is_prompt = clock_first || frames_per_second >= 40.0 && jitter == 0.0;
+                assert!(read.snaps.len() <= 2 || !is_prompt, "{told}");
+                assert!(read.lost(15.0) <= 10, "{told}, {} lost at the end", read.lost(15.0));
+                let most = &mut most[usize::from(clock_first)];
+                *most = read.snaps.len().max(*most);
+            }
+        }
+    }
+    println!("at most {} snaps, and {} where the clock is read first", most[0], most[1]);
+}
+
+/// The frames a second, datagrams a second and milliseconds of jitter that clients join at.
+fn joins() -> impl Iterator<Item = (f64, u16, f64)> {
+    [25.0, 30.0, 40.0, 60.0, 144.0].into_iter().flat_map(|frames| {
+        [(20, 0.0), (20, 50.0), (30, 0.0), (60, 0.0)]
+            .map(|(datagrams, jitter)| (frames, datagrams, jitter))
+    })
+}
+
+/// What tells a frame that the received time stepped, which nothing else says: it went another
+/// way than the frame's own time by more than `snap_ticks`, and by nothing like that otherwise.
+#[test]
+#[cfg_attr(miri, ignore = "half an hour of the model's, on one thread")]
+fn a_step_of_the_received_time_is_told_by_its_size() {
+    let by = |up, down| Case { up: (3.0, 3.0 + up), down: (3.0, 3.0 + down), ..Case::default() };
+    let limit = f64::from(ClockConfig::default().snap_ticks);
+    let shorter = |fall| Case { down: (3.0 + fall, 3.0), ..Case::default() };
+    for (case, is_step) in [
+        (by(0.0, 6.0), true),
+        (by(0.0, 15.0), true),
+        (shorter(6.0), true),
+        (shorter(15.0), true),
+        (Case { server_stands: 1_000.0, tick_cost: 8.0, ..Case::default() }, true),
+        (Case { server_stands: 3_000.0, ..Case::default() }, true),
+        (by(15.0, 0.0), false),
+        (by(0.0, 3.0), false),
+        (Case { client_stands: 3_000.0, ..Case::default() }, false),
+        (Case { jitter: 50.0, ..Case::default() }, false),
+        (Case { scale: 0, ..Case::default() }, false),
+        (Case { scale: 500, ..Case::default() }, false),
+    ] {
+        for seed in 1..=4 {
+            let read = run(&Case { clock_first: true, ..case.clone() }, seed);
+            let after = read.steps.iter().filter(|(at, _)| *at >= CHANGE);
+            let steps: Vec<f64> = after.map(|(_, step)| step.abs()).collect();
+            let is_told = steps.iter().any(|&step| step > limit);
+            assert_eq!(is_told, is_step, "{case:?}, seed {seed}: {steps:?}");
+        }
+    }
 }
 
 /// One change of the delay costs one snap, two where it is so long that the clock is moved
 /// before a datagram has been the new way round.
 #[test]
-#[cfg_attr(miri, ignore = "a quarter of an hour of the model's, on one thread")]
+#[cfg_attr(miri, ignore = "half an hour of the model's, on one thread")]
 fn a_delay_that_changes_costs_one_snap_or_two() {
     let by = |up, down| Case { up: (3.0, 3.0 + up), down: (3.0, 3.0 + down), ..Case::default() };
     for (rise, snaps) in [(5.0, 1), (8.0, 1), (15.0, 2)] {
@@ -307,11 +397,11 @@ fn a_delay_that_changes_costs_one_snap_or_two() {
 /// late for good. The steering hears a round trip late and settles up to some eighty ticks of
 /// it; past that it swings, and loses inputs for as long as the delay lasts (the README).
 #[test]
-#[cfg_attr(miri, ignore = "three minutes of the model's, on one thread")]
+#[cfg_attr(miri, ignore = "six minutes of the model's, on one thread")]
 fn a_round_trip_of_more_than_a_second_is_settled() {
     let case = Case { seconds: 40, up: (3.0, 36.0), down: (3.0, 36.0), ..Case::default() };
-    for seed in 1..=4 {
-        let read = run(&case, seed);
+    for (seed, clock_first) in (1..=4).flat_map(|seed| [(seed, false), (seed, true)]) {
+        let read = run(&Case { clock_first, ..case.clone() }, seed);
         let (lost, late) = (read.lost(CHANGE), read.lost(CHANGE + 10.0));
         println!("33 more both ways, seed {seed}: {lost}, {late} of them after ten seconds");
         assert!(lost <= 240 && late <= 30, "seed {seed}: {lost} substituted, {late} of them late");
@@ -321,7 +411,7 @@ fn a_round_trip_of_more_than_a_second_is_settled() {
 /// Inside the limit the rate alone brings the margin back, which takes seconds: unless the
 /// error is at the limit and a loss puts it past, for which one snap ends it sooner.
 #[test]
-#[cfg_attr(miri, ignore = "four minutes of the model's, on one thread")]
+#[cfg_attr(miri, ignore = "eight minutes of the model's, on one thread")]
 fn a_delay_that_changes_by_less_than_the_limit_is_paced_out() {
     for (rise, most) in [(3.0, 80), (4.0, 120)] {
         let case = Case { up: (3.0, 3.0 + rise), ..Case::default() };
@@ -330,22 +420,28 @@ fn a_delay_that_changes_by_less_than_the_limit_is_paced_out() {
 }
 
 /// A server that stood still and catches up is given what its clients sent in time, as far
-/// as its mailbox and its queue hold it.
+/// as its mailbox and its queue hold it, and the margins that fall as it does are no client
+/// that is early, though a tick take it half as long as it has.
 #[test]
-#[cfg_attr(miri, ignore = "six minutes of the model's, on one thread")]
+#[cfg_attr(miri, ignore = "half an hour of the model's, on one thread")]
 fn a_server_that_stands_still_costs_no_input() {
     for stands in [100.0, 300.0, 1_000.0] {
-        let case = Case { server_stands: stands, ..Case::default() };
-        holds(&format!("a server that stands {stands} ms"), &case, 0, 0, 0.0);
+        for (tick_cost, most) in [(2.0, 0), (8.0, 1)] {
+            let case = Case { server_stands: stands, tick_cost, ..Case::default() };
+            let what = format!("a server that stands {stands} ms, {tick_cost} ms a tick");
+            holds(&what, &case, most, 0, 0.0);
+        }
     }
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "twelve minutes of the model's, on one thread")]
+#[cfg_attr(miri, ignore = "forty minutes of the model's, on one thread")]
 fn a_client_that_stands_still_costs_one_snap() {
-    for stands in [200.0, 1_000.0, 3_000.0] {
-        // What it did not sample, and what the decision and a flight take.
-        let (most, settled) = ((stands * 0.06) as usize + 40, 1.0 + stands / 1e3);
+    for stands in [100.0, 200.0, 300.0, 1_000.0, 3_000.0] {
+        // What it did not sample, and what the decision and a flight take; or, where it is late
+        // by no more than the limit, what the rate takes to bring that back.
+        let lost = if stands > 100.0 { 40 } else { 110 };
+        let (most, settled) = ((stands * 0.06) as usize + lost, 3.0 + stands / 1e3);
         let case = Case { client_stands: stands, ..Case::default() };
         holds(&format!("a client that stands {stands} ms"), &case, most, 1, settled);
         let case = Case { frames_stand: stands, ..Case::default() };
@@ -353,14 +449,20 @@ fn a_client_that_stands_still_costs_one_snap() {
     }
 }
 
-/// The server's time scale is no drift, and what the client is told of it is late.
+/// A slower server is no drift over a short way. Over a long one it is, where the lead that the
+/// return to full speed asks for is more than what is kept of it, and a faster one is.
 #[test]
-#[cfg_attr(miri, ignore = "six minutes of the model's, on one thread")]
-fn a_time_scale_costs_no_snap() {
-    // The return to full speed asks for twice the lead of half speed, which the rate brings.
-    for (scale, most) in [(0, 2), (900, 2), (500, 80)] {
-        let case = Case { scale, ..Case::default() };
-        holds(&format!("a scale of {scale} thousandths"), &case, most, 0, 9.0);
+#[cfg_attr(miri, ignore = "an hour of the model's, on one thread")]
+fn a_time_scale_costs_two_snaps_at_the_most() {
+    let near = [(0, 2, 0), (100, 2, 0), (250, 2, 0), (500, 2, 0), (750, 2, 0), (900, 2, 0)];
+    let far = [(0, 4, 0), (100, 60, 2), (250, 60, 2), (500, 60, 2), (750, 80, 0), (900, 4, 0)];
+    let faster = [(1500, 120, 2), (2000, 120, 2)];
+    for (each, scales) in [(3.0, near), (12.0, far)] {
+        for (scale, most, snaps) in scales.into_iter().chain(faster) {
+            let case = Case { scale, up: (each, each), down: (each, each), ..Case::default() };
+            let what = format!("a scale of {scale} thousandths, {each} each way");
+            holds(&what, &case, most, snaps, 10.0);
+        }
     }
 }
 
@@ -380,9 +482,11 @@ fn lost_at(
     seconds: u32,
     seeds: std::ops::RangeInclusive<u64>,
     corner: (f64, u16, f64),
+    clock_first: bool,
 ) -> Vec<usize> {
     let (frames_per_second, packets_per_second, jitter) = corner;
-    let case = Case { seconds, frames_per_second, packets_per_second, jitter, ..Case::default() };
+    let rates = Case { frames_per_second, packets_per_second, jitter, ..Case::default() };
+    let case = Case { seconds, clock_first, ..rates };
     let read = seeds.map(|seed| {
         let read = run(&case, seed);
         let snaps = read.snaps.iter().filter(|&&at| at >= CHANGE).count();
@@ -393,19 +497,22 @@ fn lost_at(
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "two hours of the model's, on one thread")]
+#[cfg_attr(miri, ignore = "four hours of the model's, on one thread")]
 fn every_rate_supported_loses_a_few_inputs_a_minute_at_the_most() {
     for corner in range() {
-        let lost = lost_at(70, 1..=2, corner);
-        assert!(lost.iter().all(|&lost| lost <= 4), "{corner:?}: {lost:?} in a minute");
+        for clock_first in [false, true] {
+            let lost = lost_at(70, 1..=2, corner, clock_first);
+            assert!(lost.iter().all(|&lost| lost <= 4), "{corner:?}: {lost:?} in a minute");
+        }
     }
 }
 
 /// The readings of the README's table: ten minutes each, over eight seeds.
 #[test]
-#[ignore = "by hand: sixty hours of the model's"]
+#[ignore = "by hand: five days of the model's"]
 fn what_every_rate_supported_loses_in_ten_minutes() {
     for corner in range() {
-        println!("{corner:?}: {:?}", lost_at(610, 1..=8, corner));
+        let orders = [false, true].map(|clock_first| lost_at(610, 1..=8, corner, clock_first));
+        println!("{corner:?}: {orders:?}");
     }
 }

@@ -32,6 +32,9 @@ const MOST_REACH: f64 = 3600.0;
 const SPACINGS: f64 = 64.0;
 /// The most ticks from one input datagram to the next that count: what a frame steps at most.
 const MOST_SPACED: u32 = 4;
+/// The most ticks of lead kept while the server runs slow: what the rate can bring back.
+/// Without a bound a client over a long link was told to snap for as long as that lasted.
+const MOST_KEPT: f64 = 4.0;
 /// The ticks of datagrams the margin's error is smoothed over.
 const MARGIN_TICKS: f64 = 32.0;
 /// The rate a tick of smoothed error asks for, in thousandths.
@@ -117,8 +120,8 @@ pub struct ClockEstimator {
     /// Since when the margins say that the client is late past the limit, in the server's
     /// ticks.
     late: Option<Tick>,
-    /// Since when they say it is early past the limit.
-    early: Option<Instant>,
+    /// Since when they say it is early past the limit, and the least of them since then.
+    early: Option<(Instant, i8)>,
     snap: bool,
     snaps: u32,
 }
@@ -268,9 +271,20 @@ impl ClockEstimator {
         *mean += (f64::from(ticks.clamp(1, MOST_SPACED)) - *mean) / *count;
     }
 
+    /// The margin that the datagrams sent ask for, in ticks.
+    fn spaced(&self) -> f64 {
+        f64::from(self.config.target_margin) + 2.0 * (self.spacing.0 - 1.0)
+    }
+
+    /// What the lead keeps, while the server runs slow, of the ticks that full speed takes for
+    /// the same way: the return to it is told a flight late.
+    fn kept(&self) -> f64 {
+        (self.reach.mean * (1.0 - self.scale)).clamp(0.0, MOST_KEPT)
+    }
+
     /// The margin aimed at, in ticks.
     fn target(&self) -> f64 {
-        f64::from(self.config.target_margin) + 2.0 * (self.spacing.0 - 1.0)
+        self.spaced() + self.kept()
     }
 
     /// Takes what a datagram that arrived at `now` told. Datagrams may be observed out of
@@ -336,7 +350,7 @@ impl ClockEstimator {
             let most = f64::from(MAX_RATE_ADJUST_THOUSANDTHS);
             let lasting = if self.error.abs() <= MOST_LASTING { self.error * ticks } else { 0.0 };
             self.trim = (self.trim + lasting * INTEGRAL).clamp(-most, most);
-            let least = target.clamp(0.0, MOST_JITTER);
+            let least = self.spaced().clamp(0.0, MOST_JITTER);
             self.jitter = (self.jitter + lasting * JITTER).clamp(least, MOST_JITTER);
             return false;
         }
@@ -353,7 +367,12 @@ impl ClockEstimator {
             difference(sample.tick, *self.late.get_or_insert(sample.tick)) >= LATE_TICKS
         } else {
             self.late = None;
-            periods_between(*self.early.get_or_insert(now), now) >= DRIFT_TICKS
+            let (since, least) = self.early.get_or_insert((now, margin));
+            if margin < *least {
+                // A server that runs the ticks it owes takes a margin down with it.
+                (*since, *least) = (now, margin);
+            }
+            periods_between(*since, now) >= DRIFT_TICKS
         }
     }
 
@@ -364,9 +383,10 @@ impl ClockEstimator {
     /// newest one's does not (D204), and it advances between observations at the tick
     /// rate; `lead_ticks` is from there to the server's tick when an input datagram that
     /// leaves now arrives, which is the other half of the round trip, and a jitter margin
-    /// that rises while the reported margin is under the one aimed at and falls while it is
-    /// over; `rate_thousandths` stays within `MAX_RATE_ADJUST_THOUSANDTHS` of 1000; `snap` is
-    /// set once the client has been late or early by more than `snap_ticks` for long enough,
+    /// that rises while the reported margin is under the one aimed at, and falls while it is
+    /// over, to that and no lower, so a client moved by it lands on the margin aimed at;
+    /// `rate_thousandths` stays within `MAX_RATE_ADJUST_THOUSANDTHS` of 1000; `snap` is set
+    /// once the client has been late or early by more than `snap_ticks` for long enough,
     /// until a margin is within it again or there is none to tell.
     #[must_use]
     pub fn estimate(&self, now: Instant) -> Option<ClockEstimate> {
@@ -374,11 +394,14 @@ impl ClockEstimator {
         // Where the round trip fell and its mean has yet to follow, no more than the reach:
         // the lead is not negative.
         let half = (self.round_trip.unwrap_or(0.0) / 2.0).min(self.reach.mean) * self.scale;
+        // A client moved by this lead is to land on the margin aimed at, which the jitter margin
+        // follows only from a margin within the limit on.
+        let jitter = self.jitter.max(self.spaced().clamp(0.0, MOST_JITTER));
         let most = f64::from(MAX_RATE_ADJUST_THOUSANDTHS);
         let adjust = (self.trim + self.error * PROPORTIONAL).clamp(-most, most);
         Some(ClockEstimate {
             server_tick: after(received.tick, received.time(now, self.scale) + half + 0.5),
-            lead_ticks: (self.reach.mean * self.scale - half + self.jitter) as f32,
+            lead_ticks: (self.reach.mean * self.scale - half + self.kept() + jitter) as f32,
             rate_thousandths: (1000.0 + adjust).round() as u32,
             snap: self.snap,
         })

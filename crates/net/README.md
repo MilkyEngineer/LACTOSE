@@ -605,7 +605,11 @@ test that needs datagrams to wait unread sends fewer than these.
   pass at the caller's `now`, so the estimate does not age in a mailbox. It answers the
   estimate and the received time in one `ClockReading`, both of one clone: read one after the
   other they could lie either side of an observation. The frame that paces the prediction
-  world calls it, once, and hands what else needs the clock what it read.
+  world calls it, once and before it steps the world, and hands what else needs the clock what
+  it read. A frame that steps first moves its clock a frame late and lands short by that frame:
+  at twenty-five or thirty frames a second a client that joins over a long link may then be
+  told to snap up to eight times before it settles, where the other order is told twice at the
+  most.
 - `ClockReading::received` is the server time of the state a datagram arriving at `now` would
   carry: `now` in ticks less the mean transit of the datagrams observed in tick order, over
   the last 64 ticks of them. It anchors `server_tick`, which is it and half `round_trip()`,
@@ -617,6 +621,15 @@ test that needs datagrams to wait unread sends fewer than these.
   no `snap`:** the client's own clock is right through it, no input is lost by it, and a frame
   that samples by the received time is ready for a step at any frame, either way. A datagram
   not after the newest observed tells nothing, its margin and its round trip included.
+- Nothing says that the received time stepped, but a frame can tell it by its size. From one
+  frame to the next the received time goes the frame's own time at the replicated scale, within
+  about a tick; where it goes another way by more than `snap_ticks`, it stepped. It steps back
+  where the way back got longer, by 4.2 ticks for six more and 12.5 for fifteen, so whatever is
+  drawn by it jumps back; and on where it got shorter, by 4.0 ticks for five fewer and 13.2 for
+  fifteen, so that skips. A server that stood still steps it back by what it owed, and on again
+  as it catches up: by up to 54 ticks after three seconds at 2 ms for each tick owed, and by
+  more where a tick takes longer. A change just past the limit steps it by the limit or not at
+  all.
 - `lead_ticks` is from `server_tick` to the server's tick when an input datagram that leaves
   now arrives there, and a jitter margin. The first part is measured by each datagram that
   measures a round trip, as that and how far its tick is ahead of the received time: what the
@@ -636,6 +649,17 @@ test that needs datagrams to wait unread sends fewer than these.
   eight ticks after the last: every twenty to thirty ticks. Where the packer has heard of that
   input datagram and not yet of the tick that took it, one or two margins from before still
   count: a snap needs eight ticks of them.
+- **A client that is moved lands on the margin aimed at.** The lead carries at the least the
+  margin that the datagrams sent ask for, whether or not the margins reported have asked for it
+  yet. A snap that landed short of the target by more than the limit was followed by the next,
+  without end for twenty datagrams a second over nine ticks each way.
+- A server that runs the ticks it owes answers with margins that fall, and a client is not early
+  by them: its sixteen ticks count anew from each margin lower than those before it.
+- A server that cannot hold its rate looks to the estimator like a client whose clock runs fast,
+  by more than the three hundredths that the rate brings back. Every client is then told to snap
+  for as long as it lasts: some 15 times a minute at 95 percent of the rate, 41 to 46 at 90 and
+  about 100 at 75. Next to no input is lost by it, but each snap is a resync of the prediction
+  world. At 98 percent there is none.
 - One change of the delay costs one snap, and two where it is so large that the clock is moved
   before any datagram has been the new way round (from about twelve ticks up); a change of the
   way back alone costs none. A client that stood still costs one.
@@ -654,55 +678,79 @@ test that needs datagrams to wait unread sends fewer than these.
   which has it by tick where it observes the datagrams: `Steering::time_scale` at each
   `ServerMessage::TimeScale`, and at each full frame for the frame's own tick. The received
   time then advances by the scaled rate and stands still in a pause, the lead is as many ticks
-  as the server runs in it, and no scale is a drift. What is left is that the client is told a
-  flight late, and that a lead at half speed is half as many ticks: the return from half to
-  full speed is paced out like any change inside the limit.
+  as the server runs in it. The client is told of a scale a flight late, and a lead at half
+  speed is half as many ticks, which the return to full speed asks back at once. So a slower
+  server's clients are held further ahead by what its scale saves of the reach, four ticks at
+  the most: no more than the limit, since a client over a long link was otherwise told to snap
+  for as long as the scale lasted. What a change of scale moves past that is a drift like any,
+  and so is most of what a scale over full speed moves: up to two snaps for a scale that lasts
+  five seconds.
 - **The estimator decides which ticks a client sends, so in a recorded session of one process,
   where the client's end is part of the run, its floats reach hashed state through the
   inputs.** It uses `+`, `-`, `*`, `/`, `floor`, `round` and `clamp` alone, each of which has
   one right result on every target: nothing whose last digit a platform's maths library
   chooses, and no `mul_add`.
-- What it holds, read by `src/client/tests/link.rs`: a client whose clock is half a percent
-  slow and a quarter of whose frames wake late, over three ticks each way with one datagram in
-  a hundred lost. The first table is the range supported, every one of its frame rates with
-  every other column: the most inputs lost in ten minutes by any of eight seeds, with no snap
-  in any. The worst, 1.4 a minute, is 25 frames a second with 20 datagrams; at 30 frames and
-  more it is 1.2 at the most. Twenty frames a second lie outside it: a frame that wakes late
-  there owes more than the four steps a pacer grants it (`CATCH_UP_CAP`), the ticks past them
-  are never sampled, and the client is set back and moved again for as long as it lasts.
+- What it holds, in the model of `src/client/tests/link.rs`: a client whose clock is half a
+  percent slow and a quarter of whose frames wake late, over three ticks each way where nothing
+  else is said, with one datagram in a hundred lost. **The figures are readings,** over eight
+  seeds and both orders of a frame; after each table is what the committed tests hold of it.
+- The range supported, every one of its frame rates with every other column, as the most inputs
+  lost in ten minutes by any seed. No seed snapped. The worst, 1.6 a minute, is 25 frames a
+  second with 20 datagrams; at 30 frames and more it is 1.2 at the most.
 
   | Datagrams a second | Jitter | 25 frames a second | 30 | 60 | 144 | 240 |
   |---|---|---|---|---|---|---|
-  | 60 | none | 0 | 0 | 3 | 0 | 0 |
+  | 60 | none | 0 | 0 | 3 | 0 | 1 |
   | 60 | to 25 ms | 1 | 0 | 3 | 2 | 2 |
   | 60 | to 50 ms | 1 | 1 | 11 | 9 | 11 |
   | 30 | none | 4 | 4 | 4 | 1 | 1 |
-  | 30 | to 25 ms | 2 | 7 | 3 | 1 | 2 |
-  | 30 | to 50 ms | 9 | 12 | 4 | 3 | 4 |
-  | 20 | none | 9 | 4 | 5 | 2 | 6 |
-  | 20 | to 25 ms | 14 | 6 | 2 | 2 | 6 |
-  | 20 | to 50 ms | 14 | 5 | 8 | 4 | 3 |
+  | 30 | to 25 ms | 2 | 7 | 3 | 2 | 2 |
+  | 30 | to 50 ms | 9 | 12 | 6 | 3 | 6 |
+  | 20 | none | 10 | 7 | 5 | 2 | 6 |
+  | 20 | to 25 ms | 14 | 6 | 3 | 2 | 6 |
+  | 20 | to 50 ms | 16 | 5 | 8 | 5 | 5 |
 
-  | At sixty of each, once | Inputs lost | Snaps |
+  Held, for each cell, over two seeds: no snap, and four inputs at the most in one minute.
+  `ClientConfig` accepts the rates of datagrams between these too, and under jitter to 50 ms some
+  of them cost more, without a snap: up to about five inputs a minute at 50 datagrams, and four
+  or five at 55, with sixty frames and more. No test holds that. Twenty frames a second lie
+  outside the range: a frame that wakes late there owes more than the four steps a pacer grants
+  it (`CATCH_UP_CAP`), the ticks past them are never sampled, and the client is set back and
+  moved again for as long as it lasts.
+- What happens once, at sixty frames and sixty datagrams a second:
+
+  | Once | Inputs lost | Snaps |
   |---|---|---|
-  | 5 or 8 ticks more up | 24 to 29 | 1 |
-  | 5 or 8 ticks more each way | 29 to 37 | 1 |
-  | 15 ticks more up, each way | 69 to 73, 99 to 102 | 2 |
+  | 3 or 4 ticks more up | 22 to 94 | 0 or 1 |
+  | 5 or 8 ticks more up | 23 to 34 | 1 |
+  | 5 or 8 ticks more each way | 29 to 94 | 1 |
+  | 15 ticks more up, each way | 69 to 73, 97 to 102 | 2 |
   | 5, 8 or 15 ticks more down | 0 | 0 |
-  | 6 or 15 ticks fewer each way | 0 or 1 | 1 |
-  | 3, 4 ticks more up | 24 to 58, 23 to 83 | 0 or 1 |
-  | The server stands 0.1, 0.3, 1 s | 0 | 0 |
-  | The client, or its frame loop, stands 0.2, 1, 3 s | 19 to 22, 62 or 63, 181 to 190 | 1 |
-  | Half speed for 5 s | 44 to 63 | 0 |
-  | Nine tenths of the speed, or a pause, for 5 s | 0 or 1 | 0 |
+  | 6 or 15 ticks fewer each way | 0 | 1 |
+  | The server stands 0.1, 0.3, 1 s, at 2 to 8 ms for each tick owed | 0 or 1 | 0 |
+  | The client, or its frame loop, stands 0.1 s | 19 to 98 | 0 or 1 |
+  | The same, 0.2 or 0.3 s | 19 to 23 | 1 |
+  | The same, 1 s, 3 s | 60 to 63, 180 to 193 | 1 |
+  | A pause, or a tenth to nine tenths of the speed, for 5 s | 0 or 1 | 0 |
+  | One and a half times, twice the speed, for 5 s | 24 to 72, 26 to 54 | 0 or 1, 2 |
+  | Over 12 ticks each way: a pause, or nine tenths | 0 to 2 | 0 |
+  | Over 12 each way: three quarters | 7 to 62 | 0 |
+  | Over 12 each way: a tenth to half | 37 to 42 | 2 |
+  | Over 12 each way: one and a half times, twice the speed | 50 to 101, 61 to 106 | 2 |
 
-  Jitter past 50 ms costs more by the millisecond: six to nine inputs a minute at 66, and
-  eighty to a hundred at 100. A server that stands longer than its places last costs the ticks
-  past them: some twenty at a second and a half. A round trip is measured up to four seconds
-  (`InputSender` remembers 256 datagrams), but the steering settles only where it is under
-  about 1.3 s: a jump to 1.2 s costs some 180 inputs and two snaps. From 1.4 s on the rate,
-  which hears a round trip late, swings, and a fifth to a third of the inputs, more in some
-  runs, are lost for as long as the delay lasts.
+  Held for each row, over four seeds: the snaps as its most, and a bound of the inputs somewhat
+  over these. Held besides: a client that joins over 1 to 30 ticks each way, at 25 to 144 frames
+  and 20 to 60 datagrams, settles, and is told to snap twice at the most where it reads the clock
+  first. A client's hitch of a tenth of a second can cost more than one of three tenths: it lands
+  inside the limit and is paced out.
+- Past these, as readings alone: jitter costs more by the millisecond, up to sixteen inputs a
+  minute at 66 ms and up to a hundred and eleven at 100. A server that stands longer than its
+  places last costs the ticks past them: some twenty at a second and a half and 2 ms a tick, and
+  sixty to eighty with three snaps at 8 ms. A round trip is measured up to four seconds
+  (`InputSender` remembers 256 datagrams), but the steering settles only where it is under about
+  1.3 s: a jump to 1.2 s, which a test holds, costs some 180 inputs and two snaps. From 1.4 s on
+  the rate, which hears a round trip late, swings, and a fifth to a third of the inputs, more in
+  some runs, are lost for as long as the delay lasts.
 
 ### The server end
 
@@ -1258,7 +1306,7 @@ Of `net-input`'s part:
 | `src/input/tests/sender.rs` | What a datagram carries, over the wrap of the ticks and up to a gap; a clock that goes back; the round trip, once a datagram and less what the server held; the 256 datagrams remembered; a margin from before a jump, which is not told. |
 | `src/input/tests/queue.rs` | A tick given its sample or a substitute; a client that begins late; a tick asked for out of order; a sample delivered again, with other bytes; a forged tick; what lies past the reach, up to the places there are and dropped for a clock that went back; the margin after a client that went back; and 32 seeds of datagrams of any tick, sequence and contents, each script run twice, beside a model that keeps the first sample of each tick to come within reach. |
 | `src/client/tests.rs`, with `tests/script.rs` | Milestone 3's clock script and link, by its constants, over the real sender, queue, estimator and session, for its pair of seeds and 24 more: no snap and at most one substitute outside the stall's window, the stall's last substitute within sixty frames of its end, one resync; the received time within half a tick of the mean transit of the second before, forward from every frame to the next, and `server_tick` of it; the whole client stalled, and its frame loop alone; a run twice alike; the size and rate of the input datagrams. The same with a delay that steps to each of 225 others: late no longer than five seconds, and two snaps at the most. And by hand when each datagram leaves, a snap told once, and one that nobody took told again. |
-| `src/client/tests/link.rs` | A client, its link and its server in continuous time: the two tables of "The clock" and their bounds, over four seeds. The ten minutes of the first are run by hand (ignored). |
+| `src/client/tests/link.rs` | A client, its link and its server in continuous time: the two tables of "The clock" and their bounds, over two and four seeds; a join over any delay; how a frame tells a step of the received time. The ten minutes of the first are run by hand (ignored). |
 | `src/client/tests/threads.rs` | The client's two halves on two threads: each sample taken once and in its order, each snap told once and its move heard. |
 | `src/clock/tests.rs` | The estimator by hand: nothing before the first datagram; the smoothed round trip; a datagram out of order; the signs and bounds of the steering; datagrams that arrive together; a server that stalls, that catches up, whose ticks jump, go back and wrap; one drift one snap; the lead over a way back that changes; the margin aimed at by the datagrams sent; a time scale and a pause; and 32 seeds of anything at any instant, within the bounds and twice alike. |
 | `src/server/tests/inputs.rs` | The samples through the network half and the session half: each to its player and tick, the packer told, a tick refused; a queue that begins with the admission, and at the first tick asked for; the events a tick finds, reported by the next poll; a tick's samples there before the packer hears of them; a server that catches up; a tick of an end that is over; each mailbox's cap alone; and a client's inputs the same whatever another sends. `src/server/tests/threads.rs` has them on three threads. |

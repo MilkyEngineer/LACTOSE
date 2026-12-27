@@ -154,4 +154,7 @@ fn a_margin_from_before_a_jump_is_not_told() {
         assert_eq!(sender.margin(Some(ack(sent + 1)), 3), Some(3));
         assert_eq!(sender.margin(Some(ack(sent - 1)), 3), Some(3), "an old one says no more");
     }
+    let sent = next(&mut sender, now, None).header.sequence.0;
+    sender.moved();
+    assert_eq!(sender.margin(Some(ack(sent)), -20), None, "no sample of the clock moved yet");
 }
