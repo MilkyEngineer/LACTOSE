@@ -462,31 +462,47 @@ fn a_wait_ends_at_what_is_due_or_at_the_longest() {
 }
 
 /// Two threads fill the server's socket for as long as the test runs. What is handed to
-/// the half still leaves, the pumps go on, and `stop` returns: each pump lasts
-/// long enough for the socket to hold more than a poll may read, and reads no more.
+/// the half still leaves, the pumps go on, and `stop` returns: each pump lasts until twice
+/// what a poll may read was sent, however slow the cores are that send it, and the next reads
+/// its bound and no more. Where the buffer holds fewer than that bound, as Linux's does
+/// (README, "What waits in a socket"), a pump reads it once the flood refills it meanwhile.
 #[test]
 #[cfg_attr(miri, ignore = "a socket")]
 fn a_flooded_socket_holds_neither_a_pump_nor_a_stop() {
     let (mut half, mut client) = udp();
     let (address, mailbox) = (half.transport.local_address(), Arc::clone(&half.mailbox));
     half.flood = |server| server.counters().malformed;
-    half.inside = Box::new(|_| thread::sleep(Duration::from_millis(2)));
+    let bound = MAX_DATAGRAMS_PER_POLL as u64;
+    let sent = Arc::new(AtomicU64::new(0));
+    let sends = Arc::clone(&sent);
+    half.inside = Box::new(move |_| {
+        let (began, before) = (Instant::now(), sends.load(Ordering::Relaxed));
+        loop {
+            let came = sends.load(Ordering::Relaxed) - before;
+            if came >= 2 * bound {
+                break;
+            }
+            waited(began, "the flood of one pump", &came);
+            thread::yield_now();
+        }
+    });
     let most = Arc::clone(&half.most);
     let flooding = Arc::new(AtomicBool::new(true));
     let floods: Vec<_> = (0..2)
         .map(|_| {
-            let flooding = Arc::clone(&flooding);
+            let (flooding, sent) = (Arc::clone(&flooding), Arc::clone(&sent));
             thread::spawn(move || {
                 let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
                 while flooding.load(Ordering::Relaxed) {
                     // A full socket drops it, which is what a flood is.
-                    let _ = socket.send_to(&[0xff; 64], address);
+                    if socket.send_to(&[0xff; 64], address).is_ok() {
+                        sent.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             })
         })
         .collect();
     let thread = NetworkThread::spawn(&StdPlatform, "network", half).unwrap();
-    let bound = MAX_DATAGRAMS_PER_POLL as u64;
     let (began, mut heard, mut said) = (Instant::now(), Vec::new(), Vec::new());
     while said.len() < 20 || most.load(Ordering::Relaxed) < bound {
         let read = most.load(Ordering::Relaxed);
