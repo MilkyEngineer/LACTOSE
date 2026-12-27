@@ -200,10 +200,12 @@ impl CookedChurn {
 
     /// The rows `Replication::assert_converged` does not compare (review r3, N6): a cooked
     /// entity the server has in the region carries the unreplicated `Mover` on the client,
-    /// which only the region's load gives it, unless its departure reached the client (it
-    /// staged a `Left` tombstone naming another region, where the server had the entity at
-    /// the tick of the packet that carried it) and the entity came back by its re-entry
-    /// spawn, with its replicated components alone. A tombstone naming a region the entity
+    /// which only the region's load gives it, unless its departure reached the client and the
+    /// entity came back by its re-entry spawn, with its replicated components alone. The
+    /// departure reaches the client by a `Left` tombstone that names another region, where
+    /// the server had the entity at the tick of the packet that carried it, or by a document
+    /// of the region stamped while the entity was away, in a full frame or by itself, over
+    /// which the client loads the region without it. A tombstone naming a region the entity
     /// had already left when it was sent counts against the packer. Returns how many
     /// entities that moved away and back it checked.
     pub fn assert_cooked_rows(&self, replication: &Replication, what: &str) -> u32 {
@@ -212,10 +214,16 @@ impl CookedChurn {
         let mut returned = 0;
         for &key in &self.keys {
             let departed = replication.frames.iter().any(|frame| {
-                frame.despawns.get(&key).is_some_and(|tombstone| {
-                    tombstone.region != Self::REGION
-                        && self.region_at(key, frame.tick) == Some(tombstone.region)
-                })
+                let without = matches!(
+                    frame.regions.get(&Self::REGION),
+                    Some(RegionChange::Relevant(document))
+                        if self.region_at(key, document.stamp) != Some(Self::REGION)
+                );
+                without
+                    || frame.despawns.get(&key).is_some_and(|tombstone| {
+                        tombstone.region != Self::REGION
+                            && self.region_at(key, frame.tick) == Some(tombstone.region)
+                    })
             });
             if departed || server.region_of(key) != Some(Self::REGION) || !client.contains(key) {
                 continue;

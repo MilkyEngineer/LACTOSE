@@ -18786,3 +18786,39 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
     the buffer runs the phase through the rest of the clip within one gap. The walker's machine
     has no such transition; a machine that has one must cure it, with a word that tells one entry
     of a state from the next.
+- Addendum (lane `net-rate`, 27 December 2026): *the packer's half is built, and every bound the
+  plan gives it holds with the weights as decided, 128 and 12.*
+  - *A gain is told until it is acknowledged.* The mirror keeps the tick of each gain beside the
+    row. A row of a listed component goes, with the value it has then, in each update until the
+    client acknowledges one sent since the gain: four of them for an entity sent every second tick
+    and acknowledged six ticks late. The mirror keeps every change of its value, and such a change
+    makes no entity due.
+  - *Both distances include their end,* 8 m and 32 m, compared by their squares in the scalar's own
+    arithmetic. An entity without a `Transform`, or a player whose entity never had one, is weighed
+    by region.
+  - *A wait is counted where both its sends fell at one distance,* and a full frame or the entity's
+    end forgets the first. A crowd is more than sixteen unclaimed entities within 8 m, whether or
+    not anything of them changed: they are the ones a client draws.
+  - *What stands near is paid for by all the others.* Among 256 entities on a grid of 6 m that all
+    change at every tick, at the default budget, the mean waits within 8 m, within 32 m and beyond
+    are 3.9, 33 and 96 ticks with four within 8 m, 5.7, 46 and 134 with sixteen, 5.9, 55 and 165
+    with twenty, and 8.9, 86 and 260 with forty. At a tenth of what sixty entities need the longest
+    wait is 254 ticks with four near and 1,033 with forty.
+  - *The packer does not check the keys it is given to leave out.* The transform's own key there
+    would stop the movement of every unclaimed entity, so whoever builds the configuration from a
+    registry refuses that key and one the registry does not have.
+  - *With an empty set and a player with no transform the packer sends what `net-pack`'s did, byte
+    for byte:* three digests recorded on that packer are held by a test. The scripts of
+    `lactose-net-host` were run over 64 seeds by either rule. One script's seeds changed, from 1, 2
+    and 3 to 3, 10 and 11, since at seeds 1 and 2 the new order of sending meets no departure.
+  - *The scripts' check of cooked rows knew one way a departure reaches a client, and there are
+    two.* It counted a `Left` tombstone. A document of the region stamped while the entity was away,
+    in a full frame or by itself, takes the entity from the client as well, and it comes back by a
+    spawn without its cooked rows. By that fault the script of cooked churn failed at seed 35 over
+    `net-pack`'s packer, and the other at seed 56 over both packers, though only in a run that hid
+    the player's transform and not as committed. The check counts both ways now, and the two scripts
+    hold over seeds 1 to 64 on both packers, with the transform and without.
+  - *What a pass costs:* over `walkers` at 32 clients, 0.74 ms at the median by region and 0.85 with
+    each client placed among the crowd, where `net-pack`'s packer takes 0.65 on the same machine by
+    turns: release, Apple M1, load averages of 7 to 12, two readings of each. At 17 to 34 each takes
+    1.0 to 2.1 ms. Steering and no gate.

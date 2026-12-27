@@ -218,7 +218,7 @@ fn server(executor: &Executor, layout: LayoutConfig, content: &Content) -> Serve
 }
 
 /// A server over `content` with `pinned` pinned.
-fn pinning(
+pub(crate) fn pinning(
     executor: &Executor,
     layout: LayoutConfig,
     content: &Content,
@@ -260,7 +260,7 @@ pub(crate) fn step(executor: &Executor, server: Server, input: TickInput) -> Ser
     server
 }
 
-fn join(player: PlayerId) -> TickInput {
+pub(crate) fn join(player: PlayerId) -> TickInput {
     let mut input = TickInput::default();
     input.sessions.insert(player, SessionEvent::Join { region: region() });
     input

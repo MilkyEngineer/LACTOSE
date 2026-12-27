@@ -6,7 +6,7 @@
 mod threads;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Barrier;
 use std::thread;
 
@@ -47,6 +47,7 @@ fn config() -> PackerConfig {
         atlas: row(&[R1, R2]),
         budget: SendBudget { packets_per_second: 60, ..SendBudget::default() },
         join: JoinBudget::default(),
+        unclaimed_omits: BTreeSet::new(),
     }
 }
 
