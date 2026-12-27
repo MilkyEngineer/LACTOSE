@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::common;
 
@@ -206,6 +206,12 @@ impl Draws {
 /// - at the end every hold is gone, and `charged_bytes`, `resident_bytes` and `holds` are
 ///   what they were at the start.
 ///
+/// The index changes once for each round that ends, so that every wait ends: a load waits
+/// while the index renames its dependency, and its task while the tasks of cancelled loads
+/// are ahead of it on the workers, so under changes without a pause a hold can stay
+/// `Pending` for as long as they go on. Between two changes the other threads' loads are
+/// finite, and some round ends.
+///
 /// The store checks its keeping against a sweep of the whole after every step.
 #[test]
 fn table_holds_taken_and_released_on_several_threads_keep_what_they_name() {
@@ -224,10 +230,12 @@ fn table_holds_taken_and_released_on_several_threads_keep_what_they_name() {
     assert_eq!((start.charged_bytes, start.resident_bytes, start.holds), (0, 0, 0));
 
     let answered = Arc::new([const { AtomicBool::new(false) }; 2]);
+    let ended = Arc::new(AtomicUsize::new(0));
     let threads: Vec<_> = (0..THREADS)
         .map(|thread| {
             let store = store.clone();
             let answered = Arc::clone(&answered);
+            let ended = Arc::clone(&ended);
             std::thread::spawn(move || {
                 let mut draws = Draws(thread as u64 + 1);
                 for _ in 0..ROUNDS {
@@ -277,15 +285,19 @@ fn table_holds_taken_and_released_on_several_threads_keep_what_they_name() {
                     if let Some(on_set) = on_set {
                         store.release(on_set).unwrap();
                     }
+                    ended.fetch_add(1, Ordering::Relaxed);
                 }
             })
         })
         .collect();
+    let finished = || threads.iter().all(|thread| thread.is_finished());
     let mut mounts = 0;
-    while !threads.iter().all(|thread| thread.is_finished()) {
+    while !finished() {
+        let before = ended.load(Ordering::Relaxed);
         env.mount(&store, newer.clone()).unwrap();
         store.retire(&newer).unwrap();
         mounts += 1;
+        eventually("a round ended", || ended.load(Ordering::Relaxed) > before || finished());
     }
     for thread in threads {
         thread.join().expect("a thread's assertions held");
