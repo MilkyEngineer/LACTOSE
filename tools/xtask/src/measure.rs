@@ -1538,22 +1538,21 @@ impl Cut {
 /// `/etc` as links into `/private`, so a directory in one of them has two names, of which a
 /// program that resolves its path prints the longer.
 fn spellings(dir: &Path) -> Vec<String> {
-    let linked = ["/tmp", "/var", "/etc"];
-    let twin = match dir.strip_prefix("/private") {
-        Ok(rest) => {
-            Some(Path::new("/").join(rest)).filter(|t| linked.iter().any(|l| t.starts_with(l)))
-        }
-        Err(_) if linked.iter().any(|l| dir.starts_with(l)) => {
-            dir.strip_prefix("/").ok().map(|rest| Path::new("/private").join(rest))
-        }
-        Err(_) => None,
-    };
     let dir = dir.to_string_lossy().into_owned();
-    if !dir.contains('\\') {
-        let twin = twin.map(|twin| twin.to_string_lossy().into_owned());
-        return std::iter::once(dir).chain(twin).collect();
+    if dir.contains('\\') {
+        return vec![dir.replace('\\', "\\\\"), dir.replace('\\', "/"), dir];
     }
-    vec![dir.replace('\\', "\\\\"), dir.replace('\\', "/"), dir]
+    // As text and not as a path, which a Windows host would join with a backslash.
+    let linked = |path: &str| {
+        ["/tmp", "/var", "/etc"].iter().any(|link| {
+            path.strip_prefix(link).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    };
+    let twin = match dir.strip_prefix("/private") {
+        Some(rest) if linked(rest) => Some(rest.to_owned()),
+        _ => linked(&dir).then(|| format!("/private{dir}")),
+    };
+    std::iter::once(dir).chain(twin).collect()
 }
 
 /// `text` with the directory `dir` written as `name` wherever it starts a path, that of a
@@ -6146,6 +6145,8 @@ mod tests {
             written.iter().map(|file| fs::read_to_string(file).unwrap()).collect::<Vec<_>>()
         };
         let named = |text: &str, whole: &[&str], left: &[&str]| {
+            // What follows a directory that is cut stays as the host writes it.
+            let text = text.replace('\\', "/");
             for expected in whole {
                 assert!(text.contains(expected), "{expected} in\n{text}");
             }

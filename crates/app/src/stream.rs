@@ -449,10 +449,10 @@ pub enum StreamRefusal {
     /// the request waits, and starts again from its first hold once the driver has let
     /// something go: at the first poll called after it has taken back both that release
     /// and one that can have lowered the store's charge, in the poll that started the
-    /// refused hold's task or later. Such a release is that of another region's last
-    /// holds (an unload's, or those of a load that was cancelled, that the sync point
-    /// refused or that failed otherwise than as `Store`), or that of a wider hold that
-    /// failed otherwise than for the store's memory.
+    /// refused hold's task or later. Such a release is that of a region's last holds,
+    /// another's or this one's own from before the refused try (an unload's, or those of a
+    /// load that was cancelled, that the sync point refused or that failed otherwise than as
+    /// `Store`), or that of a wider hold that failed otherwise than for the store's memory.
     ///
     /// The release of holds the store refused for memory is no such release, this
     /// region's own and another's alike: it gives back only what its own try charged. Nor

@@ -5053,6 +5053,29 @@ relayed by an event when it acts on another body** (§6.1, §10, `lactose-ecs`,
   rounds each, at load 17.15 → 11.88 (1 min): T₁ 9.72–9.92 → 10.15–10.61 ms, T₄ 9.71–10.13 →
   3.31–4.16 ms, 7·T₄ − T₁ 58.0–61.2 → 13.1–18.5 ms against the 24 ms that steers. `ordered`
   reductions remain milestone 5 (verification row "`ordered` reductions").
+- Addendum (lane `region-walk`, 27 December 2026): *a region's rows are found by the region
+  column, and no index of them is kept.* `World::entities_in` walked the ordered map of every
+  entity and looked up each one's chunk; an export and an unload each called it, and so did a
+  load's check that its region is empty. All now pass over the chunks' region columns, as
+  `World::region` does, and `entities_in` sorts the keys it finds, so its answers and their
+  order are the map's as before.
+  - *An unload:* in a `Server` world of 144 regions of 347 rows, one with its export went from
+    0.95 to 2.1 ms at the median to 0.27 to 0.39, and a load from 0.81 to 1.5 ms to 0.43 to
+    0.58 (release, Apple M1, four readings of each by turns, 1-minute load averages of 9 to 30).
+    One pass with its sort is 24 to 41 us there. Rules out an index of a region's rows for an
+    unload: it could save two such passes, and every spawn, move, snapshot and rollback would
+    have to keep it.
+  - *A load that succeeds pays a whole pass:* the check before it ends at the first row found,
+    which only a refused load has.
+  - *A save is not mended here.* It exports every region, so it makes a pass a region, regions
+    times rows. Read by the review's probe, one export after another, the passes were 3.2 ms of
+    17 to 35 in the world above, and 47 to 89 ms of 104 to 116 in one of 576 regions and 200,000
+    rows, where the walks alone took 0.97 to 2.5 s. A world that needs it lower groups the rows
+    of all regions in one pass, or keeps the index.
+  - *The sort can cost more than the walk did* where one region holds nearly every row and they
+    lie out of key order in their chunks: 2.5 to 2.7 ms for 100,000 rows against 0.8 to 1.8 at
+    like loads, within an export and unload of about 60. A region that was loaded lies in order.
+  - *No public signature changed.*
 
 **D138. Milestone 0's unshown criteria are exit conditions of milestone 1** (§5.1, §20, §22, `lactose-task`, `docs/results`)
 - Why: milestone 1's lanes began with part of section 22's milestone 0 proof not shown, and no
@@ -13791,6 +13814,42 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   failure is recorded for it, which now names that failure. Of decision 5.9, nothing in its
   text: its second finding is made, for the asset table and for the solver's history, and
   *Criterion 4's control* states what the test fixes in answer.
+- Addendum (lane `release-order`, 27 December 2026): *a refused try ends with the last of its
+  releases, whatever the order the store takes them in; the rule of *Budgets* stands, and the driver
+  now keeps it.*
+  - *What was wrong.* A load releases its first hold, of its baseline alone, by a task of its own
+    once its set's hold is taken, and a hold raised or replaced likewise. The driver read a refused
+    try as over, and a cancelled load as let go, at the release it ended with, while an earlier one
+    could still wait to reach the store. The next owed try then met that baseline's charge and was
+    refused, and it overlapped nothing: a region that fits stayed out, the driver `settled`, until
+    the driver let something else go. A lockstep session refuses nothing for memory and meets none
+    of it.
+  - *How it was found.* `a_request_owed_again_starts_behind_one_owed_before_it` failed once in a
+    workspace run and then twice in 12,000 runs, forty at a time. The two logs of the store's calls
+    showed the refusal, and a gate that keeps the one release from the store made it certain.
+  - *What holds it.* A region's releases are taken back in the order they started, one that has not
+    ended keeping back those after it, so what the last of them says stands once all before it are
+    back. No count by try is kept: a region's earlier release is a part of what its later one gives
+    back, whichever of its tries it was of. Each case has a test by a gate, in
+    `crates/app/tests/stream/retries.rs`: the baseline's hold, a raised hold, a widening's replaced
+    hold and a cancelled load, and one over sixteen seeded orders of every release.
+  - *Two more of the same rule, found by reading.* A release that counts, taken back between the
+    start of a refused hold's task and the poll that read its refusal, was forgotten, though the
+    rule counts one from the poll that started the task. And a caller's bundle over a loaded region
+    left that region's widening open for ever, so that a refused try that overlapped it was never
+    owed another. The first can be met by any binary whose store has a memory budget; the second
+    needs `Streamer::accepted` for a loaded region that no `unloaded` came before, which no step of
+    a world makes. Each has its test.
+  - *Ruled in the review: a release that counts, counts for every request, its own region's among
+    them.* The rule counted the release of another region's last holds alone. So a region that fits
+    stayed out where its own unload had charged what kept it out: a resident names an asset and
+    goes, another names a second and is refused for want of room, the region unloads and is asked
+    for again, and its new try is refused before the unload's release is back. A server's steps
+    reach that: a player who goes three regions off and returns by two. Such a release comes of an
+    unload, or of a load that was cancelled or failed otherwise than for memory, and never of the
+    refused try itself, so it starts one try more at the most and there is no loop. A region refused
+    alone is still owed none by its own refused try. Tests hold both places the driver marks it, a
+    request that waits and a load in flight, and the steps of a world.
 
 **D176. `tools/cook` cooks meshes, materials and textures from glTF under one rule from a source to its kinds: what a source holds read from the source alone, each kind's bytes a function of its own reading, names that are IDs, and a cycle check before the pack; levels of detail marked on the glTF mesh, clusters filled in the source's order with no vertex shared, weights that sum to 255, a skinned mesh's radius its skin's reach; and textures from PNG alone, decoded by `png` 0.18.1, with JPEG refused** (§5.1, §12.4, §12.5, §14, `tools/cook`, `lactose-renderer`, `Cargo.toml`, `docs/verification.md`)
 - Why: the milestone 3 plan's row `cook-mesh`, under its decision 5.8 (authored levels of

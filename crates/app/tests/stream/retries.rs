@@ -8,7 +8,16 @@
 //! at the gate while the later ones of its try, or of its region, reach the store, and none
 //! of them starts another request's try before the kept one is back.
 
+use std::time::Instant;
+
+use lactose_app::{Server, Start, WorldConfig, build_server};
+use lactose_core::PlayerId;
+use lactose_ecs::World;
+use lactose_input::player_entity;
+use lactose_sim::{RegionAtlas, RegionControl, RegionPolicy, SessionEvent};
+
 use super::*;
+use crate::headless::GAME;
 
 const D: RegionId = RegionId(4);
 
@@ -491,6 +500,291 @@ fn a_widening_of_a_region_a_bundle_replaces_is_over() {
     a_and_b_refused_overlapping(&content, &mut driver, baseline);
     let mut input = TickInput::default();
     assert_eq!(settle(&mut driver, &mut input).entered, [B]);
+}
+
+/// Lets the releases kept at the gate in, and polls into `input` until the driver has taken
+/// one of them back: each is made to last longer than any before it, and the driver counts
+/// the longest where it takes a release back.
+fn let_in_and_take_back(
+    content: &Content,
+    driver: &mut Streamer,
+    input: &mut TickInput,
+    kept: ReleasesBack<'_>,
+) {
+    wait_until(driver, input, || !content.gate.releases_held_back().is_empty());
+    let (since, longest) = (Instant::now(), driver.stats().release_longest);
+    while since.elapsed() <= longest {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(kept);
+    polls_until(driver, input, |driver| driver.stats().release_longest > longest);
+}
+
+/// C loaded, held with [`stray`] for a resident that is gone, then unloaded with one that
+/// names [`spare`] and asked for again, in a store with room for C and one of the two: C fits,
+/// and not beside what its own last holds charge.
+fn c_asked_for_again(content: &Content, driver: &mut Streamer) {
+    let assets = AssetSet::from_iter([stray()]);
+    driver.widen(ResidentAssets { tick: Tick(1), region: C, assets });
+    settle(driver, &mut TickInput::default());
+    let store = &content.cooked.store;
+    store.set_budgets(budget(store.stats().charged_bytes));
+    driver.unloaded(export_naming(C, &content.baselines[&C], Some(spare())));
+    driver.request(C, near(1));
+}
+
+/// The release of a region's last holds counts for the next request of that region as for any
+/// other: C, refused while its unload's release is out, enters on one try more once it is back.
+#[test]
+fn a_regions_own_unload_starts_its_refused_request_again() {
+    let executor = roomy();
+    let (content, mut driver, _) = with_c_loaded(&executor);
+    let before = tries_at(&content, C).len();
+    let kept = content.gate.hold_releases_back(Kept::Naming(stray()));
+    c_asked_for_again(&content, &mut driver);
+    let mut input = TickInput::default();
+    let frame = polls_until(&mut driver, &mut input, |driver| refused_store(driver) == 1);
+    assert_eq!(frame.refusals.iter().map(region_of).collect::<Vec<_>>(), [C]);
+    assert_eq!(content.gate.releases_held_back().len(), 1, "its unload's");
+    waits_for_a_release(&content, &mut driver, C);
+
+    drop(kept);
+    let mut input = TickInput::default();
+    assert_eq!(settle(&mut driver, &mut input).entered, [C]);
+    assert_eq!(tries_at(&content, C).len(), before + 2, "one try more");
+    accept(&mut driver, &input);
+    a_hundred_polls_hold_nothing(&content, &mut driver);
+}
+
+/// The same where the release is back before the driver has looked at the refusal: C's set's
+/// hold is refused by the store and kept `Pending` at the gate meanwhile.
+#[test]
+fn a_regions_own_unload_taken_back_before_its_refusal_is_looked_at_counts() {
+    let executor = roomy();
+    let (content, mut driver, _) = with_c_loaded(&executor);
+    let before = tries_at(&content, C).len();
+    let refused = content.cooked.store.stats().refused_resident;
+    content.gate.close(spare());
+    let kept = content.gate.hold_releases_back(Kept::Naming(stray()));
+    c_asked_for_again(&content, &mut driver);
+    let mut input = TickInput::default();
+    wait_until(&mut driver, &mut input, || {
+        content.cooked.store.stats().refused_resident == refused + 1
+    });
+    let_in_and_take_back(&content, &mut driver, &mut input, kept);
+    assert_eq!(tries_at(&content, C).len(), before + 1);
+    assert_eq!(refused_store(&driver), 0, "not looked at yet");
+
+    content.gate.open(spare());
+    let mut input = TickInput::default();
+    let frame = settle(&mut driver, &mut input);
+    assert_eq!(frame.entered, [C]);
+    assert_eq!(frame.refusals.iter().map(region_of).collect::<Vec<_>>(), [C]);
+    assert_eq!(tries_at(&content, C).len(), before + 2, "one try more");
+    accept(&mut driver, &input);
+    a_hundred_polls_hold_nothing(&content, &mut driver);
+}
+
+/// A release that counts, taken back while a load is in flight and before the hold the store
+/// then refuses was asked for, had freed what it freed already, and starts nothing.
+#[test]
+fn a_release_taken_back_before_the_refused_hold_was_asked_for_starts_nothing() {
+    let executor = roomy();
+    let (content, mut driver, _) = with_c_loaded(&executor);
+    driver.request(D, near(1));
+    let mut input = TickInput::default();
+    assert_eq!(settle(&mut driver, &mut input).entered, [D]);
+    accept(&mut driver, &input);
+
+    content.gate.close(baseline_of(&content, B));
+    driver.request(B, near(1));
+    let mut input = TickInput::default();
+    wait_until(&mut driver, &mut input, || content.gate.naming(baseline_of(&content, B)) == 1);
+    let kept = content.gate.hold_releases_back(Kept::Naming(asset_of(D)));
+    driver.unloaded(export_of(D, &content.baselines[&D]));
+    let_in_and_take_back(&content, &mut driver, &mut input, kept);
+
+    let store = &content.cooked.store;
+    store.set_budgets(budget(store.stats().charged_bytes));
+    content.gate.open(baseline_of(&content, B));
+    let frame = settle(&mut driver, &mut input);
+    assert_eq!(frame.refusals.iter().map(region_of).collect::<Vec<_>>(), [B], "at its set");
+    a_hundred_polls_hold_nothing(&content, &mut driver);
+    assert_eq!(tries_at(&content, B).len(), 1, "no try more");
+}
+
+/// One taken back in the poll that starts the refused hold's task counts, since nothing says
+/// which came first: C's release has ended, and no poll has seen it, when B is asked for.
+#[test]
+fn a_release_taken_back_in_the_poll_that_asks_for_the_refused_hold_counts() {
+    let executor = roomy();
+    let (content, mut driver, _) = with_c_loaded(&executor);
+    let store = &content.cooked.store;
+    let counts = Arc::strong_count(store);
+    let kept = content.gate.hold_releases_back(Kept::Naming(asset_of(C)));
+    driver.unloaded(export_of(C, &content.baselines[&C]));
+    let mut input = TickInput::default();
+    wait_until(&mut driver, &mut input, || !content.gate.releases_held_back().is_empty());
+    drop(kept);
+    // The release's task drops its store last.
+    eventually(|| Arc::strong_count(store) == counts);
+    std::thread::sleep(Duration::from_millis(5));
+
+    store.set_budgets(budget(0));
+    driver.request(B, near(1));
+    let mut input = TickInput::default();
+    settle(&mut driver, &mut input);
+    assert_eq!(tries_at(&content, B).len(), 2, "one try more");
+    a_hundred_polls_hold_nothing(&content, &mut driver);
+}
+
+/// A raised hold that the set's takes the place of gives back nothing the load does not still
+/// hold: D, refused before A was asked for, is not tried when A's raised hold is released.
+#[test]
+fn the_release_of_a_raised_hold_starts_no_try() {
+    let executor = roomy();
+    let (content, mut driver, _) = with_c_loaded(&executor);
+    let store = &content.cooked.store;
+    store.set_budgets(budget(store.stats().charged_bytes));
+    driver.request(D, near(9));
+    let mut input = TickInput::default();
+    let frame = settle(&mut driver, &mut input);
+    assert_eq!(frame.refusals.iter().map(region_of).collect::<Vec<_>>(), [D]);
+    // Room for both, which the driver does not see.
+    store.set_budgets(Budgets::UNBOUNDED);
+
+    content.gate.close(baseline_of(&content, A));
+    driver.request(A, near(9));
+    let mut input = TickInput::default();
+    wait_until(&mut driver, &mut input, || content.gate.naming(baseline_of(&content, A)) == 1);
+    let holds = content.gate.hold_back();
+    driver.urgency(A, near(1));
+    wait_until(&mut driver, &mut input, || content.gate.held_back() == 1);
+    content.gate.open(baseline_of(&content, A));
+    wait_until(&mut driver, &mut input, || content.gate.held_back() == 2);
+    drop(holds);
+    let mut input = TickInput::default();
+    assert_eq!(settle(&mut driver, &mut input).entered, [A]);
+    assert_eq!(releases_at(&content, A).len(), 2, "its first hold's and the raised one's");
+    assert_eq!(tries_at(&content, D).len(), 1, "no try");
+}
+
+/// A server and what its steps reported.
+struct Steps<'a> {
+    executor: &'a Executor,
+    server: Option<Server>,
+    refused: Vec<RegionId>,
+}
+
+impl Steps<'_> {
+    fn world(&self) -> &World {
+        self.server.as_ref().expect("a step gave it back").simulation().world()
+    }
+
+    fn world_mut(&mut self) -> &mut World {
+        self.server.as_mut().expect("a step gave it back").simulation_mut().world_mut()
+    }
+
+    fn loaded(&self) -> Vec<RegionId> {
+        let mut loaded: Vec<_> = self.world().regions().collect();
+        loaded.sort_unstable();
+        loaded
+    }
+
+    fn step(&mut self, input: TickInput) {
+        let server = self.server.take().expect("a step gave it back");
+        let stepped = self.executor.block_on(server.step(self.executor, input));
+        let (server, output) = stepped.map_err(Box::new).expect("the step");
+        self.refused.extend(output.refusals.iter().map(region_of));
+        self.server = Some(server);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        for _ in 0..5_000 {
+            if done(self) {
+                return;
+            }
+            self.step(TickInput::default());
+        }
+        panic!("{what} did not come");
+    }
+
+    /// Moves the player's row to `region`.
+    fn jump(&mut self, region: RegionId) {
+        let world = self.world_mut();
+        let player = player_entity(world, PlayerId(1)).expect("the player's row");
+        world.move_to_region(player, region).unwrap();
+    }
+
+    /// Spawns a row in A that names `asset`.
+    fn name_in_a(&mut self, asset: AssetId) -> StableKey {
+        let world = self.world_mut();
+        let key = StableKey::Net(world.allocate_net_id().unwrap());
+        world.spawn(key, A, (mesh(asset),)).unwrap();
+        key
+    }
+}
+
+/// What `a_regions_own_unload_starts_its_refused_request_again` shows of the driver, by a
+/// world's steps. A to D are a row. A resident of A names [`stray`] and goes, another names
+/// [`spare`] with the store full, and the player jumps from C to D and back to B, so A goes
+/// and is asked for again: it needs what [`stray`] charges, which its last holds keep.
+#[test]
+fn a_region_its_own_last_holds_kept_out_enters_in_a_worlds_steps() {
+    let executor = roomy();
+    let content = content(&[A, B, C, D]);
+    let store = &content.cooked.store;
+    // Room for what the four regions name and one blob more, as one hold of it all charges.
+    let mut all = AssetSet::from_iter([shared(), stray()]);
+    for region in [A, B, C, D] {
+        all.extend([asset_of(region), baseline_of(&content, region)]);
+    }
+    let hold = content.store.hold(&all, LoadPriority(1));
+    executor.block_on(content.store.settled());
+    let full = store.stats().charged_bytes;
+    content.store.release(hold).unwrap();
+    store.set_budgets(budget(full));
+
+    let atlas = RegionAtlas::from_layout(&content.cooked.layout).unwrap();
+    let regions = RegionControl::Anchored { atlas, pinned: BTreeSet::new() };
+    let policy = RegionPolicy { activation_radius: 0, streaming_radius: 1, release_radius: 2 };
+    let config = WorldConfig { regions, policy, ..WorldConfig::headless() };
+    let server = build_server(&executor, &GAME, config, Start::Fresh, content.cooked.clone());
+    let mut steps =
+        Steps { executor: &executor, server: Some(server.unwrap()), refused: Vec::new() };
+    let mut join = TickInput::default();
+    join.sessions.insert(PlayerId(1), SessionEvent::Join { region: B });
+    steps.step(join);
+    steps.until("the ring and the player", |steps| {
+        steps.loaded() == [A, B, C] && player_entity(steps.world(), PlayerId(1)).is_some()
+    });
+
+    let gone = steps.name_in_a(stray());
+    steps.until("the wider table", |steps| {
+        let table = steps.world().region_assets(A);
+        table.is_some_and(|table| table.table().get(stray()).is_some())
+    });
+    steps.world_mut().despawn(gone).unwrap();
+    steps.jump(C);
+    steps.until("D", |steps| steps.loaded() == [A, B, C, D]);
+    assert_eq!(store.stats().charged_bytes, full);
+    let refused = store.stats().refused_resident;
+    steps.name_in_a(spare());
+    steps.until("the wider hold's refusal", |_| store.stats().refused_resident == refused + 1);
+    // Its release, which names [`stray`] too, is not one the gate is to keep.
+    steps.until("its release", |_| !releases_naming(&content, spare()).is_empty());
+    assert!(steps.refused.is_empty(), "{:?}", steps.refused);
+
+    let kept = content.gate.hold_releases_back(Kept::Naming(stray()));
+    steps.jump(D);
+    steps.until("A's unload", |steps| steps.loaded() == [B, C, D]);
+    steps.jump(B);
+    steps.until("A's refusal", |steps| !steps.refused.is_empty());
+    assert_eq!(steps.refused, [A]);
+    assert_eq!(content.gate.releases_held_back().len(), 1, "its unload's");
+    drop(kept);
+    steps.until("A, which fits", |steps| steps.loaded().contains(&A));
 }
 
 /// The next of a seeded sequence below `below` (splitmix64).

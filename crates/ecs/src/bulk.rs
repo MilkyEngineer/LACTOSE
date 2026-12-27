@@ -86,7 +86,7 @@ pub(crate) fn load_region(
     if !world.regions.contains_key(&region) {
         return Err(Error::new(ErrorKind::NotFound, "the region is not loaded"));
     }
-    if world.entities_in(region).next().is_some() {
+    if world.keys_in(region).next().is_some() {
         return Err(invalid("the region is not empty"));
     }
     if let Some(overlay) = overlay {
