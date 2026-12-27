@@ -1017,16 +1017,13 @@ impl World {
         self.input_ticks.get(&player).copied()
     }
 
-    /// The entities residing in `region`, in ascending origin-key order.
+    /// The entities residing in `region`, in ascending origin-key order. A pass over the
+    /// region column of every row of the world, whatever the region holds, and a sort of the
+    /// keys it finds.
     #[must_use]
     pub fn entities_in(&self, region: RegionId) -> Entities<'_> {
-        let keys: Vec<StableKey> = self
-            .storage
-            .entities
-            .iter()
-            .filter(|&(_, &loc)| self.region_at(loc) == region)
-            .map(|(&key, _)| key)
-            .collect();
+        let mut keys: Vec<StableKey> = self.keys_in(region).collect();
+        keys.sort_unstable();
         Entities { keys: keys.into_iter(), _world: PhantomData }
     }
 
@@ -1202,21 +1199,11 @@ impl World {
     #[must_use]
     pub fn region(&self, region: RegionId) -> Option<RegionInfo> {
         let state = self.regions.get(&region)?;
-        // A pass over every chunk's region column, in storage order.
-        let mut entity_count = 0;
-        for archetype in &self.storage.archetypes {
-            let index = archetype.column_index(InRegion::KEY).expect("every row has a region");
-            let column = &archetype.columns[index];
-            for chunk in &archetype.chunks {
-                let regions = typed_slice::<InRegion>(chunk.column(column), chunk.len());
-                entity_count += regions.iter().filter(|row| row.region == region).count();
-            }
-        }
         Some(RegionInfo {
             id: region,
             seed: state.seed,
             mode: state.mode,
-            entity_count: entity_count as u32,
+            entity_count: self.keys_in(region).count() as u32,
         })
     }
 
@@ -1724,6 +1711,21 @@ impl World {
     pub(crate) fn region_at(&self, loc: Loc) -> RegionId {
         let bytes = self.storage.component(loc, InRegion::KEY).expect("every row has a region");
         typed::<InRegion>(bytes).region
+    }
+
+    /// The origin key of each row that resides in `region`, by a pass over the chunks' region
+    /// columns that goes no further than it is asked to. In storage order, which no caller may
+    /// let show: sort the keys, count them, or ask for one to know whether there is any.
+    pub(crate) fn keys_in(&self, region: RegionId) -> impl Iterator<Item = StableKey> + '_ {
+        self.storage.archetypes.iter().flat_map(move |archetype| {
+            let index = archetype.column_index(InRegion::KEY).expect("every row has a region");
+            let column = &archetype.columns[index];
+            archetype.chunks.iter().flat_map(move |chunk| {
+                let regions = typed_slice::<InRegion>(chunk.column(column), chunk.len());
+                let rows = chunk.keys.iter().zip(regions);
+                rows.filter(move |(_, row)| row.region == region).map(|(&key, _)| key)
+            })
+        })
     }
 
     /// Every archetype that has `component`, with the column's index.
@@ -2434,14 +2436,17 @@ impl<'w> Iterator for ErasedResources<'w> {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use lactose_core::{NetId, StableKey, Tick};
+    use lactose_asset_api::AssetSet;
+    use lactose_bundle::Baseline;
+    use lactose_core::{NetId, PlayerId, PredictionKey, StableKey, Tick};
     use lactose_reflect::{Registry, component};
     use lactose_task::Executor;
 
-    use super::{REBASE_TICKS, World, WorldBuilder, WorldKind};
+    use super::{LayoutConfig, REBASE_TICKS, World, WorldBuilder, WorldKind};
+    use crate::rng::LayoutRng;
     use crate::{
         Changed, ClaimedBy, InRegion, OwnedBy, PredictedOrigin, RegionConfig, RegionId, RegionMode,
-        Res, Schedule, SystemDescriptor, system,
+        Res, Schedule, StructuralChange, SystemDescriptor, system,
     };
 
     /// A tracked component, so its rows carry the stamps the clamp moves.
@@ -2544,6 +2549,122 @@ mod tests {
             assert_eq!(count, 1, "once more in a new epoch, base {base}");
             (_, count) = seen(&mut early, world, &executor);
             assert_eq!(count, 0);
+        }
+    }
+
+    /// The entities of `region` in ascending origin-key order as a walk of the entity table
+    /// finds them, which costs the world: what [`World::entities_in`] was.
+    fn walk(world: &World, region: RegionId) -> Vec<StableKey> {
+        let entities = world.storage.entities.iter();
+        entities.filter(|&(_, &loc)| world.region_at(loc) == region).map(|(&key, _)| key).collect()
+    }
+
+    fn create(world: &mut World, id: RegionId) {
+        world.create_region(RegionConfig { id, seed: 1, mode: RegionMode::Simulated }).unwrap();
+    }
+
+    /// What reads a region's rows answers as the walk of every entity does, in content and in
+    /// order, after every step of seeded histories: spawns under `Net` and `Predicted` keys into
+    /// several archetypes, binds, components gained and lost, moves, despawns, unloads, rows
+    /// permuted and snapshots restored, in chunks of one row, of three and of the derived
+    /// capacity. One region never holds a row and one is never created. An unload logs its
+    /// rows in the walk's order, and a load is refused exactly where the walk finds a row.
+    #[test]
+    fn a_regions_rows_are_those_a_walk_of_every_entity_finds() {
+        const A: RegionId = RegionId(1);
+        const B: RegionId = RegionId(2);
+        const EMPTY: RegionId = RegionId(3);
+        const UNKNOWN: RegionId = RegionId(4);
+        let nothing = Baseline::from_rows(AssetSet::new(), [], []).unwrap();
+        let steps = if cfg!(miri) { 40 } else { 400 };
+        // How often a history met what it is here to meet, so that none passes by not doing it.
+        let (mut unloaded, mut restored, mut bound, mut unsorted) = (0, 0, 0, 0);
+        for (seed, chunk_rows) in (0..).zip([Some(1), Some(3), None, Some(3)]) {
+            let layout =
+                LayoutConfig { chunk_rows, seed, permute_rows: true, ..LayoutConfig::default() };
+            let kind = if seed % 2 == 0 { WorldKind::Server } else { WorldKind::Prediction };
+            let mut world = WorldBuilder::new(kind, registry()).layout(layout).build().unwrap();
+            for region in [A, B, EMPTY] {
+                create(&mut world, region);
+            }
+            let mut rng = LayoutRng::new(0xE6, seed, 0);
+            let mut snapshot = world.snapshot();
+            let mut next = 0;
+            for step in 0..steps {
+                let context = format!("seed {seed}, step {step}, chunks of {chunk_rows:?}");
+                let live: Vec<StableKey> = world.storage.entities.keys().copied().collect();
+                let one = live.get(rng.below(live.len().max(1))).copied();
+                let region = if rng.below(2) == 0 { A } else { B };
+                match (rng.below(16), one) {
+                    (0..=3, _) => {
+                        // Scattered, so the order of the keys is not that of the rows.
+                        next += 1;
+                        let id = NetId::from_bits(next * 7_919 % 10_007 + 1).unwrap();
+                        world.spawn(StableKey::Net(id), region, (Aged(1),)).unwrap();
+                    }
+                    (4..=6, _) => {
+                        next += 1;
+                        let ordinal = next as u32;
+                        let player = PlayerId(1 + ordinal % 2);
+                        let key = PredictionKey { player, input_tick: Tick(3), ordinal };
+                        world.spawn(StableKey::Predicted(key), region, (Aged(2),)).unwrap();
+                        if ordinal.is_multiple_of(3) {
+                            let id = NetId::from_bits(100_000 + next).unwrap();
+                            world.bind(key, id).unwrap();
+                            bound += 1;
+                        }
+                    }
+                    (7, Some(key)) => drop(world.remove::<Aged>(key).unwrap()),
+                    (8, Some(key)) => {
+                        world.insert(key, ClaimedBy { player: PlayerId(1) }).unwrap();
+                    }
+                    (9..=11, Some(key)) => world.move_to_region(key, region).unwrap(),
+                    (12, Some(key)) => world.despawn(key).unwrap(),
+                    (13, _) if rng.below(4) == 0 => {
+                        let rows = walk(&world, region);
+                        let mut cursor = world.structural_log().cursor();
+                        world.unload_region(region).unwrap();
+                        let logged: Vec<StableKey> = world
+                            .structural_log()
+                            .since(&mut cursor)
+                            .unwrap()
+                            .map(|entry| match entry.change {
+                                StructuralChange::Despawned { key, .. } => key,
+                                other => panic!("an unload logged {other:?}, {context}"),
+                            })
+                            .collect();
+                        assert_eq!(logged, rows, "{context}");
+                        assert_eq!(world.entities_in(region).count(), 0, "{context}");
+                        create(&mut world, region);
+                        unloaded += usize::from(rows.len() > 1);
+                    }
+                    (14, _) if rng.below(3) == 0 => snapshot = world.snapshot(),
+                    (15, _) if rng.below(3) == 0 => {
+                        world.restore(&snapshot).unwrap();
+                        restored += usize::from(!world.storage.entities.is_empty());
+                    }
+                    _ => world.permute_rows(),
+                }
+                for region in [A, B, EMPTY, UNKNOWN] {
+                    let rows = walk(&world, region);
+                    let found: Vec<StableKey> = world.entities_in(region).collect();
+                    assert_eq!(found, rows, "{region:?}, {context}");
+                    let count = world.region(region).map(|info| info.entity_count as usize);
+                    let known = region != UNKNOWN;
+                    assert_eq!(count, known.then_some(rows.len()), "{region:?}, {context}");
+                    let empty = world.load_region(region, &nothing, None).is_ok();
+                    assert_eq!(empty, known && rows.is_empty(), "{region:?}, {context}");
+                    unsorted += usize::from(!world.keys_in(region).is_sorted());
+                }
+            }
+        }
+        for (name, met) in [
+            ("unloads of several rows", unloaded),
+            ("restores of a world with rows", restored),
+            ("binds", bound),
+            ("regions whose storage order is not the key order", unsorted),
+        ] {
+            assert!(met > 0, "the histories made no {name}");
         }
     }
 }
