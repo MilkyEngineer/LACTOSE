@@ -15848,6 +15848,30 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   - Rules out: a buffer and a copy of the report's own, which cost a pass; the count of the
     lights past 31, which the bin table holds; a sum of the bins.
   - What would change it: a frame of more than one view, whose bins would add into one count.
+- Addendum (lane `server-regions`, 27 December 2026): *a server of thirty-two players keeps 144
+  regions, takes in one a step, and keeps one anchor's share.* `StreamBudget::THIRTY_TWO_ANCHORS`
+  is the constant, and `crates/app/README.md`, *A server's numbers*, has the figure under each.
+  - *Why the grid and not a multiple of 36.* On `field-500k` thirty-two players apart want more
+    than there is, so the grid is the number, and one region more is refused as a value. A wider
+    world reads it again: 1,152 regions would take the whole tick at a server's own pace.
+  - *The core a server's step runs on is part of its figures.* A server that sleeps between its
+    ticks runs most steps on an efficiency core at about 1 GHz, with the foreground task role as
+    without it, and finds a performance core clocked down when it is given one: the same step
+    reads 4.5 times longer than on a performance core kept turning. The measurement takes the
+    role, reads both paces, and prints for each spread how many steps kept to a performance core.
+  - *The store counts its cancelled loads' tasks.* `ResidencyStats` gains `started`,
+    `left_running` and `left_running_peak`, counted inside the store's lock, and the end of a
+    cancelled run publishes a reading. Every measurement over the asset store links them.
+  - *The measurement is a test target of its own,* since its global allocator counts by tag and
+    architecture section 20 keeps such a file apart; the plan had it in `integration`.
+  - *The tool cuts `--out`'s directory and the build's target directory* from the lines it
+    writes, by either of macOS's names of each, so no result file is edited by hand after its run.
+  - *What a share does after a mass leave.* It is asked by the regions resident and one, so the
+    first player back is refused while more than 8 MiB of content is not yet freed, and is
+    given the region once it is.
+  - Rules out: a budget raised with the players; the store's 96 MiB raised with the regions.
+  - What would change it: a layout wider than twelve regions a side, or content over 699 KB of
+    cooked bytes a region.
 
 **D195. A Metal device whose last drop leaks lets its surface go first: the layer out of its view, then its count of the layer and the window's, on the main thread, with everything a command buffer can reach still leaked; lane `metal-loss` builds it before milestone 3's record, with the unwinding test's own panic; a `VkDevice` lost under MoltenVK and `lactose-rhi-vulkan`'s `wait_timeline` after a loss are not in it** (§12.1, §19, §20, `lactose-rhi-metal`, `lactose-platform`, `lactose-rhi-api`, `lactose-rhi-vulkan`)
 - Why: the owner ruled on 14 December 2026 that a later backend lane mends the window a leaking

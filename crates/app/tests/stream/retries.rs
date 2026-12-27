@@ -3,6 +3,10 @@
 //! store refuses nothing for memory. Region A's set names [`stray`] beside its own blob, so
 //! A needs two blobs and its baseline, and never fits where one region beside the loaded
 //! ones does. A try is counted as a `hold` of a region's baseline alone, its load's first.
+//!
+//! The tests from [`roomy`] on hold a region's releases apart: each keeps one `release` call
+//! at the gate while the later ones of its try, or of its region, reach the store, and none
+//! of them starts another request's try before the kept one is back.
 
 use super::*;
 
@@ -273,4 +277,272 @@ fn each_release_that_counts_starts_one_try_and_nothing_else_does() {
     let assets = AssetSet::from_iter([missing(C)]);
     driver.widen(ResidentAssets { tick: Tick(1), region: C, assets });
     tried(&mut driver, 4);
+}
+
+/// An executor whose `Background` workers are enough for every `release` call a test keeps
+/// waiting, each on a worker of its own, and for the driver's other tasks beside them.
+fn roomy() -> Executor {
+    let workers =
+        Workers { frame_workers: Some(2), background_workers: Some(8), ..Workers::default() };
+    start_executor(workers).unwrap()
+}
+
+/// The set of a load's first hold of `region`.
+fn first_set(content: &Content, region: RegionId) -> AssetSet {
+    AssetSet::from_iter([baseline_of(content, region)])
+}
+
+/// Fifty polls over which `region`'s tries stay as many as they are, the driver not settled
+/// and nothing entering: a release is still to come.
+fn waits_for_a_release(content: &Content, driver: &mut Streamer, region: RegionId) {
+    let tries = tries_at(content, region).len();
+    let mut input = TickInput::default();
+    for _ in 0..50 {
+        driver.poll(&mut input).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+        assert!(!driver.settled(), "a release is in flight");
+    }
+    assert_eq!(tries_at(content, region).len(), tries, "tried before the last release was back");
+    assert!(input.loaded.is_empty());
+}
+
+/// A region's load releases its first hold, of its baseline alone, by a task of its own once
+/// its set's hold is taken. That release is a part of its refused try: B, which A's part
+/// charge kept out, is not tried while it is outstanding, though the release of the holds
+/// the try ended with is back, and enters on its one owed try once it is.
+#[test]
+fn a_refused_try_lasts_until_the_release_of_its_baselines_hold_is_back() {
+    let executor = roomy();
+    let (content, mut driver, baseline) = with_c_loaded(&executor);
+    let kept = content.gate.hold_releases_back(Kept::Of(first_set(&content, A)));
+    a_and_b_refused_overlapping(&content, &mut driver, baseline);
+    let mut input = TickInput::default();
+    polls_until(&mut driver, &mut input, |_| {
+        !releases_naming(&content, asset_of(A)).is_empty()
+            && content.gate.releases_held_back().len() == 1
+    });
+    assert_eq!(refused_store(&driver), 2);
+    waits_for_a_release(&content, &mut driver, B);
+    assert_eq!(tries_at(&content, A).len(), 1);
+
+    drop(kept);
+    let mut input = TickInput::default();
+    assert_eq!(settle(&mut driver, &mut input).entered, [B]);
+    assert_eq!((tries_at(&content, A).len(), tries_at(&content, B).len()), (2, 2));
+    accept(&mut driver, &input);
+    a_hundred_polls_hold_nothing(&content, &mut driver);
+}
+
+/// The same of a hold of A's baseline taken at a risen priority, whose task is in flight
+/// when A's set's hold is taken: it goes to a release of its own, a part of the try too.
+#[test]
+fn a_refused_try_lasts_until_the_release_of_a_raised_hold_is_back() {
+    let executor = roomy();
+    let (content, mut driver, baseline) = with_c_loaded(&executor);
+    let store = &content.cooked.store;
+    store.set_budgets(budget(store.stats().charged_bytes + 2 * baseline + BLOB_BYTES - 1));
+    let kept = content.gate.hold_releases_back(Kept::Of(first_set(&content, A)));
+    let closed = content.loads.close();
+    content.gate.close(baseline_of(&content, A));
+    driver.request(A, near(9));
+    let mut input = TickInput::default();
+    wait_until(&mut driver, &mut input, || content.gate.naming(baseline_of(&content, A)) == 1);
+    let holds = content.gate.hold_back();
+    driver.urgency(A, near(1));
+    wait_until(&mut driver, &mut input, || content.gate.held_back() == 1);
+    content.gate.open(baseline_of(&content, A));
+    wait_until(&mut driver, &mut input, || content.gate.held_back() == 2);
+    drop(holds);
+    // Both holds of the baseline alone are released, the first one's reaching the store.
+    wait_until(&mut driver, &mut input, || content.gate.releases_held_back().len() == 2);
+    let [first, raised] = content.gate.releases_held_back()[..] else { unreachable!() };
+    content.gate.let_by(first);
+
+    driver.request(B, near(2));
+    let refused = polls_until(&mut driver, &mut input, |driver| refused_store(driver) == 1);
+    assert_eq!(refused.refusals.iter().map(region_of).collect::<Vec<_>>(), [B]);
+    drop(closed);
+    polls_until(&mut driver, &mut input, |_| !releases_naming(&content, asset_of(A)).is_empty());
+    assert_eq!(content.gate.releases_held_back(), [raised]);
+    waits_for_a_release(&content, &mut driver, B);
+
+    drop(kept);
+    let mut input = TickInput::default();
+    assert_eq!(settle(&mut driver, &mut input).entered, [B]);
+    accept(&mut driver, &input);
+    a_hundred_polls_hold_nothing(&content, &mut driver);
+}
+
+/// The same of a widening: C's wider hold gives its place to a wider one still, which the
+/// store refuses, and the release of the first is a part of the refused try. B, which the
+/// first one's charge kept out, waits for it.
+#[test]
+fn a_refused_widening_lasts_until_the_release_of_the_hold_it_replaced_is_back() {
+    let executor = roomy();
+    let (content, mut driver, baseline) = with_c_loaded(&executor);
+    let store = &content.cooked.store;
+    // Room for B, or for D's blob, and not for both, nor for D's blob and [`stray`].
+    store.set_budgets(budget(store.stats().charged_bytes + baseline + BLOB_BYTES));
+    let mut wider = AssetSet::from_iter([asset_of(C), shared(), baseline_of(&content, C)]);
+    wider.insert(asset_of(D));
+    let kept = content.gate.hold_releases_back(Kept::Of(wider.clone()));
+    let closed = content.loads.close();
+    driver.widen(ResidentAssets { tick: Tick(1), region: C, assets: wider });
+    let mut input = TickInput::default();
+    wait_until(&mut driver, &mut input, || content.gate.naming(asset_of(D)) == 1);
+    driver.request(B, near(2));
+    polls_until(&mut driver, &mut input, |driver| refused_store(driver) == 1);
+
+    let more = AssetSet::from_iter([stray()]);
+    driver.widen(ResidentAssets { tick: Tick(2), region: C, assets: more });
+    wait_until(&mut driver, &mut input, || content.gate.releases_held_back().len() == 1);
+    drop(closed);
+    wait_until(&mut driver, &mut input, || !releases_naming(&content, stray()).is_empty());
+    waits_for_a_release(&content, &mut driver, B);
+
+    drop(kept);
+    let mut input = TickInput::default();
+    assert_eq!(settle(&mut driver, &mut input).entered, [B]);
+    accept(&mut driver, &input);
+    a_hundred_polls_hold_nothing(&content, &mut driver);
+}
+
+/// A cancelled load counts as let go once the last of its releases is back, its baseline's
+/// hold's among them: B, refused beside it, is tried then and enters, and not before.
+#[test]
+fn a_cancelled_load_counts_once_the_release_of_its_baselines_hold_is_back() {
+    let executor = roomy();
+    let (content, mut driver, baseline) = with_c_loaded(&executor);
+    let store = &content.cooked.store;
+    store.set_budgets(budget(store.stats().charged_bytes + baseline + BLOB_BYTES));
+    let kept = content.gate.hold_releases_back(Kept::Of(first_set(&content, D)));
+    let closed = content.loads.close();
+    driver.request(D, near(1));
+    let mut input = TickInput::default();
+    wait_until(&mut driver, &mut input, || content.gate.releases_held_back().len() == 1);
+    driver.request(B, near(2));
+    polls_until(&mut driver, &mut input, |driver| refused_store(driver) == 1);
+
+    driver.cancel(D);
+    drop(closed);
+    wait_until(&mut driver, &mut input, || !releases_naming(&content, asset_of(D)).is_empty());
+    waits_for_a_release(&content, &mut driver, B);
+
+    drop(kept);
+    let mut input = TickInput::default();
+    assert_eq!(settle(&mut driver, &mut input).entered, [B]);
+    assert_eq!(tries_at(&content, B).len(), 2, "one try more");
+    accept(&mut driver, &input);
+    a_hundred_polls_hold_nothing(&content, &mut driver);
+}
+
+/// A release that counts, taken back while a refused load is in flight and before the driver
+/// has looked at the refusal, starts that request's next try as a later one would: B's first
+/// hold is refused by the store and kept `Pending` at the gate while C is unloaded.
+#[test]
+fn a_release_taken_back_before_a_refusal_is_looked_at_counts() {
+    let executor = executor();
+    let (content, mut driver, _) = with_c_loaded(&executor);
+    let store = &content.cooked.store;
+    store.set_budgets(budget(store.stats().charged_bytes));
+    content.gate.close(baseline_of(&content, B));
+    driver.request(B, near(1));
+    let mut input = TickInput::default();
+    wait_until(&mut driver, &mut input, || content.gate.naming(baseline_of(&content, B)) == 1);
+    driver.unloaded(export_of(C, &content.baselines[&C]));
+    wait_until(&mut driver, &mut input, || !releases_naming(&content, asset_of(C)).is_empty());
+    // The driver settles but for B's load once the release is taken back.
+    wait(&mut driver, &mut input, 50);
+    assert_eq!(tries_at(&content, B).len(), 1);
+
+    content.gate.open(baseline_of(&content, B));
+    let mut input = TickInput::default();
+    let frame = settle(&mut driver, &mut input);
+    assert_eq!(frame.entered, [B]);
+    let [StreamRefusal::Store { region: B, .. }] = frame.refusals[..] else {
+        panic!("{:?}", frame.refusals);
+    };
+    assert_eq!(tries_at(&content, B).len(), 2, "one try more");
+    accept(&mut driver, &input);
+    a_hundred_polls_hold_nothing(&content, &mut driver);
+}
+
+/// A widening ends with the loaded region a caller's bundle replaces: a try that overlapped
+/// it waits for no release that will not come.
+#[test]
+fn a_widening_of_a_region_a_bundle_replaces_is_over() {
+    let executor = executor();
+    let (content, mut driver, baseline) = with_c_loaded(&executor);
+    driver.request(D, near(1));
+    let mut input = TickInput::default();
+    assert_eq!(settle(&mut driver, &mut input).entered, [D]);
+    accept(&mut driver, &input);
+
+    let closed = content.loads.close();
+    let assets = AssetSet::from_iter([stray()]);
+    driver.widen(ResidentAssets { tick: Tick(1), region: D, assets });
+    let mut input = TickInput::default();
+    wait_until(&mut driver, &mut input, || content.gate.naming(stray()) == 1);
+    driver.accepted(D, Arc::clone(&content.baselines[&D]));
+    drop(closed);
+    settle(&mut driver, &mut input);
+    assert_eq!(content.gate.naming(baseline_of(&content, D)), 0, "D holds nothing");
+
+    a_and_b_refused_overlapping(&content, &mut driver, baseline);
+    let mut input = TickInput::default();
+    assert_eq!(settle(&mut driver, &mut input).entered, [B]);
+}
+
+/// The next of a seeded sequence below `below` (splitmix64).
+fn next(seed: &mut u64, below: usize) -> usize {
+    *seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *seed;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    usize::try_from((z ^ (z >> 31)) % below as u64).unwrap()
+}
+
+/// Whatever the order the store takes the releases in, B enters and A does not: every
+/// `release` call waits at the gate, and a seeded script lets them in one at a time, any of
+/// those that wait, while D's load comes and is cancelled and C's widening fails for a
+/// missing asset.
+#[test]
+fn a_region_that_fits_enters_whatever_the_order_the_releases_reach_the_store_in() {
+    let executor = roomy();
+    for seed in 0..16 {
+        let mut state = seed;
+        let (content, mut driver, baseline) = with_c_loaded(&executor);
+        content.gate.close(asset_of(D));
+        let kept = content.gate.hold_releases_back(Kept::Every);
+        a_and_b_refused_overlapping(&content, &mut driver, baseline);
+        let (come, gone) = (next(&mut state, 30), next(&mut state, 30));
+        let widened = next(&mut state, 60);
+        let mut input = TickInput::default();
+        let mut entered = Vec::new();
+        for turn in 0..5_000 {
+            if turn == come {
+                driver.request(D, near(3));
+            }
+            if turn == come + gone {
+                driver.cancel(D);
+            }
+            if turn == widened {
+                let assets = AssetSet::from_iter([missing(C)]);
+                driver.widen(ResidentAssets { tick: Tick(1), region: C, assets });
+            }
+            entered.extend(driver.poll(&mut input).unwrap().entered);
+            let waiting = content.gate.releases_held_back();
+            // Three at least stay free of the eight workers.
+            if !waiting.is_empty() && (waiting.len() > 4 || next(&mut state, 4) == 0) {
+                content.gate.let_by(waiting[next(&mut state, waiting.len())]);
+            }
+            if turn >= 60 && driver.settled() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(driver.settled(), "seed {seed}");
+        assert_eq!(entered, [B], "seed {seed}");
+        drop(kept);
+    }
 }

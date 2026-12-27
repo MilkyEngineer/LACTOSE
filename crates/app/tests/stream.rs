@@ -81,11 +81,12 @@ struct Gated {
     held_back: u64,
     /// The `release` calls made.
     releases: u64,
-    /// Where set, a `release` call of a hold whose set names this asset waits inside the
-    /// gate before it reaches the store, as `holding` keeps a `hold` call; the calls
-    /// waiting now.
-    releasing: Option<AssetId>,
-    releases_held_back: u64,
+    /// Where set, a `release` call of these holds waits inside the gate before it reaches
+    /// the store, as `holding` keeps a `hold` call; the holds whose calls wait now; and
+    /// those whose calls wait for nothing.
+    releasing: Option<Kept>,
+    releases_held_back: BTreeSet<u64>,
+    let_by: BTreeSet<u64>,
     /// Each `hold` call's set as it reached the store, and each `release` call's hold's
     /// set, in call order: `true` for a hold.
     log: Vec<(bool, AssetSet)>,
@@ -104,6 +105,26 @@ struct Gated {
     steps: Vec<(&'static str, Option<String>)>,
     /// The `pinned` and `newest` calls, in call order.
     looks: Vec<Look>,
+}
+
+/// Whose `release` calls a [`Gate`] keeps waiting.
+#[derive(Clone, Debug)]
+enum Kept {
+    /// The holds whose set names this asset.
+    Naming(AssetId),
+    /// The holds of exactly this set.
+    Of(AssetSet),
+    Every,
+}
+
+impl Kept {
+    fn keeps(&self, set: &AssetSet) -> bool {
+        match self {
+            Self::Naming(asset) => set.contains(*asset),
+            Self::Of(exactly) => set == exactly,
+            Self::Every => true,
+        }
+    }
 }
 
 /// The `hold` calls held back at a [`Gate`]: dropping it lets them in.
@@ -202,16 +223,23 @@ impl Gate {
         self.state().releases
     }
 
-    /// Keeps every `release` call of a hold that names `asset` waiting from now until the
-    /// guard is dropped, a failed assertion included.
-    fn hold_releases_back(&self, asset: AssetId) -> ReleasesBack<'_> {
-        self.state().releasing = Some(asset);
+    /// Keeps every `release` call of the holds `kept` names waiting from now until the
+    /// guard is dropped, a failed assertion included. Each keeps the worker it runs on.
+    fn hold_releases_back(&self, kept: Kept) -> ReleasesBack<'_> {
+        self.state().releasing = Some(kept);
         ReleasesBack(self)
     }
 
-    /// The `release` calls waiting at the gate now.
-    fn releases_held_back(&self) -> u64 {
-        self.state().releases_held_back
+    /// The holds whose `release` calls wait at the gate now, in the order the store gave
+    /// them.
+    fn releases_held_back(&self) -> Vec<u64> {
+        self.state().releases_held_back.iter().copied().collect()
+    }
+
+    /// Lets the `release` call of `hold` in, the others kept as they are.
+    fn let_by(&self, hold: u64) {
+        self.state().let_by.insert(hold);
+        self.opened.notify_all();
     }
 
     /// Answers the next look that meets [`BeforeAmendment`]'s case as it says.
@@ -353,18 +381,20 @@ impl AssetResidency for Gate {
         let mut state = self.state();
         step_on_thread(&mut state, "release");
         let set = state.sets.remove(&hold.to_bits()).map(|(set, _)| set);
+        let id = hold.to_bits();
         let gated = |state: &Gated| {
-            state.releasing.is_some_and(|asset| set.as_ref().is_some_and(|set| set.contains(asset)))
+            let kept = state.releasing.as_ref().zip(set.as_ref());
+            !state.let_by.contains(&id) && kept.is_some_and(|(kept, set)| kept.keeps(set))
         };
         if let Some(set) = &set {
             state.log.push((false, set.clone()));
         }
         state.releases += 1;
-        state.releases_held_back += 1;
+        state.releases_held_back.insert(id);
         while gated(&state) {
             state = self.opened.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
-        state.releases_held_back -= 1;
+        state.releases_held_back.remove(&id);
         drop(state);
         self.inner.release(hold)
     }
