@@ -2,7 +2,7 @@
 //! decision was made on (D204), that nothing starves under a small budget, and what the
 //! packer counts of both.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use lactose_core::{StableKey, Tick};
 use lactose_ecs::RegionId;
@@ -113,7 +113,7 @@ fn mean(waits: &[u32]) -> f64 {
 /// 256 entities six metres apart, the client's own in their middle, and `more` beside it, for
 /// 1,200 ticks at the default budget and no loss: every row of all of them changes at every
 /// tick, of which an unclaimed one's update holds two, 80 bytes with what frames them, and
-/// the client's own all five.
+/// the client's own all five. Four of the 256 stand within eight metres.
 fn plaza(more: &[Vec3]) -> (Scene, u32) {
     let along = |n: i32| n * 6 - 45;
     let grid = (0..256).map(|n| metres(along(n % 16), 0, along(n / 16)));
@@ -157,7 +157,7 @@ fn an_entity_within_eight_metres_is_sent_every_four_ticks_and_none_waits_for_eve
     assert!(mean(&waits["close"]) <= 4.5);
     assert!(over(&waits["close"], 4) <= 0.05);
     assert!(longest("close") <= 8);
-    assert!(longest("around") <= 60);
+    assert!(longest("around") <= 50);
     assert!(longest("rest") <= 180);
     assert!(longest("claimed") <= 16);
 
@@ -197,14 +197,44 @@ fn with_twenty_within_eight_metres_few_wait_longer_than_six_ticks() {
     assert_eq!(counters.close.waits, Waits::default());
 }
 
-/// The client's own entity stands among sixty, four of them within eight metres, and each
-/// changes what the same test of the regions' weights has it change.
+/// What stands near takes its share from all the others: how long they then wait, by how many
+/// stand within eight metres. Sixteen is the most the plan's six ticks are stated for.
 #[test]
-fn a_tenth_of_the_budget_updates_an_entity_at_any_distance_within_five_seconds() {
+fn the_more_stand_within_eight_metres_the_longer_every_entity_waits() {
+    let along = [-5, -3, -1, 1, 3, 5];
+    let beside: Vec<Vec3> = along.iter().flat_map(|&x| along.map(|z| metres(x, 0, z))).collect();
+    let mut before = [0.0; 3];
+    for near in [4, 16, 20, 40] {
+        let (mut scene, from) = plaza(&beside[..near - 4]);
+        let waits = scene.waits(from);
+        for (at, waits) in &waits {
+            println!(
+                "{near} near, {at}: mean {:.1}, longest {}, over six {:.1}%",
+                mean(waits),
+                waits.iter().max().expect("some"),
+                over(waits, 6) * 100.0
+            );
+        }
+        assert!(near > 16 || over(&waits["close"], 6) <= 0.05, "{near} near");
+        let means = ["close", "around", "rest"].map(|at| mean(&waits[at]));
+        assert!(means.iter().zip(before).all(|(mean, before)| *mean > before), "{near} near");
+        before = means;
+    }
+}
+
+/// The longest between two updates of one entity at a tenth of the default budget, over a
+/// minute: the client's own entity stands among sixty, `near` of the others within eight
+/// metres, and each changes what the same test of the regions' weights has it change.
+fn longest_at_a_tenth_of_the_budget(near: usize) -> u32 {
     let along = |n: i32| n * 9 - 31;
     let place = |n: i32| metres(along(n % 8), 0, along(n / 8));
     let region = |n: i32| [R1, R2, R3][usize::try_from(n % 3).expect("small")];
-    let others: Vec<(RegionId, Vec3)> = (0..59).map(|n| (region(n), place(n))).collect();
+    let mut others: Vec<(RegionId, Vec3)> = (0..59).map(|n| (region(n), place(n))).collect();
+    let within = |at: Vec3| Distance::between(Some(Vec3::ZERO), Some(at)) == Distance::Close;
+    let standing = others.iter().filter(|&&(_, at)| within(at)).count();
+    let far = others.iter_mut().filter(|(_, at)| !within(*at));
+    far.take(near - standing).for_each(|(_, at)| *at = metres(3, 0, 0));
+    assert_eq!(others.iter().filter(|&&(_, at)| within(at)).count(), near);
     let mut hand = Hand::new(&[R1, R2, R3]);
     hand.packer.shared.config.budget.bytes_per_packet = 160;
     let mut scene = Scene::over(hand, &[count(0), stand(Vec3::ZERO)], &others, &[count(0)]);
@@ -227,8 +257,20 @@ fn a_tenth_of_the_budget_updates_an_entity_at_any_distance_within_five_seconds()
     assert_eq!(longest.len(), 60, "every one was sent");
     let left = last.values().map(|&at| end - at).max().expect("some");
     let longest = left.max(longest.into_values().max().expect("some"));
-    println!("the longest between two updates of one entity: {longest} ticks");
+    println!("{near} near: the longest between two updates of one entity is {longest} ticks");
+    longest
+}
+
+#[test]
+fn a_tenth_of_the_budget_with_four_near_updates_every_entity_within_five_seconds() {
+    let longest = longest_at_a_tenth_of_the_budget(4);
     assert!(longest <= 300, "{longest} ticks");
+}
+
+#[test]
+fn a_tenth_of_the_budget_with_forty_near_updates_every_entity_within_twenty_seconds() {
+    let [twenty, forty] = [20, 40].map(longest_at_a_tenth_of_the_budget);
+    assert!(twenty <= 660 && forty <= 1200, "{twenty} and {forty} ticks");
 }
 
 #[test]
@@ -316,7 +358,9 @@ fn a_player_whose_entity_is_gone_is_told_from_where_it_last_stood() {
     let others = [(R3, metres(104, 0, 0)), (R1, metres(0, 0, 0))];
     let mut scene = Scene::new(&own, &others, &[words::<Gait>(0)]);
     let (hand, near, far) = (&mut scene.hand, key(OWN + 1), key(OWN + 2));
-    // Its last transform is the one that counts, not its first.
+    // Its last transform is the one that counts, not its first, though the atlas has no place
+    // for the region it had it in.
+    hand.move_to(key(OWN), RegionId(9));
     hand.set(key(OWN), stand(metres(120, 0, 0)));
     hand.step();
     hand.unset(key(OWN), stand(Vec3::ZERO).0);
@@ -354,9 +398,10 @@ fn a_player_whose_entity_never_had_a_transform_is_told_by_region_alone() {
     assert!(of(near) > of(far) * 3 && of(far) > 0);
 }
 
-/// The gain itself, and then no change of its value.
+/// The gain itself, once where the client acknowledges it before the next update, and then no
+/// change of its value.
 #[test]
-fn a_listed_component_is_told_once_when_it_is_gained_and_its_changes_make_nothing_due() {
+fn a_listed_component_is_told_when_it_is_gained_and_its_changes_make_nothing_due() {
     let others = [(R1, metres(3, 0, 0)), (R1, metres(4, 0, 0))];
     let own = [stand(Vec3::ZERO)];
     let mut scene = Scene::new(&own, &others, &[words::<Gait>(0)]);
@@ -404,4 +449,38 @@ fn a_listed_component_is_told_once_when_it_is_gained_and_its_changes_make_nothin
     let gained = Tick(hand.tick + 1);
     hand.steps(4);
     assert_eq!(rows(hand, from), [(LISTED[0], gained)]);
+}
+
+/// Whatever is lost or late, the client learns of the gain: the row is in every update that is
+/// packed before the packer hears of one that held it, and in none after.
+#[test]
+fn a_gained_row_goes_in_each_update_until_the_client_acknowledges_one_sent_since() {
+    for (late, updates) in [(0, 1), (6, 4), (12, 7)] {
+        let others = [(R1, metres(3, 0, 0))];
+        let mut scene = Scene::new(&[stand(Vec3::ZERO)], &others, &[words::<Gait>(0)]);
+        let (hand, connection, one) = (&mut scene.hand, scene.connection, key(OWN + 1));
+        hand.steps(20);
+        hand.peer(connection).acknowledges = false;
+        let from = hand.peer(connection).states.len();
+        let mut said = VecDeque::from(vec![hand.peer(connection).acks; late]);
+        for n in 0..60 {
+            if n == 10 {
+                hand.set(one, words::<Drift>(7));
+            }
+            hand.set(one, words::<Gait>(n));
+            hand.step();
+            said.push_back(hand.peer(connection).acks);
+            let acks = said.pop_front().expect("one was put");
+            hand.acknowledge(connection, acks);
+        }
+        let states = &hand.peer(connection).states[from..];
+        let holds = states
+            .iter()
+            .map(|state| state.rows.iter().any(|row| row.component.component == LISTED[0]));
+        let told: Vec<bool> = holds.skip_while(|held| !held).collect();
+        assert!(told.len() > 20);
+        let held = told.iter().take_while(|held| **held).count();
+        assert_eq!(held, updates, "acknowledged {late} ticks late");
+        assert!(!told[held..].contains(&true), "acknowledged {late} ticks late");
+    }
 }

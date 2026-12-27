@@ -113,10 +113,16 @@ pub struct PackerConfig {
     /// The join budget.
     pub join: JoinBudget,
     /// The replicated components an update leaves out of an entity the receiving player has
-    /// not claimed (D204). A row of one is sent whenever the entity is sent whole, and once
-    /// when the entity gains the component; a change of its value alone is not sent and makes
-    /// no entity due, so a client holds of it what the last whole send or gain carried. For
-    /// what a client does not read of an entity it does not predict. Empty leaves out nothing.
+    /// not claimed (D204). A row of one is sent whenever the entity is sent whole, and from the
+    /// tick the entity gains the component in each update until the client acknowledges one
+    /// sent since; a change of its value alone is not sent and makes no entity due, so what a
+    /// client holds of it is as old as the last send that carried it. For what a client does
+    /// not read of an entity it does not predict. Empty leaves out nothing.
+    ///
+    /// The packer does not check the keys. The key of the schema's transform here would stop
+    /// every unclaimed entity where its last whole send had it, and a key the registry does
+    /// not have leaves out nothing: whoever builds the configuration from a registry refuses
+    /// both.
     pub unclaimed_omits: BTreeSet<ComponentKey>,
 }
 
