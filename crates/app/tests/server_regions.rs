@@ -4,7 +4,8 @@
 //! no extract. `cargo xtask measure server-regions` runs [`cost_of_a_servers_regions`], in
 //! release, and writes the result file from the lines that start `measure: `; it asserts on
 //! counts and prints its timings and its bytes, never asserting one. `docs/results/README.md`
-//! lists what each line is.
+//! lists what each line is. It takes the foreground task role first, which a server's binary
+//! holds.
 //!
 //! The world is an `Anchored` server of `game-sim`'s sketch with nothing pinned, under
 //! [`StreamBudget::THIRTY_TWO_ANCHORS`] and the store under `Budgets::STREAMED`, stepped from a
@@ -32,12 +33,12 @@ use lactose_app::{
     simulation_loaders, start_executor,
 };
 use lactose_asset::RegionBaseline;
-use lactose_asset_api::{AssetId, AssetResidency, AssetSet, Budgets, CookedAsset};
+use lactose_asset_api::{AssetId, AssetSet, Budgets, CookedAsset};
 use lactose_bundle::{Baseline, LayoutEntry, RegionLayout};
 use lactose_core::{AllocTag, TaggedAlloc};
 use lactose_scene_gen::Field;
 use lactose_sim::{RegionCell, TickInput};
-use lactose_task::{Executor, WorkerClass};
+use lactose_task::{Executor, WorkerClass, take_foreground_task_role};
 
 use measured::{Mounted, figure, measured_workers, mounted, short};
 use routes::{CELLS, PLAYERS, Part, Routes, SEED, TICKS};
@@ -81,9 +82,25 @@ fn median(spans: impl Iterator<Item = Duration>) -> Option<Duration> {
     (!sorted.is_empty()).then(|| rank(&sorted, 50))
 }
 
+/// Prints how many `steps` there are, the regions loaded as the middle one began, and their
+/// [`spread`]: over all, over those that began and ended on a performance core, and over the
+/// rest.
+fn steps(name: &str, steps: &[Step]) {
+    spread(name, steps);
+    let mut loaded: Vec<_> = steps.iter().map(|step| step.loaded).collect();
+    loaded.sort_unstable();
+    if !loaded.is_empty() {
+        figure(&format!("{name}.regions_loaded"), rank(&loaded, 50));
+    }
+    let (performance, rest): (Vec<Step>, Vec<Step>) =
+        steps.iter().partition(|step| step.performance);
+    spread(&format!("{name}.performance"), &performance);
+    spread(&format!("{name}.rest"), &rest);
+}
+
 /// Prints how many `steps` there are, their median, P99 and worst, and the median of the
 /// clock's chain read beside them (`session`'s `multiplies`).
-fn steps(name: &str, steps: &[Step]) {
+fn spread(name: &str, steps: &[Step]) {
     let mut sorted: Vec<_> = steps.iter().map(|step| step.took).collect();
     sorted.sort_unstable();
     figure(&format!("{name}.count"), sorted.len());
@@ -98,13 +115,18 @@ fn steps(name: &str, steps: &[Step]) {
     }
 }
 
-/// Prints the bytes of each tag that has any, and their sum.
-fn bytes(name: &str, live: Live) {
+/// Prints the bytes of each tag that has any.
+fn by_tag(name: &str, live: Live) {
     for (tag, bytes) in AllocTag::ALL.iter().zip(live) {
         if bytes > 0 {
             figure(&format!("{name}.{tag:?}_bytes"), bytes);
         }
     }
+}
+
+/// Prints the bytes of each tag that has any, all read at one moment, and their sum.
+fn bytes(name: &str, live: Live) {
+    by_tag(name, live);
     figure(&format!("{name}.every_tag_bytes"), live.iter().sum::<u64>());
 }
 
@@ -142,7 +164,7 @@ struct Form {
     ticks: u32,
     /// The steps with nothing asked read at each resident set that is.
     idle: u32,
-    /// The rounds of the walk that lets six regions go, three times over.
+    /// The rounds of each walk that lets six regions go.
     rounds: u32,
     /// The times one player joins and leaves alone.
     alone: u32,
@@ -306,10 +328,12 @@ async fn walked(mut session: Session, form: Form, mut log: Log) -> Vec<StreamRef
             figure("everyone_gone.records_bytes", kept);
         }
         session.settle(session.joins(players().map(home))).await;
+        let share = session.share;
         by_count_out(
             &format!("everyone_at_once{suffix}"),
             &session.settle(Session::leaves(players())).await,
         );
+        assert_eq!(session.share, share, "a share is of a start, and none starts here");
     }
 
     // One player alone, who joins and leaves: the whole ring in one step.
@@ -330,8 +354,9 @@ async fn walked(mut session: Session, form: Form, mut log: Log) -> Vec<StreamRef
     session.idle(form.idle).await;
     bytes("everyone_gone_again", session.over_floor());
 
-    bytes("over_the_floor_most", session.over);
-    bytes("least_share_a_region", session.share);
+    by_tag("over_the_floor_most", session.over);
+    figure("over_the_floor_most.every_tag_bytes", session.over_all);
+    by_tag("least_share_a_region", session.share);
     let stats = session.server().stream();
     figure("driver.entered", stats.entered);
     figure("driver.unloaded", stats.unloaded);
@@ -428,23 +453,39 @@ fn share(steps: &[Step]) {
 /// Decision 5.10's figure: one player's walk whose every second border lets six regions go in
 /// one step, everything at rest before each. Prints the steps that let them go, the quiet
 /// steps before them and each one's excess over those: over rows as they were cooked, then
-/// with every one changed, which each unload keeps a record of, and then on a busy core.
+/// with every one changed, which each unload keeps a record of, and then on a busy core. It
+/// does so in the world that player alone keeps, and in one of 120 of the grid's 144 regions,
+/// which nine others keep but for the six, since what a step costs follows the world it is
+/// over.
 async fn six_let_go(mut session: Session, form: Form) -> Vec<StreamRefusal> {
-    /// The walk, and the regions each leg lets go once it has been walked round.
-    const LEGS: [((i32, i32), usize); 4] = [((0, 1), 0), ((2, 1), 6), ((2, 0), 0), ((0, 0), 6)];
+    /// Where the player goes, and the regions that lets go once the walk has been round once.
+    type Leg = ((i32, i32), usize);
+    const ALONE: &[Leg] = &[((0, 1), 0), ((2, 1), 6), ((2, 0), 0), ((0, 0), 6)];
+    const AMONG: &[Leg] = &[((0, 1), 0), ((2, 1), 6), ((0, 0), 0)];
+    /// The others' places, whose rings hold every column but one.
+    const OTHERS: [i32; 3] = [-6, 2, 4];
     let centre = RegionCell { x: 0, y: 0 };
     session.settle(session.joins(std::iter::once((0, centre)))).await;
     let [(_, pace), (suffix, busy)] = form.paces();
     let parts = [
-        ("six_let_go.as_cooked".to_owned(), false, pace),
-        ("six_let_go".to_owned(), true, pace),
-        (format!("six_let_go{suffix}"), true, busy),
+        ("six_let_go.as_cooked".to_owned(), ALONE, false, pace),
+        ("six_let_go".to_owned(), ALONE, true, pace),
+        (format!("six_let_go{suffix}"), ALONE, true, busy),
+        ("six_let_go.of_the_grid".to_owned(), AMONG, true, pace),
+        (format!("six_let_go.of_the_grid{suffix}"), AMONG, true, busy),
     ];
-    for (name, changed, pace) in parts {
+    let mut others = Some((1..).zip(OTHERS.iter().flat_map(|&x| [-4, 1, 4].map(|y| (x, y)))));
+    for (name, legs, changed, pace) in parts {
+        if legs == AMONG
+            && let Some(others) = others.take()
+        {
+            let others = others.map(|(player, (x, y))| (player, RegionCell { x, y }));
+            session.settle(session.joins(others)).await;
+        }
         session.pace = pace;
         let (mut before, mut out, mut over) = (Vec::new(), Vec::new(), Vec::new());
         for round in 0..form.rounds + 1 {
-            for ((x, y), leaves) in LEGS {
+            for &((x, y), leaves) in legs {
                 let quiet = session.idle(form.idle.div_ceil(10)).await;
                 session.walk(&[RegionCell { x, y }]);
                 let walked = session.settle(TickInput::default()).await;
@@ -481,9 +522,25 @@ fn run(
     budget: StreamBudget,
     form: Form,
 ) -> Vec<StreamRefusal> {
-    let workers = Workers { frame_workers: Some(measured_workers()), ..Workers::default() };
-    let executor = start_executor(workers).unwrap();
-    let mounted = mounted(&executor, "server-regions", &assets, simulation_loaders());
+    let probe: HostProbe = live_bytes;
+    let started = || {
+        let workers = Workers { frame_workers: Some(measured_workers()), ..Workers::default() };
+        let executor = start_executor(workers).unwrap();
+        let mounted = mounted(&executor, "server-regions", &assets, simulation_loaders());
+        (executor, mounted)
+    };
+    let server = |executor: &Executor, mounted: &Mounted| {
+        Session::new(executor, mounted, budget, probe, form.pace)
+    };
+
+    // On an executor of its own, whose end has every task of it ended: a server's bytes are
+    // freed on tasks that outlast its last hold, and the next one's floor is read once.
+    let (executor, mounted) = started();
+    let mut refusals = on_a_frame_worker(&executor, six_let_go(server(&executor, &mounted), form));
+    drop(mounted);
+    executor.shutdown();
+
+    let (executor, mounted) = started();
     // The cook's own bytes are no part of a server's.
     drop(assets);
     figure("frame_workers", executor.frame_worker_count());
@@ -491,16 +548,9 @@ fn run(
     figure("budget.entering", budget.entering);
     figure("budget.Asset_bytes_a_region", budget.region_bytes[AllocTag::Asset as usize]);
     bytes("before_the_server", session::live(live_bytes));
-    let probe: HostProbe = live_bytes;
-    let server = |mounted: &Mounted| Session::new(&executor, mounted, budget, probe, form.pace);
-
-    let mut refusals = on_a_frame_worker(&executor, six_let_go(server(&mounted), form));
-    // The first server's driver releases what it held on a task of its own.
-    while mounted.store.stats().holds > 0 {
-        std::thread::sleep(Duration::from_millis(1));
-    }
     let log = Log::with_room(form.ticks);
-    refusals.extend(on_a_frame_worker(&executor, walked(server(&mounted), form, log)));
+    let walked = walked(server(&executor, &mounted), form, log);
+    refusals.extend(on_a_frame_worker(&executor, walked));
     drop(mounted);
     executor.shutdown();
     refusals
@@ -510,6 +560,7 @@ fn run(
 #[test]
 #[ignore = "a measurement, run by `cargo xtask measure`: timings are reported, not asserted"]
 fn cost_of_a_servers_regions() {
+    figure("task_role", take_foreground_task_role());
     let field: Vec<_> = Field::field_500k()
         .cook_scene()
         .unwrap()

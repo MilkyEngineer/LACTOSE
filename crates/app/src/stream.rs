@@ -232,10 +232,12 @@ impl StreamBudget {
     };
 
     /// What a binary gives a server's world that thirty-two anchors stream (`README.md`,
-    /// *Budgets*, *A server's numbers*). 144 regions, a grid of twelve a side, all of which
-    /// that many players apart hold: they are refused none of it, and what a step costs over
-    /// all of it has been read (`docs/results`, `server-regions`). The share of a region and
-    /// the one region a step are [`ONE_ANCHOR`](Self::ONE_ANCHOR)'s, which hold there too.
+    /// *Budgets*, *A server's numbers*). 144 regions is the number of a grid of twelve a side
+    /// and not of thirty-two anchors: that many apart hold the whole of it and are refused
+    /// none. On a wider grid they ask for more, up to 36 each and 1,152 together, and what
+    /// passes 144 is refused as a value until others leave, so a world of one sets its own
+    /// number. The share of a region and the one region a step are
+    /// [`ONE_ANCHOR`](Self::ONE_ANCHOR)'s.
     pub const THIRTY_TWO_ANCHORS: Self = Self { regions: 144, ..Self::ONE_ANCHOR };
 }
 

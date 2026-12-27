@@ -81,10 +81,9 @@ pub struct ResidencyStats {
     /// Loads started: each time one took its place in the window, a load that reads again
     /// from another source counted again.
     pub started: u64,
-    /// Started loads that are over while the store's work on them is not: cancelled, or
-    /// failed for a dependency, with a task that has not ended. No budget counts one. A
-    /// gauge, which the end of such a task lowers; zero in a store that loads where it is
-    /// asked and has no task.
+    /// Started loads that are over while the store's work on them is not: cancelled, with a
+    /// task that has not ended. No budget counts one. A gauge, which the end of such a task
+    /// lowers; zero in a store that loads where it is asked and has no task.
     pub left_running: u64,
     /// The highest `left_running` so far.
     pub left_running_peak: u64,

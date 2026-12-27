@@ -1534,17 +1534,31 @@ impl Cut {
 }
 
 /// `dir` as a result file may hold it: as the machine writes it and, where that has a
-/// backslash, with slashes and as a JSON string escapes it.
+/// backslash, with slashes and as a JSON string escapes it. macOS has `/tmp`, `/var` and
+/// `/etc` as links into `/private`, so a directory in one of them has two names, of which a
+/// program that resolves its path prints the longer.
 fn spellings(dir: &Path) -> Vec<String> {
+    let linked = ["/tmp", "/var", "/etc"];
+    let twin = match dir.strip_prefix("/private") {
+        Ok(rest) => {
+            Some(Path::new("/").join(rest)).filter(|t| linked.iter().any(|l| t.starts_with(l)))
+        }
+        Err(_) if linked.iter().any(|l| dir.starts_with(l)) => {
+            dir.strip_prefix("/").ok().map(|rest| Path::new("/private").join(rest))
+        }
+        Err(_) => None,
+    };
     let dir = dir.to_string_lossy().into_owned();
     if !dir.contains('\\') {
-        return vec![dir];
+        let twin = twin.map(|twin| twin.to_string_lossy().into_owned());
+        return std::iter::once(dir).chain(twin).collect();
     }
     vec![dir.replace('\\', "\\\\"), dir.replace('\\', "/"), dir]
 }
 
-/// `text` with the directory `dir` written as `name` wherever it starts a path: not where it
-/// is the end of another path or the start of a longer name, and never for a directory of no
+/// `text` with the directory `dir` written as `name` wherever it starts a path, that of a
+/// `file://` address too: not where it is the end of another path or the start of a longer
+/// name, which a full stop after it does not make it, and never for a directory of no
 /// name, such as `/` or a drive's root, which would cut every path.
 fn replace_dir(text: &str, dir: &str, name: &str) -> String {
     if Path::new(dir).file_name().is_none() {
@@ -1553,10 +1567,11 @@ fn replace_dir(text: &str, dir: &str, name: &str) -> String {
     let in_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
     let (mut cut, mut from) = (String::with_capacity(text.len()), 0);
     for (at, _) in text.match_indices(dir) {
-        let before = text[..at].chars().next_back();
-        let after = text[at + dir.len()..].chars().next();
-        if before.is_some_and(|c| in_name(c) || matches!(c, '/' | '\\'))
-            || after.is_some_and(in_name)
+        let (before, after) = (&text[..at], &text[at + dir.len()..]);
+        let stops = after.strip_prefix('.').is_some_and(|rest| !rest.starts_with(in_name));
+        if (before.ends_with(|c| in_name(c) || matches!(c, '/' | '\\'))
+            && !before.ends_with("file://"))
+            || (after.starts_with(in_name) && !stops)
         {
             continue;
         }
@@ -6090,6 +6105,21 @@ mod tests {
             cut.text("`/h/repo/target`, `/h/repository`, `/h/sdk/lib`, /h, /x/h/repo, (/h/a)"),
             "`./target`, `~/repository`, `<sdk>/lib`, ~, /x/h/repo, (~/a)"
         );
+        // The end of a sentence, an address, and a name that goes on with a dot.
+        assert_eq!(
+            cut.text("in /h. In /h/repo.\nfile:///h/a, /h.old/a, /h/repo.git, x//h"),
+            "in ~. In ..\nfile://~/a, /h.old/a, ~/repo.git, x//h"
+        );
+        // macOS's two names of a directory, each as a run is given it.
+        for given in ["/tmp/x", "/private/tmp/x"] {
+            let cut = Cut { given: vec![PathBuf::from(given)], ..Cut::default() };
+            assert_eq!(
+                cut.text("/tmp/x/a, /private/tmp/x/a, file:///private/tmp/x/a, /y/tmp/x"),
+                ".../x/a, .../x/a, file://.../x/a, /y/tmp/x"
+            );
+        }
+        let cut = Cut { given: vec![PathBuf::from("/private/other")], ..Cut::default() };
+        assert_eq!(cut.text("/other, /private/other"), "/other, .../other");
     }
 
     /// A run's output directory and its build's target directory are cut from every line of
