@@ -136,7 +136,8 @@ impl InputSender {
     /// which is what [`ClockSample::margin`](crate::clock::ClockSample::margin) takes:
     /// `None` until one has acknowledged an input datagram sent since they began or last
     /// jumped, and of that one. What the server took before a jump says nothing of the clock
-    /// after it, and would have the estimator snap twice for one drift.
+    /// after it: by its margin the estimator could not tell a client that is still late from
+    /// one that has moved its clock, and would snap twice for one drift or not for the next.
     #[must_use]
     pub fn margin(&mut self, acks: Option<AckField>, margin: i8) -> Option<i8> {
         let Some(awaited) = self.awaited else { return Some(margin) };

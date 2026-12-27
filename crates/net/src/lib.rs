@@ -10,10 +10,9 @@
 //!
 //! # Status
 //!
-//! [`transport`], [`random`], [`thread`], [`wire`], [`channel`], [`pack`] and [`server`]
-//! are built, but for [`server::ServerSession::inputs`]. The rest is facade: every signature
-//! is final and every body is `todo!()`. The lanes that build it are named in the README,
-//! part by part.
+//! All but [`receive`] and [`client`] is built, and of [`client`] what a session does with
+//! input and the clock. The rest is facade: every signature is final and every body is
+//! `todo!()`. The lane that builds it is named in the README, part by part.
 //!
 //! # Where to start
 //!
@@ -36,8 +35,8 @@
     dead_code,
     unused_variables,
     clippy::ptr_arg,
-    reason = "facade: most bodies are todo!() until the lanes of milestone 4 build them; the \
-              lane that removes the last todo!() removes this"
+    reason = "facade: the client's bodies are todo!() until milestone 4's lane builds them; it \
+              removes this with the last todo!()"
 )]
 
 pub mod channel;

@@ -151,6 +151,13 @@ fn datagrams_that_arrive_together_turn_nothing_back() {
     let after = hand.received(221, 218);
     assert!(after - before <= 0.0 && after - before >= -0.3, "{before}, then {after}");
     assert!(!hand.snap(221));
+    // One late datagram is one of a second's: a tick late, it moves the mean by a thirtieth.
+    let mut hand = Hand::new();
+    hand.steady(0..200, 3);
+    let before = hand.received(204, 201);
+    hand.hear(204, 200);
+    let after = hand.received(204, 201);
+    assert!(after < before && before - after <= 1.0 / 30.0, "{before}, then {after}");
     // And forward by a quarter each at the most.
     let mut hand = Hand::new();
     hand.steady(0..200, 13);
