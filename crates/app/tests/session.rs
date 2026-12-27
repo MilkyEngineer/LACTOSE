@@ -167,8 +167,8 @@ async fn client_lane(
         }
 
         let now = Instant::now();
-        if let Some(estimate) = session.clock(now) {
-            client.clock(estimate);
+        if let Some(reading) = session.clock(now) {
+            client.clock(reading.estimate);
         }
         match client.frame(executor, now, &mut *sample).await {
             Ok((next, output)) => {

@@ -51,7 +51,7 @@ fn the_two_halves_on_two_threads() {
                 if jumped != tick {
                     (tick, sequence) = (jumped, sequence.next());
                     let header = TickHeader { sequence, tick: Tick(tick), ack: acks };
-                    let late = if elapsed / 300 % 2 == 0 { 1 } else { -20 };
+                    let late = if (elapsed / 300).is_multiple_of(2) { 1 } else { -20 };
                     let margin = draws.below(3) as i8 + late;
                     steering.observe(now, &state(header, margin), &shared.clock);
                     observed += 1;

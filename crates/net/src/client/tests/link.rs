@@ -364,24 +364,15 @@ fn a_time_scale_costs_no_snap() {
     }
 }
 
-/// The frames a second, the datagrams a second and the milliseconds of jitter at the corners
-/// of the range that `crates/net/README.md` states, "The clock".
-const RANGE: [(f64, u16, f64); 14] = [
-    (60.0, 60, 0.0),
-    (25.0, 60, 0.0),
-    (30.0, 60, 0.0),
-    (45.0, 60, 0.0),
-    (144.0, 60, 0.0),
-    (240.0, 60, 0.0),
-    (60.0, 50, 0.0),
-    (60.0, 30, 0.0),
-    (60.0, 20, 0.0),
-    (30.0, 20, 0.0),
-    (144.0, 20, 0.0),
-    (60.0, 60, 25.0),
-    (60.0, 60, 50.0),
-    (30.0, 60, 50.0),
-];
+/// The range that `crates/net/README.md` states, "The clock": each of these frames a second
+/// with each of these datagrams a second and milliseconds of jitter.
+fn range() -> impl Iterator<Item = (f64, u16, f64)> {
+    [25.0, 30.0, 60.0, 144.0, 240.0].into_iter().flat_map(|frames| {
+        [20, 30, 60]
+            .into_iter()
+            .flat_map(move |datagrams| [0.0, 25.0, 50.0].map(|jitter| (frames, datagrams, jitter)))
+    })
+}
 
 /// How many inputs each seed of a corner loses from the change on, which changes nothing:
 /// the link's own loss is what takes them.
@@ -402,19 +393,19 @@ fn lost_at(
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "half an hour of the model's, on one thread")]
-fn every_rate_supported_loses_an_input_a_minute_at_the_most() {
-    for corner in RANGE {
+#[cfg_attr(miri, ignore = "two hours of the model's, on one thread")]
+fn every_rate_supported_loses_a_few_inputs_a_minute_at_the_most() {
+    for corner in range() {
         let lost = lost_at(70, 1..=2, corner);
-        assert!(lost.iter().all(|&lost| lost <= 3), "{corner:?}: {lost:?} in a minute");
+        assert!(lost.iter().all(|&lost| lost <= 4), "{corner:?}: {lost:?} in a minute");
     }
 }
 
 /// The readings of the README's table: ten minutes each, over eight seeds.
 #[test]
-#[ignore = "by hand: nineteen hours of the model's"]
+#[ignore = "by hand: sixty hours of the model's"]
 fn what_every_rate_supported_loses_in_ten_minutes() {
-    for corner in RANGE {
+    for corner in range() {
         println!("{corner:?}: {:?}", lost_at(610, 1..=8, corner));
     }
 }

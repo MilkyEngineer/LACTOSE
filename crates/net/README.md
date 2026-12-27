@@ -664,22 +664,24 @@ test that needs datagrams to wait unread sends fewer than these.
   chooses, and no `mul_add`.
 - What it holds, read by `src/client/tests/link.rs`: a client whose clock is half a percent
   slow and a quarter of whose frames wake late, over three ticks each way with one datagram in
-  a hundred lost. The first table is ten minutes of each, over eight seeds, with no snap in
-  any; the supported range is its corners. Twenty frames a second lie outside it: a frame that
-  wakes late there owes more than the four steps a pacer grants it (`CATCH_UP_CAP`), the ticks
-  past them are never sampled, and the client is set back and moved again for as long as it
-  lasts.
+  a hundred lost. The first table is the range supported, every one of its frame rates with
+  every other column: the most inputs lost in ten minutes by any of eight seeds, with no snap
+  in any. The worst, 1.4 a minute, is 25 frames a second with 20 datagrams; at 30 frames and
+  more it is 1.2 at the most. Twenty frames a second lie outside it: a frame that wakes late
+  there owes more than the four steps a pacer grants it (`CATCH_UP_CAP`), the ticks past them
+  are never sampled, and the client is set back and moved again for as long as it lasts.
 
-  | Frames a second | Datagrams a second | Jitter | Inputs lost in ten minutes |
-  |---|---|---|---|
-  | 60 | 60 | none | 0 to 3 |
-  | 25, 30, 45, 144, 240 | 60 | none | 0 or 1 |
-  | 60 | 50 | none | 1 to 6 |
-  | 60 | 30 | none | 0 to 4 |
-  | 30, 60, 144 | 20 | none | 0 to 5 |
-  | 60 | 60 | to 25 ms | 0 to 3 |
-  | 60 | 60 | to 50 ms | 4 to 11 |
-  | 30 | 60 | to 50 ms | 0 or 1 |
+  | Datagrams a second | Jitter | 25 frames a second | 30 | 60 | 144 | 240 |
+  |---|---|---|---|---|---|---|
+  | 60 | none | 0 | 0 | 3 | 0 | 0 |
+  | 60 | to 25 ms | 1 | 0 | 3 | 2 | 2 |
+  | 60 | to 50 ms | 1 | 1 | 11 | 9 | 11 |
+  | 30 | none | 4 | 4 | 4 | 1 | 1 |
+  | 30 | to 25 ms | 2 | 7 | 3 | 1 | 2 |
+  | 30 | to 50 ms | 9 | 12 | 4 | 3 | 4 |
+  | 20 | none | 9 | 4 | 5 | 2 | 6 |
+  | 20 | to 25 ms | 14 | 6 | 2 | 2 | 6 |
+  | 20 | to 50 ms | 14 | 5 | 8 | 4 | 3 |
 
   | At sixty of each, once | Inputs lost | Snaps |
   |---|---|---|
