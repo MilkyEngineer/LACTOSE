@@ -64,11 +64,13 @@ pub enum Source {
         /// Whether the region is the one the player's own character stands in.
         own: bool,
     },
-    /// A saved section that cannot load, found when its region is wanted: the refusal of
-    /// that region's load (`StreamRefusal::Load`) while the driver's stored state of the
-    /// region is a section carried from a file (`StoredRegion::Section`, D175). Reported
-    /// once for each request of the region, whatever failed: the section's decode, its
-    /// migration or its bundle, or an asset it needs. A region whose stored state is
+    /// A saved section that cannot load, found when its region is wanted: the driver's
+    /// refusal of that region's load (`StreamRefusal::Load`), or the world's of its bundle at
+    /// the sync point (`LoadFailure`), while the driver's stored state of the region is a
+    /// section carried from a file (`StoredRegion::Section`, D175). Reported once for each
+    /// request of the region and each entry a caller's frame carries for it, whatever failed:
+    /// the section's decode, its migration or its bundle, an asset it needs, or an entity of
+    /// it that another loaded region holds. A region whose stored state is
     /// `StoredRegion::Records`, which this process made, or that has none is not reported
     /// here (`README.md`, "Saves and loads", *A section that cannot load*).
     Section,

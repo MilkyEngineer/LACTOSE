@@ -1,8 +1,8 @@
 //! A save's sections against each other and its header, on the server's own paths:
-//! `Server::encode_save` refuses a save its next start's `load` would refuse, before any
-//! byte is written, and `load` refuses a cooked entity two regions would both hold, which
-//! only the baselines show, and a prediction key two sections bind to two `NetId`s
-//! (`README.md`, "Saves and loads").
+//! a direct spawn above the counter moves the counter, so its save encodes and loads; `load`
+//! refuses a prediction key two sections bind to two `NetId`s; and it reads no baseline, so
+//! a cooked entity two regions would both hold is refused by the world, when the second of
+//! the two loads (`README.md`, "Saves and loads").
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;

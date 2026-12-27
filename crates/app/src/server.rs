@@ -17,8 +17,8 @@ use lactose_ecs::{RegionId, RegionMode, WorldKind};
 use lactose_net_api::{GatherState, RegionRelevance, StagingFrame, gather_state};
 use lactose_persist::{Container, ContainerHeader, RegionRecords, SchemaTable};
 use lactose_sim::{
-    AssetFailureEvent, LoadFailure, RegionBundle, RegionControl, RegionExport, RegionRequest,
-    RegionUrgency, RunError, SessionFailure, Simulation, TickInput, TimeScale,
+    AssetFailureEvent, LoadFailure, RegionBundle, RegionControl, RegionExport, RegionLifecycle,
+    RegionRequest, RegionUrgency, RunError, SessionFailure, Simulation, TickInput, TimeScale,
 };
 use lactose_task::{Executor, Sleep, TickPacer, WorkerClass};
 use tracing::{debug, error, warn};
@@ -670,6 +670,7 @@ impl Server {
         }
         let failures = LifecycleFailures { loads, sessions, assets };
         log_failures(&failures);
+        core.report_refused(&failures.loads, lifecycle);
         if let Some(scale) = carried {
             core.pending_scale = None;
             core.carried = scale;
@@ -938,27 +939,47 @@ impl Core {
         }
     }
 
-    /// The policy told of each refusal that is a saved section's: the load of a region whose
-    /// stored state is a section from a file (`README.md`, "Saves and loads", *A section that
-    /// cannot load*). Here, and not in what returns the refusals, since every driver of a
-    /// server waits here, and a wait that then fails returns none of them. `Cancelled` is the
-    /// executor shutting down, which says nothing of the section.
+    /// The policy told of each of the driver's refusals that is a saved section's
+    /// (`README.md`, "Saves and loads", *A section that cannot load*). Here, and not in what
+    /// returns the refusals, since every driver of a server waits here, and a wait that then
+    /// fails and keeps the server returns none of them. One that loses the server ends before
+    /// this. `Cancelled` is the executor shutting down, which says nothing of the section.
     fn report_sections(&self, refusals: &[StreamRefusal]) {
         for refusal in refusals {
             let StreamRefusal::Load { region, kind } = *refusal else { continue };
-            let stored = self.stream.stored().get(&region);
-            if kind != ErrorKind::Cancelled && matches!(stored, Some(StoredRegion::Section(_))) {
-                let error = Error::new(
-                    kind,
-                    format!(
-                        "the saved section of region {} cannot load: the region stays out and \
-                         the next save carries the section as it is",
-                        region.0
-                    ),
-                );
-                self.policy.decide(Source::Section, &error);
+            if kind != ErrorKind::Cancelled {
+                self.report_section(region, kind, "a step of its load failed");
             }
         }
+    }
+
+    /// The same of each bundle the step's sync point refused. Under `Anchored` a region that
+    /// is not requested once the step has run was refused for being wanted by nobody, or is
+    /// wanted by nobody now: neither is the section's failure.
+    fn report_refused(&self, refused: &[LoadFailure], lifecycle: &RegionLifecycle) {
+        let directed = matches!(lifecycle.control(), RegionControl::Directed);
+        for failure in refused {
+            if directed || lifecycle.is_requested(failure.region) {
+                self.report_section(failure.region, failure.error.kind(), failure.error.message());
+            }
+        }
+    }
+
+    /// `Source::Section` for `region`, where what the driver stores of it is a section from a
+    /// file.
+    fn report_section(&self, region: RegionId, kind: ErrorKind, why: &str) {
+        if !matches!(self.stream.stored().get(&region), Some(StoredRegion::Section(_))) {
+            return;
+        }
+        let error = Error::new(
+            kind,
+            format!(
+                "the saved section of region {} cannot load ({why}): the region stays out and \
+                 the next save carries the section as it is",
+                region.0
+            ),
+        );
+        self.policy.decide(Source::Section, &error);
     }
 
     /// The `Lockstep` wait's two checks (`README.md`, "Streaming", *What the wait

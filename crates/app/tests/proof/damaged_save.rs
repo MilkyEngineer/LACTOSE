@@ -1,9 +1,8 @@
 //! A save that is damaged (`README.md`, "Saves and loads"): one that `load` refuses starts no
-//! world and is left as it was; one with a section that `load` carries and that then cannot
-//! load keeps that region out alone, tells the policy once for each request, and is carried
-//! into the next save, bytes and binds, as it lies. The world is `Lockstep`, so what a step
-//! takes in does not follow how long a load takes, and the policy's calls are counted by the
-//! events it logs.
+//! world; one with a section that `load` carries and that then cannot load, by the driver's
+//! refusal or the world's, keeps that region out alone, tells the policy once for each request,
+//! and is carried into the next save, bytes and binds, as it lies. The policy's calls are
+//! counted by the events it logs, and no test follows how long a load takes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -11,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use lactose_app::{
     CookedWorld, Headless, HeadlessConfig, SavedWorld, Server, Start, StepOutput, StoredRegion,
-    StreamRefusal, Workers, WorldConfig, build_server, load as app_load,
+    StreamPace, StreamRefusal, Workers, WorldConfig, build_server, load as app_load,
 };
 use lactose_asset::{PackBuilder, RegionBaseline, Storage};
 use lactose_asset_api::{AssetId, AssetSet, AssetVersion, Budgets, UntypedHandle};
@@ -26,8 +25,8 @@ use lactose_sim::{RegionRequest, SessionEvent, TickInput};
 use tracing::Level;
 
 use crate::common::{
-    Content, Counter, GAME, Logged, anchored, capture, executor, kept, loaded, logged, server,
-    session, step, try_step,
+    Content, Counter, GAME, Logged, anchored, capture, executor, kept, load, loaded, logged,
+    server, session, step, try_step,
 };
 use crate::store::{KeptOwner, kept_owner, loads, origin, owner, records_of, saved_grid};
 
@@ -316,6 +315,32 @@ fn a_damaged_region_asked_for_again_is_reported_again() {
     executor.shutdown();
 }
 
+/// Each entry a frame carries for the region asks anew, under `Anchored` too and while the
+/// region's own request stands refused; the steps between say nothing.
+#[test]
+fn a_frames_entry_for_a_damaged_region_is_reported_anew() {
+    let log = capture();
+    let executor = executor(2);
+    let content = Content::new();
+    let Save { file, cooked, kind, _contents } = Damage::Undecodable.save(&executor);
+    let server = resumed(&executor, &file, &cooked);
+    let join = session(1, SessionEvent::Join { region: BESIDE });
+    let (server, _) = step(&executor, server, join);
+    let (mut server, kinds) = steps(&executor, server, 4);
+    assert_eq!((kinds, sections(&log)), (vec![kind], 1), "the request's");
+    for entry in 1..=2 {
+        let out;
+        (server, out) = step(&executor, server, load(&content, [DAMAGED.0]));
+        assert_eq!((refused(&out), sections(&log)), (vec![kind], 1 + entry));
+        let kinds;
+        (server, kinds) = steps(&executor, server, 2);
+        assert_eq!((kinds, sections(&log)), (vec![], 1 + entry));
+    }
+    assert!(!loaded(&server).contains(&DAMAGED.0) && kept(&server).contains(&DAMAGED.0));
+    server.shutdown();
+    executor.shutdown();
+}
+
 /// Only a section is one: a cooked region's load that is refused is a refusal alone, and so
 /// is that of a region stored as records, which a file never held.
 #[test]
@@ -359,6 +384,143 @@ fn a_damaged_section_the_first_step_waits_for_is_reported_and_fails_the_step() {
         assert_eq!(sections(&log), 1, "once a request, which stands");
     }
     server.shutdown();
+    executor.shutdown();
+}
+
+// ---- What the world refuses ----
+
+/// A save whose sections of [`DAMAGED`] and [`BESIDE`] hold one entity, as a splice of two
+/// saves does: each section is whole and `load` carries both, and the world refuses the
+/// second of the two regions, which is [`BESIDE`] when both enter in one step.
+fn spliced(executor: &Executor, content: &Arc<Content>) -> Vec<u8> {
+    let mut saved = saved_grid(executor, content);
+    let mut records = records_of(&saved.regions[&DAMAGED]);
+    (records.region, records.seed) = (BESIDE, BESIDE.0);
+    let section = records.encode_section_with(None).expect("a section");
+    saved.regions.insert(BESIDE, StoredRegion::Section(Arc::new(section)));
+    encoded(executor, content, saved)
+}
+
+/// `count` steps, the first of `frame`, and the regions whose bundles the world refused.
+fn world_refused(
+    executor: &Executor,
+    mut server: Server,
+    frame: TickInput,
+    count: usize,
+) -> (Server, Vec<RegionId>) {
+    let mut regions = Vec::new();
+    for frame in
+        std::iter::once(frame).chain(std::iter::repeat_with(TickInput::default)).take(count)
+    {
+        let out;
+        (server, out) = step(executor, server, frame);
+        assert!(out.refusals.is_empty(), "the driver built every bundle: {out:?}");
+        regions.extend(out.failures.loads.iter().map(|failure| failure.region));
+    }
+    (server, regions)
+}
+
+/// The third place a section fails, after `load` and the driver: the world refuses its bundle
+/// at the sync point. The policy hears of it once a request, and the section is carried.
+#[test]
+fn a_section_the_world_refuses_is_reported_and_carried_too() {
+    let log = capture();
+    let executor = executor(2);
+    let content = Content::new();
+    let file = spliced(&executor, &content);
+    let mut server = resumed(&executor, &file, &content.cooked);
+    for visit in 1..=2 {
+        let join = session(1, SessionEvent::Join { region: BESIDE });
+        let refused;
+        (server, refused) = world_refused(&executor, server, join, 6);
+        assert_eq!(refused, [BESIDE], "visit {visit}");
+        assert_eq!(sections(&log), visit);
+        assert!(loaded(&server).contains(&DAMAGED.0) && kept(&server).contains(&BESIDE.0));
+        let leave = session(1, SessionEvent::Leave);
+        let refused;
+        (server, refused) = world_refused(&executor, server, leave, 4);
+        assert_eq!((refused, sections(&log)), (vec![], visit), "leaving says nothing");
+        assert_eq!(loaded(&server), [PINNED].into());
+    }
+    let (server, next) = next_save(&executor, server);
+    server.shutdown();
+    assert_eq!(section_in(&next, BESIDE), section_in(&file, BESIDE));
+    assert_eq!(stated(&next, BESIDE), stated(&file, BESIDE));
+    executor.shutdown();
+}
+
+/// A region the first step waits for whose bundle the world refuses: the wait had what it
+/// waited for, so the step has run when the refusal is known. It returns `Ok`, and the world
+/// steps on without the region, under either control.
+#[test]
+fn a_first_step_whose_section_the_world_refuses_reports_it_and_steps_on() {
+    let log = capture();
+    let executor = executor(2);
+    let content = Content::new();
+    let file = spliced(&executor, &content);
+    let configs = [anchored([DAMAGED.0, BESIDE.0]), WorldConfig::headless()];
+    for (config, reports) in configs.into_iter().zip(1..) {
+        let start = Start::Loaded(app_load(&GAME, &file).expect("loads"));
+        let server = build_server(&executor, &GAME, config, start, content.cooked.clone())
+            .expect("the build decodes no section");
+        let from = server.tick();
+        let (server, refused) = world_refused(&executor, server, TickInput::default(), 1);
+        assert_eq!((refused, server.tick()), (vec![BESIDE], Tick(from.0 + 1)));
+        assert_eq!(sections(&log), reports);
+        let (server, refused) = world_refused(&executor, server, TickInput::default(), 5);
+        assert_eq!((refused, server.tick()), (vec![], Tick(from.0 + 6)));
+        assert_eq!(sections(&log), reports, "once");
+        assert!(loaded(&server).contains(&DAMAGED.0) && kept(&server).contains(&BESIDE.0));
+        server.shutdown();
+    }
+    executor.shutdown();
+}
+
+/// A bundle refused for its region and not for what it holds says nothing of the section: a
+/// caller's entry, under `Anchored`, for a saved region that nobody is near.
+#[test]
+fn a_saved_region_that_nobody_wants_is_no_sections_failure() {
+    let log = capture();
+    let executor = executor(2);
+    let content = Content::new();
+    let file = encoded(&executor, &content, saved_grid(&executor, &content));
+    let server = resumed(&executor, &file, &content.cooked);
+    let (server, refused) = world_refused(&executor, server, TickInput::default(), 1);
+    assert_eq!(refused, []);
+    let entry = load(&content, [DAMAGED.0]);
+    let (server, refused) = world_refused(&executor, server, entry, 1);
+    assert_eq!((refused, sections(&log)), (vec![DAMAGED], 0));
+    let join = session(1, SessionEvent::Join { region: DAMAGED });
+    let (server, refused) = world_refused(&executor, server, join, 4);
+    assert_eq!((refused, sections(&log)), (vec![], 0));
+    assert!(loaded(&server).contains(&DAMAGED.0), "its section was whole");
+    server.shutdown();
+    executor.shutdown();
+}
+
+/// `Cancelled` says that the executor shut down and nothing of the section: the loads of a
+/// ring of whole sections, cut off, are refused with that kind and reach no policy.
+#[test]
+fn a_load_the_shutdown_cuts_off_is_no_sections_failure() {
+    let log = capture();
+    let executor = executor(2);
+    let content = Content::new();
+    let file = encoded(&executor, &content, saved_grid(&executor, &content));
+    let mut config = anchored([PINNED]);
+    // A step that does not wait, so that what ends it is not the wait's own timer.
+    config.stream.pace = StreamPace::Free;
+    let start = Start::Loaded(app_load(&GAME, &file).expect("loads"));
+    let server =
+        build_server(&executor, &GAME, config, start, content.cooked.clone()).expect("built");
+    let (server, _) = step(&executor, server, TickInput::default());
+    // The ring is asked for here, and its loads start in the next step's poll.
+    let join = session(1, SessionEvent::Join { region: BESIDE });
+    let (server, out) = step(&executor, server, join);
+    assert!(loads(&out.requests).contains(&DAMAGED.0), "{out:?}");
+    executor.clone().shutdown();
+    let failed = try_step(&executor, server, TickInput::default()).err().expect("cut off");
+    assert_eq!(failed.error.kind(), ErrorKind::Cancelled, "{}", failed.error);
+    assert_eq!(sections(&log), 0);
     executor.shutdown();
 }
 
@@ -440,15 +602,12 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// What `load` refuses starts no world, whichever part is damaged: the error names the part,
-/// the policy's answer is `Stop`, and the file is as it was. A section whose bytes are not the
-/// ones its entry states is refused here, with every other region's, and is never
-/// `Source::Section`.
+/// What `load` refuses starts no world, whichever part is damaged: the error names the part and
+/// the policy's answer is `Stop`. A section whose bytes are not the ones its entry states is
+/// refused here, with every other region's, and is never `Source::Section`.
 #[test]
-fn a_front_or_a_hash_that_does_not_hold_fails_the_load_and_leaves_the_file() {
+fn a_front_or_a_hash_that_does_not_hold_fails_the_load() {
     let log = capture();
-    let dir = scratch("damaged-load");
-    std::fs::create_dir_all(&dir).expect("the directory");
     let executor = executor(2);
     let content = Content::new();
     let whole = encoded(&executor, &content, saved_grid(&executor, &content));
@@ -490,17 +649,12 @@ fn a_front_or_a_hash_that_does_not_hold_fails_the_load_and_leaves_the_file() {
         ),
     ];
     for (calls, (name, file, kind, names)) in cases.into_iter().enumerate() {
-        let slot = dir.join("slot.sav");
-        std::fs::write(&slot, &file).expect("written");
-        let read = std::fs::read(&slot).expect("read");
-        let error = app_load(&GAME, &read).expect_err(name);
+        let error = app_load(&GAME, &file).expect_err(name);
         assert_eq!(error.kind(), kind, "{name}: {error}");
         assert!(error.message().contains(&names), "{name}: {error}");
         assert_eq!(logged(&log, Level::ERROR, "source=Load response=Stop"), calls + 1, "{name}");
-        assert_eq!(std::fs::read(&slot).expect("read"), file, "{name}: the file is untouched");
     }
     assert_eq!(sections(&log), 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---- What a damaged section binds ----
