@@ -5,10 +5,11 @@
 use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
+use lactose_input::Yaw;
 use lactose_net_host::transport::LinkStats;
 use lactose_task::StdPlatform;
 
@@ -339,6 +340,10 @@ fn three_parts_on_three_threads_report_each_connection_once_and_in_order() {
         })
     };
     let paces = [polls, Arc::clone(&rounds)];
+    // The session asks for a tick once the network half has had two passes at its samples, or
+    // it would be over the script's ticks before one arrived.
+    let sampled = Arc::new(AtomicU32::new(0));
+    let samples = Arc::clone(&sampled);
     let dialling = thread::spawn(move || {
         let mut draws = SeededEntropy::new(99);
         let mut draw = move |below: u8| {
@@ -347,7 +352,13 @@ fn three_parts_on_three_threads_report_each_connection_once_and_in_order() {
             byte[0] % below
         };
         let mut bots: Vec<Bot> = Vec::new();
+        let (mut newest, mut read_by) = (0, 0);
         for seed in 0..dials {
+            if paces[0].load(Ordering::Relaxed) >= read_by {
+                samples.store(newest, Ordering::Release);
+                newest += 4;
+                read_by = u64::MAX;
+            }
             bots.push(Bot::new(&dialer, seed));
             for bot in &mut bots {
                 let now = Instant::now();
@@ -362,7 +373,10 @@ fn three_parts_on_three_threads_report_each_connection_once_and_in_order() {
                     }
                 }
                 bot.flush(now);
-                bot.sample(1);
+                bot.input(newest, (0..4).map(|back| facing(newest - back)).collect());
+            }
+            if read_by == u64::MAX {
+                read_by = paces[0].load(Ordering::Relaxed) + 2;
             }
             while bots.len() > usize::from(1 + draw(5)) {
                 let mut bot = bots.swap_remove(usize::from(draw(200)) % bots.len());
@@ -385,7 +399,7 @@ fn three_parts_on_three_threads_report_each_connection_once_and_in_order() {
     });
     let mut live: BTreeMap<ConnectionId, Option<Known>> = BTreeMap::new();
     let (mut tick, mut made, mut ended) = (0, 0, BTreeSet::new());
-    let mut told = 0;
+    let (mut told, mut received) = (0, 0);
     let began = Instant::now();
     let mut is_last = false;
     let mut bots = Vec::new();
@@ -418,7 +432,8 @@ fn three_parts_on_three_threads_report_each_connection_once_and_in_order() {
                     assert!(live.insert(connection, None).is_none(), "made twice");
                     let of = player(keys[&key] % PLAYERS + 1);
                     session.admit(connection, of, key_of(of));
-                    if session.live.get(&connection) != Some(&Seat::Of(of)) {
+                    let seat = session.live.get(&connection);
+                    if !matches!(seat, Some(Seat::Of(player, _)) if *player == of) {
                         // The end was over by then, as after the shutdown it may be at any
                         // instant: nobody was admitted, and no seat was taken.
                         live.insert(connection, Some(Known { player: of, taken: false }));
@@ -464,8 +479,20 @@ fn three_parts_on_three_threads_report_each_connection_once_and_in_order() {
         if is_last {
             break;
         }
-        if tick < 2_000 {
+        if tick < sampled.load(Ordering::Acquire) {
             tick += 1;
+            let mut inputs = BTreeMap::new();
+            session.inputs(Tick(tick), &mut inputs).expect("ascending");
+            for (of, entry) in inputs {
+                let seated = |known: &Known| known.player == of && !known.taken;
+                assert!(live.values().flatten().any(seated), "{of:?} has no seat");
+                assert_eq!(entry.input_tick, Tick(tick));
+                if !entry.substituted {
+                    received += 1;
+                    let sample = PlayerInput::from_sample_bytes(&entry.sample).expect("an image");
+                    assert_eq!(sample.yaw, facing(tick).yaw, "a sample for another tick");
+                }
+            }
             session.gathered(frame(tick));
         }
         thread::yield_now();
@@ -481,8 +508,14 @@ fn three_parts_on_three_threads_report_each_connection_once_and_in_order() {
         bot.hear(Instant::now());
         assert!(bot.ended.is_some(), "every client is told");
     }
-    println!("{made} connections, {told} events of the packer's, {packed:?}");
+    println!("{made} connections, {told} events of the packer's, {received} samples, {packed:?}");
     assert!(made > 0 && told > 0);
+    assert!(cfg!(miri) || received > 0);
+}
+
+/// A sample that says which tick it is of.
+fn facing(tick: u32) -> PlayerInput {
+    PlayerInput { yaw: Yaw(tick as u16), ..PlayerInput::IDLE }
 }
 
 fn key_of(player: PlayerId) -> StableKey {

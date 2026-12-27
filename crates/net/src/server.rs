@@ -29,18 +29,31 @@ use lactose_sim::{AssetFailureEvent, PlayerSample, TimeScale};
 
 use crate::Ended;
 use crate::channel::{ChannelReceiver, Direction};
+use crate::input::InputQueue;
 use crate::mailbox::Mailbox;
 use crate::pack::{
     CutId, CutRequest, MAX_SENT_PER_PUMP, Packer, PackerConfig, PackerInput, PackerOutput,
 };
 use crate::thread::MAX_WAIT;
-use crate::wire::{ClientMessage, FromClient, encode_end, encode_receipt, parse_from_client};
+use crate::wire::{
+    ClientMessage, FromClient, InputDatagram, encode_end, encode_receipt, parse_from_client,
+};
 
 /// What the three parts share: a mailbox to each, and nothing else.
 struct Shared {
-    to_session: Mailbox<ServerEvent>,
+    to_session: Mailbox<ToSession>,
     to_packer: Mailbox<PackerInput>,
     to_network: Mailbox<ToNetwork>,
+}
+
+/// What the other parts hand the session half.
+enum ToSession {
+    Event(ServerEvent),
+    /// The samples of an input datagram, which the network half has parsed.
+    Input {
+        connection: ConnectionId,
+        input: InputDatagram,
+    },
 }
 
 /// What the other parts hand the network half.
@@ -79,7 +92,13 @@ pub fn server<T: Transport>(
         closed: false,
         counters: ServerNetworkCounters::default(),
     };
-    let session = ServerSession { shared: Arc::clone(&shared), live: BTreeMap::new(), tick: None };
+    let session = ServerSession {
+        shared: Arc::clone(&shared),
+        live: BTreeMap::new(),
+        waiting: Vec::new(),
+        asked: None,
+        tick: None,
+    };
     Ok((network, session, PackerTask { packer: Packer::new(config), shared }))
 }
 
@@ -322,7 +341,8 @@ impl<T: Transport> ServerNetwork<T> {
                 self.peers.insert(connection, Peer::new(now));
                 // The packer's first: an `Admit` follows the session's.
                 self.shared.to_packer.push(PackerInput::Connected { connection });
-                self.shared.to_session.push(ServerEvent::Connected { connection, key });
+                let event = ServerEvent::Connected { connection, key };
+                self.shared.to_session.push(ToSession::Event(event));
             }
             TransportEvent::Received(datagram) => {
                 self.datagram(now, datagram.connection, datagram.payload());
@@ -356,14 +376,22 @@ impl<T: Transport> ServerNetwork<T> {
             Ok(FromClient::Receipt(receipt)) => {
                 PackerInput::Receipt { connection, at: now, receipt }
             }
-            // The packer's half of an input datagram. Its samples go to the session's
-            // mailbox, counted apart: lane `net-input` appends them here.
-            Ok(FromClient::Input(input)) => PackerInput::InputReceived {
-                connection,
-                sequence: input.header.sequence,
-                at: now,
-                acks: input.header.ack,
-            },
+            // The session has the samples and the packer the acknowledgement, each counted
+            // in its own mailbox. The samples go first: one the packer acknowledges is there
+            // for the tick after.
+            Ok(FromClient::Input(input)) => {
+                let header = input.header;
+                let samples = ToSession::Input { connection, input };
+                if !self.shared.to_session.push_from(connection, samples) {
+                    self.counters.overflowed += 1;
+                }
+                PackerInput::InputReceived {
+                    connection,
+                    sequence: header.sequence,
+                    at: now,
+                    acks: header.ack,
+                }
+            }
         };
         if !self.shared.to_packer.push_from(connection, input) {
             self.counters.overflowed += 1;
@@ -377,7 +405,8 @@ impl<T: Transport> ServerNetwork<T> {
             self.counters.unsent += peer.outgoing.len() as u64;
         }
         self.shared.to_packer.push(PackerInput::Disconnected { connection });
-        self.shared.to_session.push(ServerEvent::Disconnected { connection, ended });
+        let event = ServerEvent::Disconnected { connection, ended };
+        self.shared.to_session.push(ToSession::Event(event));
     }
 }
 
@@ -447,16 +476,22 @@ pub struct ServerSession {
     shared: Arc<Shared>,
     /// The connections reported and not reported ended.
     live: BTreeMap<ConnectionId, Seat>,
+    /// The events [`inputs`](Self::inputs) found among the samples, for the next
+    /// [`poll`](Self::poll).
+    waiting: Vec<ServerEvent>,
+    /// The tick [`inputs`](Self::inputs) was last asked for.
+    asked: Option<Tick>,
     /// The tick of the frame last given to [`gathered`](Self::gathered).
     tick: Option<Tick>,
 }
 
 /// Whose a reported connection is.
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Seat {
     /// Nobody's yet.
     Waiting,
-    Of(PlayerId),
+    /// A player's, with the samples of the ticks to come: no queue before the first tick is
+    /// asked for.
+    Of(PlayerId, Option<Box<InputQueue>>),
     /// Another connection took it.
     Taken,
 }
@@ -481,7 +516,8 @@ impl ServerSession {
         #[cfg(test)]
         tests::between_the_look_and_the_take();
         let from = events.len();
-        for event in self.shared.to_session.take() {
+        self.take();
+        for event in std::mem::take(&mut self.waiting) {
             let Some(event) = self.event(event) else { continue };
             if let ServerEvent::Disconnected { connection: over, .. } = &event {
                 let made = events[from..].iter().position(|event| match event {
@@ -513,16 +549,21 @@ impl ServerSession {
     /// [`ServerEvent::Disconnected`] with `Ended::Local(SeatTaken)`. Ignored for a
     /// connection this half has reported ended or has admitted.
     pub fn admit(&mut self, connection: ConnectionId, player: PlayerId, entity: StableKey) {
-        if self.closed() || self.live.get(&connection) != Some(&Seat::Waiting) {
+        if self.closed() || !matches!(self.live.get(&connection), Some(Seat::Waiting)) {
             return;
         }
-        let held = self.live.iter_mut().find(|(_, seat)| **seat == Seat::Of(player));
+        let held = self
+            .live
+            .iter_mut()
+            .find(|(_, seat)| matches!(seat, Seat::Of(holder, _) if *holder == player));
         if let Some((&old, seat)) = held {
             *seat = Seat::Taken;
             let reason = EndReason::SeatTaken;
             self.shared.to_network.push(ToNetwork::End { connection: old, reason });
         }
-        self.live.insert(connection, Seat::Of(player));
+        let next = self.asked.map(|asked| Tick(asked.0.wrapping_add(1)));
+        self.live
+            .insert(connection, Seat::Of(player, next.map(|next| Box::new(InputQueue::new(next)))));
         self.hand(PackerInput::Admit { connection, player, entity });
     }
 
@@ -536,7 +577,36 @@ impl ServerSession {
         tick: Tick,
         inputs: &mut BTreeMap<PlayerId, PlayerSample>,
     ) -> Result<()> {
-        todo!()
+        if self.asked.is_some_and(|asked| tick.0.wrapping_sub(asked.0) as i32 <= 0) {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("the inputs of {tick:?} were asked for after those of {:?}", self.asked),
+            ));
+        }
+        self.asked = Some(tick);
+        for seat in self.live.values_mut() {
+            if let Seat::Of(_, queue @ None) = seat {
+                *queue = Some(Box::new(InputQueue::new(tick)));
+            }
+        }
+        self.take();
+        let mut applied = Vec::new();
+        for (&connection, seat) in &mut self.live {
+            let Seat::Of(player, Some(queue)) = seat else { continue };
+            let taken = queue.take(tick).expect("a queue is asked for no tick this half was not");
+            let Some(taken) = taken else { continue };
+            applied.push(PackerInput::Applied {
+                connection,
+                tick,
+                substituted: taken.sample.substituted,
+                margin: taken.margin,
+            });
+            inputs.insert(*player, taken.sample);
+        }
+        if !self.closed() {
+            self.shared.to_packer.append(applied);
+        }
+        Ok(())
     }
 
     /// Hands the gather of one tick to the packer, once a tick, in ascending tick order,
@@ -597,7 +667,7 @@ impl ServerSession {
     /// datagrams, and [`ServerEvent::Disconnected`] follows with `Ended::Local`. Ignored
     /// for a connection that has ended.
     pub fn end(&mut self, connection: ConnectionId, reason: EndReason) {
-        if matches!(self.live.get(&connection), Some(Seat::Waiting | Seat::Of(_))) {
+        if matches!(self.live.get(&connection), Some(Seat::Waiting | Seat::Of(..))) {
             self.shared.to_network.push(ToNetwork::End { connection, reason });
         }
     }
@@ -629,6 +699,21 @@ impl ServerSession {
 }
 
 impl ServerSession {
+    /// Takes the mailbox: each datagram's samples to the queue of its connection, if that is
+    /// admitted, and the events in their order to the ones that wait to be reported.
+    fn take(&mut self) {
+        for entry in self.shared.to_session.take() {
+            match entry {
+                ToSession::Event(event) => self.waiting.push(event),
+                ToSession::Input { connection, input } => {
+                    if let Some(Seat::Of(_, Some(queue))) = self.live.get_mut(&connection) {
+                        queue.receive(&input);
+                    }
+                }
+            }
+        }
+    }
+
     /// Hands the packer an input, or frees it if the end is closed.
     fn hand(&self, input: PackerInput) {
         if !self.closed() {
@@ -650,7 +735,7 @@ impl ServerSession {
                 // A seat this half gave away ended for that, whatever ended it first.
                 let ended = match self.live.remove(&connection)? {
                     Seat::Taken => Ended::Local(EndReason::SeatTaken),
-                    Seat::Waiting | Seat::Of(_) => *ended,
+                    Seat::Waiting | Seat::Of(..) => *ended,
                 };
                 return Some(ServerEvent::Disconnected { connection, ended });
             }
@@ -659,7 +744,7 @@ impl ServerSession {
             | ServerEvent::Unready { connection, .. }
             | ServerEvent::Resync { connection, .. } => *connection,
         };
-        matches!(self.live.get(&connection), Some(Seat::Of(_))).then_some(event)
+        matches!(self.live.get(&connection), Some(Seat::Of(..))).then_some(event)
     }
 }
 
@@ -724,7 +809,7 @@ impl PackerTask {
             }
         }
         self.shared.to_network.append(to_network);
-        self.shared.to_session.append(to_session);
+        self.shared.to_session.append(to_session.into_iter().map(ToSession::Event).collect());
         self.packer.due()
     }
 
