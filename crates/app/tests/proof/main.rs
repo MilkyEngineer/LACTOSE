@@ -10,6 +10,8 @@
 mod client;
 mod common;
 mod cross_section;
+mod damaged_save;
+mod failed_save;
 mod one_anchor;
 #[path = "../packed.rs"]
 mod packed;

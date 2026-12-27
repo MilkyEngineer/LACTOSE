@@ -58,7 +58,7 @@ fn grid_ids() -> BTreeSet<u64> {
 }
 
 /// A saved world of the 25 grid regions, from a `Directed` server, with a counter in 112.
-fn saved_grid(executor: &Executor, content: &Arc<Content>) -> SavedWorld {
+pub(crate) fn saved_grid(executor: &Executor, content: &Arc<Content>) -> SavedWorld {
     let server = server(executor, WorldConfig::headless(), Start::Fresh, content);
     let (mut server, out) = step(executor, server, load(content, grid_ids()));
     assert!(out.failures.is_empty(), "{out:?}");
@@ -71,7 +71,7 @@ fn saved_grid(executor: &Executor, content: &Arc<Content>) -> SavedWorld {
 }
 
 /// The regions a step asked to load.
-fn loads(requests: &[RegionRequest]) -> BTreeSet<u64> {
+pub(crate) fn loads(requests: &[RegionRequest]) -> BTreeSet<u64> {
     requests
         .iter()
         .filter_map(|request| match *request {
@@ -556,29 +556,29 @@ fn a_server_lost_to_a_failed_step_leaves_no_hold() {
 }
 
 /// The prediction key the binds tests give their entities, by `ordinal`.
-fn origin(ordinal: u32) -> PredictionKey {
+pub(crate) fn origin(ordinal: u32) -> PredictionKey {
     PredictionKey { player: PlayerId(3), input_tick: Tick(2), ordinal }
 }
 
 /// The owner of `row`, if it is loaded and has one.
-fn owner(server: &Server, row: StableKey) -> Option<StableKey> {
+pub(crate) fn owner(server: &Server, row: StableKey) -> Option<StableKey> {
     let world = server.simulation().world();
     world.get::<OwnedBy>(row).and_then(|owned| owned.owner.get())
 }
 
 /// What [`kept_owner`] made.
-struct KeptOwner {
-    server: Server,
+pub(crate) struct KeptOwner {
+    pub(crate) server: Server,
     /// The row of 100 the predicted entity owns.
-    row: StableKey,
+    pub(crate) row: StableKey,
     /// The predicted entity's `NetId`.
-    id: NetId,
+    pub(crate) id: NetId,
 }
 
 /// An `Anchored` server pinning 100, where a player joined at 124 and left: an entity with
 /// predicted origin `origin(0)`, bound, spawned in 124 while it was loaded, owns a counter
 /// row of 100, and 124 has since unloaded into the store.
-fn kept_owner(executor: &Executor, content: &Arc<Content>) -> KeptOwner {
+pub(crate) fn kept_owner(executor: &Executor, content: &Arc<Content>) -> KeptOwner {
     let server = server(executor, anchored([100]), Start::Fresh, content);
     let (server, out) = step(executor, server, TickInput::default());
     assert_eq!(loads(&out.requests), BTreeSet::from([100]));
@@ -641,7 +641,7 @@ fn without_origin(saved: &SavedWorld) -> SavedWorld {
 }
 
 /// A stored region's records, a section decoded.
-fn records_of(entry: &StoredRegion) -> RegionRecords {
+pub(crate) fn records_of(entry: &StoredRegion) -> RegionRecords {
     match entry {
         StoredRegion::Records { records, .. } => (**records).clone(),
         StoredRegion::Section(section) => section.decode().expect("the section decodes").records,

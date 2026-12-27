@@ -30,9 +30,12 @@ pub enum Source {
         /// Whether the predictor came back with the error.
         kept: bool,
     },
-    /// Encoding a save (`encode_section`, `assemble`) or the slot's `Io::replace`.
+    /// Encoding a save (`encode_section`, `assemble`) or the slot's `Io::replace`. The slot
+    /// keeps its previous save, unless `lactose_io::DurabilityUnknown` is the error's cause:
+    /// the new save is then in the slot.
     Save,
-    /// Decoding a save's front at start: its index, its binds and its sections carried.
+    /// Reading a save at start: its index, its binds and its sections carried, each checked
+    /// against its entry's length and hash.
     Load,
     /// A store lookup that answered `Failed` in a client's fold, for the baseline or the
     /// asset table of a region a frame made relevant: the client-only asset failure of
@@ -62,8 +65,12 @@ pub enum Source {
         own: bool,
     },
     /// A saved section that cannot load, found when its region is wanted: the refusal of
-    /// that region's load (`StreamRefusal::Load` of a saved section, D175). Reported once a
-    /// region; lane `save-paths` routes it here.
+    /// that region's load (`StreamRefusal::Load`) while the driver's stored state of the
+    /// region is a section carried from a file (`StoredRegion::Section`, D175). Reported
+    /// once for each request of the region, whatever failed: the section's decode, its
+    /// migration or its bundle, or an asset it needs. A region whose stored state is
+    /// `StoredRegion::Records`, which this process made, or that has none is not reported
+    /// here (`README.md`, "Saves and loads", *A section that cannot load*).
     Section,
     /// The journal's writer: encoding a segment or its `Io::replace`.
     Journal,
@@ -102,7 +109,8 @@ pub enum Response {
 /// milestone 4's also reads `Network` from the network end (the drop-and-reconnect path).
 /// The disk-full path (`StorageFull` on a save) and the corrupt-save path (`InvalidData`
 /// and `VersionMismatch` on a load, or on a section) are rows that read no kind: the
-/// source decides them (architecture section 19; `README.md`, "Errors").
+/// source decides them (architecture section 19; `README.md`, "Errors"). [`Source::Section`]
+/// is `Log` under every table, since any world may be started from a save.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct ErrorPolicy {
     /// Whether the table has milestone 2's row for the render side: the default is
@@ -120,7 +128,7 @@ impl ErrorPolicy {
     /// retries the region (architecture section 14).
     ///
     /// It reads no error kind, so `Source::Render`, which no milestone 1 run produces, is
-    /// `Stop` under it.
+    /// `Stop` under it. `Source::Section` is `Log`: one region stays out and the world runs.
     pub const MILESTONE_1: Self = Self { shown: false, session: false };
 
     /// Milestone 2: milestone 1's table, and for `Source::Render` the first response that
@@ -142,14 +150,15 @@ impl ErrorPolicy {
     /// | `Region { own: false }` | `Log`: the region's second failure; the client plays without it and asks for nothing more, but for the full frame a refusal by the prediction world owes that world, which it resynced |
     /// | `Region { own: true }` | `Stop`: the client has no character to show |
     /// | `Save` | `Log`, as before, whatever the kind: `StorageFull` is the disk-full path, and the server runs on with its last save in the slot |
-    /// | `Load` | `Stop`, as before, whatever the kind: a save whose front cannot be read starts no world |
-    /// | `Section` | `Log`: the region stays out and its section is carried unchanged into the next save |
+    /// | `Load` | `Stop`, as before, whatever the kind: a save whose front cannot be read, or a section of which is not the bytes its entry states, starts no world |
+    /// | `Section` | `Log`, as under every table: the region stays out and its section is carried unchanged into the next save |
     /// | `Journal` | `Log`: the writer hands over no later segment and the server runs on |
     /// | `Net`, kind `Network` | `Disconnect` |
     /// | `Net`, any other kind | `Stop` |
     ///
     /// Under milestone 1's and milestone 2's tables every source a session adds is `Stop`,
     /// as `Render` is under milestone 1's: no run of those milestones produces one.
+    /// `Section` is no session's: a world of any milestone's table meets it.
     pub const MILESTONE_4: Self = Self { shown: true, session: true };
 
     /// The response to `error` from `source`: the table is the contract.
@@ -159,20 +168,16 @@ impl ErrorPolicy {
             Source::Executor | Source::Load | Source::Server { .. } => Response::Stop,
             Source::Prediction { kept: true } | Source::Cooked => Response::Resync,
             Source::Prediction { kept: false } => Response::Stop,
-            Source::Save => Response::Log,
+            Source::Save | Source::Section => Response::Log,
             // The rows of a session, read under milestone 4's table alone.
-            Source::Replicated { .. }
-            | Source::Region { .. }
-            | Source::Section
-            | Source::Journal
-            | Source::Net
+            Source::Replicated { .. } | Source::Region { .. } | Source::Journal | Source::Net
                 if !self.session =>
             {
                 Response::Stop
             }
             Source::Replicated { kept: true } => Response::Resync,
             Source::Replicated { kept: false } | Source::Region { own: true } => Response::Stop,
-            Source::Region { own: false } | Source::Section | Source::Journal => Response::Log,
+            Source::Region { own: false } | Source::Journal => Response::Log,
             Source::Net => {
                 if error.kind() == ErrorKind::Network {
                     Response::Disconnect

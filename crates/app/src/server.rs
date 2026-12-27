@@ -925,6 +925,7 @@ impl Core {
         marks.assets.extend(frame.assets.keys().filter(|region| !callers_assets.contains(region)));
         frame.failures[marks.callers..].sort_by_key(failure_order);
         refusals.sort_by_key(StreamRefusal::region);
+        self.report_sections(&refusals);
         if lockstep {
             self.check(&before);
         }
@@ -933,6 +934,29 @@ impl Core {
             Err(error) => {
                 self.carry = Carry::of(frame, &marks);
                 Err(Waited::Kept(error))
+            }
+        }
+    }
+
+    /// The policy told of each refusal that is a saved section's: the load of a region whose
+    /// stored state is a section from a file (`README.md`, "Saves and loads", *A section that
+    /// cannot load*). Here, and not in what returns the refusals, since every driver of a
+    /// server waits here, and a wait that then fails returns none of them. `Cancelled` is the
+    /// executor shutting down, which says nothing of the section.
+    fn report_sections(&self, refusals: &[StreamRefusal]) {
+        for refusal in refusals {
+            let StreamRefusal::Load { region, kind } = *refusal else { continue };
+            let stored = self.stream.stored().get(&region);
+            if kind != ErrorKind::Cancelled && matches!(stored, Some(StoredRegion::Section(_))) {
+                let error = Error::new(
+                    kind,
+                    format!(
+                        "the saved section of region {} cannot load: the region stays out and \
+                         the next save carries the section as it is",
+                        region.0
+                    ),
+                );
+                self.policy.decide(Source::Section, &error);
             }
         }
     }
