@@ -264,6 +264,16 @@ fn the_tasks_of_cancelled_loads_are_counted_until_they_end() {
     assert!(store.pinned(kept).unwrap().ready().is_some(), "the wanted load was not one of them");
     assert_eq!(gate.entered(), [b"aaaaa".to_vec()], "and no cancelled one called its loader");
     store.release(kept).unwrap();
+
+    // The peak stands when the count rises again to less.
+    gate.hold(b"aaaaa");
+    let again = store.hold(&set_of([assets[0]]), NOW);
+    eventually("the call began", || gate.entered().len() == 2);
+    store.release(again).unwrap();
+    let now = stats(&store);
+    assert_eq!((now.left_running, now.left_running_peak), (1, 2 * ROUNDS));
+    gate.open(b"aaaaa");
+    env.settle(&store);
     env.shutdown();
 }
 
@@ -287,9 +297,11 @@ fn a_stale_runs_result_is_dropped_while_a_later_run_of_its_version_is_in_flight(
     let second = store.hold(&set_of([x]), NOW);
     // Y waits for the window the second run of X holds.
     let other = store.hold(&set_of([y]), NOW);
-    assert_eq!(store.stats().cancelled, 1);
+    let now = stats(&store);
+    assert_eq!((now.cancelled, now.left_running), (1, 1), "the first run, beside the second");
     gate.open(b"xxxxx");
     env.settle(&store);
+    assert_eq!(stats(&store).left_running, 0, "the first ended while the second was in flight");
     let order = [b"xxxxx".to_vec(), b"xxxxx".to_vec(), b"yyyyy".to_vec()];
     assert_eq!(gate.entered(), order, "the second run read and loaded before the window let Y in");
     assert!(store.pinned(second).unwrap().ready().is_some());

@@ -467,9 +467,8 @@ server it is the default and does nothing.
 
 *One region a tick.* A tick lets go of at most one region under `Anchored`, whatever the
 world's kind, since a step that let six of a few hundred rows go passed a quarter of a server's
-tick (D194, `docs/results`' `server-regions`). The lowest `RegionId` goes. The others stay
-loaded in the mode every region outside the activation radius has, `Frozen`, and are exported at
-their own unload and not before.
+tick (D194). The lowest `RegionId` goes. The others stay loaded in the mode every region outside
+the activation radius has, `Frozen`, and are exported at their own unload and not before.
 
 - *Judged anew.* Which regions wait is recorded nowhere: the next tick reads its own anchors,
   targets, held joins and pinned regions and lets the lowest of what they do not keep go. One

@@ -2982,24 +2982,32 @@ D175" names what holds it.
   - *A server's numbers* are `StreamBudget::THIRTY_TWO_ANCHORS`, which a server that admits
     thirty-two players sets as `WorldConfig::stream`'s `budget` after `budgeted`. Each is from
     a figure of the measurement `server-regions` (`docs/results/README.md`), read over
-    `field-500k` on an Apple M1 in the lane that made it, as steering for the record:
+    `field-500k` on an Apple M1 in the lane that made it, as steering for the record. Two
+    paces are read, both in a process that holds the foreground task role. At a server's own,
+    asleep between its ticks, most steps run on an efficiency core at about 1 GHz, and one
+    that runs on a performance core mostly finds it clocked down to about the same. On a busy
+    core, kept turning between the ticks, every step runs on a performance core at 3.0 GHz:
     - `regions` is 144, the whole of a grid of twelve regions a side. Players apart hold all
       of it (`routes.apart.regions_most`), and a grid of that size is refused none of it
-      however they stand. A region resident costs a server 138 KB of host memory, 105 KB
-      `Untagged` and 34 KB `Asset`, and of a step 2.3 µs with the core at 3.0 GHz and 14 µs at
-      1.0, the clock of a server with nothing else to do: 0.3 and 2.0 ms for all of them. It is
-      a grid's number more than a player's: on a wider one thirty-two players apart keep 36
-      each, 1,152, whose share of a step is 2.7 ms at the faster clock and the whole tick at
-      the slower, so a wider world reads it again first.
+      however they stand. A region resident costs a server 142 KB of host memory, 108 KB
+      `Untagged` and 34 KB `Asset`, and of a step 2.2 µs on a busy core and 14 µs at the
+      server's own pace: 0.3 and 2.0 ms for all of them. It is a grid's number more than a
+      player's: on a wider one thirty-two players apart keep up to 36 each, 1,152, whose share
+      of a step is 2.6 ms on a busy core and the whole tick at the server's own pace, so a
+      wider world reads it again first.
     - `region_bytes` keeps one anchor's 8 MiB of `AllocTag::Asset`, and no other tag has a
-      share. The least share under which the measurement is refused nothing is 4.7 MB
-      (`least_share_a_region`), which the first region sets, since the content every region
-      shares comes in with it.
-    - `entering` stays one a step. The step that takes a region in is 1.6 ms at the median at
-      the faster clock and 4.7 at the slower. Thirty-two players who join in one tick have the
-      whole grid after 148 ticks, each their own region first; on the routes no region
-      entered later than 15 ticks after it was asked for, where a player at 16 m a second
-      takes 960 to cross one.
+      share. The share is asked as a load starts, of what is live by the regions resident and
+      one. At no start of the measurement was that over 40 KB (`least_share_a_region`), since
+      content that many regions hold is spread over them. It is most with few regions in and
+      much content alive, which is the first player back after everyone has left: until the
+      content of those who left is freed, more than 8 MiB of it in all refuses that player's
+      first region, once and as a value, and the region loads when it is.
+    - `entering` stays one a step. The step that takes a region in is 1.5 ms at the median on
+      a busy core and 5.5 on the routes at the server's own pace. Thirty-two players who join
+      in one tick have the whole grid after 148 ticks. Each player's own region is asked for
+      first and mostly enters among the first, but not always: 43 regions have been in before
+      the last player's own. On the routes no region entered later than 22 ticks after it was
+      asked for, where a player at 16 m a second takes 960 to cross one.
 
     The store's `Budgets::STREAMED` is not raised with them. Its 96 MiB are 699 KB of cooked
     content for each of 144 regions, and `field-500k`'s are 26. Content whose regions all

@@ -2577,6 +2577,13 @@ impl<'a> Step<'a> {
         let loads: BTreeSet<Key> = state.loads.keys().copied().collect();
         assert_eq!(wanted, loads, "the loads in flight are those the claims and holds want");
         assert_eq!(kept, state.resident, "the resident versions are those they keep");
+        let running = state.loads.values().filter(|load| matches!(load.own, Own::Running));
+        let runs: BTreeSet<(u64, u64)> = running.clone().map(|load| (load.seq, load.run)).collect();
+        let left = state.runs.difference(&runs).count() as u64;
+        let stats = &state.published.stats;
+        assert_eq!(stats.left_running, left, "the tasks that run for no load");
+        let bytes: u64 = running.map(|load| load.size).sum();
+        assert_eq!(stats.in_flight_bytes, bytes, "the window holds the loads that run");
         let found: BTreeMap<Key, (LoadPriority, bool)> = state
             .reach
             .iter()

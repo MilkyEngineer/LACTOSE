@@ -18,7 +18,7 @@ use lactose_input::player_entity;
 use lactose_math::Scalar;
 use lactose_physics_api::Transform;
 use lactose_sim::{RegionAtlas, RegionCell, RegionControl, RegionRequest, SessionEvent, TickInput};
-use lactose_task::Executor;
+use lactose_task::{CoreClass, Executor, current_core_class};
 
 use crate::measured::Mounted;
 use crate::routes::PLAYERS;
@@ -39,13 +39,18 @@ pub struct Step {
     pub entered: usize,
     /// The regions it let go: one, or none (`RegionControl::Anchored`).
     pub left: usize,
+    /// Whether it began and ended on a performance core. False also where the platform does
+    /// not say.
+    pub performance: bool,
     /// How long [`multiplies`] took on the same worker right after it, where it was asked.
     pub clock: Option<Duration>,
 }
 
 /// How long a chain of 100,000 multiplies, each waiting for the one before, takes on this
 /// thread: the core's clock as a time, since nothing here may read its frequency. On an M1 a
-/// multiply takes three cycles, so 100 µs is 3.0 GHz.
+/// multiply takes three cycles, so 100 µs is 3.0 GHz. It says what the core ran at once the
+/// step had ended and not why the step took as long: a step also waits for memory, and may
+/// have begun on another core.
 fn multiplies() -> Duration {
     let start = Instant::now();
     let mut x = black_box(3_u64);
@@ -131,9 +136,11 @@ pub struct Session {
     pub refusals: Vec<StreamRefusal>,
     /// Live bytes by tag when the server was built, as its driver read them.
     pub floor: Live,
-    /// By tag, the most any step left live over the floor, and the most of that by the regions
-    /// resident and one: the least share under which no start at such a moment is refused.
+    /// By tag, the most any step left live over the floor, and the most of every tag together.
     pub over: Live,
+    pub over_all: u64,
+    /// By tag, the most live over the floor as a step began whose poll starts a load, by the
+    /// regions resident and one: the least share under which no start of the run is refused.
     pub share: Live,
 }
 
@@ -177,6 +184,7 @@ impl Session {
             refusals: Vec::new(),
             floor,
             over: [0; AllocTag::COUNT],
+            over_all: 0,
             share: [0; AllocTag::COUNT],
         }
     }
@@ -266,11 +274,21 @@ impl Session {
         if self.pace != Pace::None {
             self.next = (self.next + TICK_PERIOD).max(Instant::now());
         }
+        // The poll of a step starts what the step before it asked for.
+        if self.wants.values().any(|want| want.since == self.steps) {
+            let starts = u64::from(self.server().stream().resident) + 1;
+            let over = self.over_floor();
+            for (share, over) in self.share.iter_mut().zip(over) {
+                *share = (*share).max(over.div_ceil(starts));
+            }
+        }
         self.steps += 1;
         let server = self.server.take().expect("no step is running");
+        let began = current_core_class();
         let start = Instant::now();
         let stepped = server.step(&self.executor, input).await;
         let took = start.elapsed();
+        let performance = [began, current_core_class()] == [Some(CoreClass::Performance); 2];
         // A hundred microseconds beside each step of a paced run leave the tick idle still.
         let clock = (self.pace != Pace::None).then(multiplies);
         let (server, output) = stepped.map_err(Box::new).expect("the step");
@@ -281,8 +299,14 @@ impl Session {
         let entered: Vec<_> = now.difference(&self.loaded).copied().collect();
         let left: Vec<_> = self.loaded.difference(&now).copied().collect();
         assert!(left.len() <= 1, "a tick lets one region go: {left:?}");
-        let loaded = self.loaded.len();
-        let step = Step { took, loaded, entered: entered.len(), left: left.len(), clock };
+        let step = Step {
+            took,
+            loaded: self.loaded.len(),
+            entered: entered.len(),
+            left: left.len(),
+            performance,
+            clock,
+        };
         self.loaded = now;
         self.letting_go = !left.is_empty();
         for region in left {
@@ -320,12 +344,11 @@ impl Session {
         let both = wanted + self.loaded.len();
         self.tally.loaded_or_wanted_most = self.tally.loaded_or_wanted_most.max(both);
 
-        let resident = u64::from(server.stream().resident);
         self.server = Some(server);
         let over = self.over_floor();
-        for (tag, over) in over.into_iter().enumerate() {
-            self.over[tag] = self.over[tag].max(over);
-            self.share[tag] = self.share[tag].max(over.div_ceil(resident + 1));
+        self.over_all = self.over_all.max(over.iter().sum());
+        for (most, over) in self.over.iter_mut().zip(over) {
+            *most = (*most).max(over);
         }
         step
     }
@@ -370,9 +393,14 @@ impl Session {
         steps
     }
 
-    /// [`until`](Self::until) the streaming is at rest.
+    /// [`until`](Self::until) the streaming is at rest. A refusal ends the test by its name:
+    /// what was refused is never at rest.
     pub async fn settle(&mut self, input: TickInput) -> Vec<Step> {
-        self.until(input, Self::at_rest).await
+        let done = |session: &Self| {
+            assert!(session.refusals.is_empty(), "refused: {:?}", session.refusals);
+            session.at_rest()
+        };
+        self.until(input, done).await
     }
 
     /// `count` steps with nothing asked.
