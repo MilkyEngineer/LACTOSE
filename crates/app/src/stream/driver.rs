@@ -210,7 +210,10 @@ pub(super) struct Diff {
     release: Releasing,
 }
 
-/// A release in flight.
+/// A release in flight. A region's are taken back in the order they started, whatever the
+/// order they reach the store in: a load's first hold is released by a task of its own when
+/// its second takes its place, so what the last of a region's releases says, that its try is
+/// over or that it can have lowered the charge, stands only once every one before it is back.
 pub(super) struct Release {
     region: RegionId,
     task: Task<Duration>,
@@ -896,7 +899,8 @@ impl Streamer {
         self.release(region, what, store_refused.is_none(), Some(load.try_id));
     }
 
-    /// Step 3's releases of `region`.
+    /// Step 3's releases of `region`, in the order they started: one that has not ended keeps
+    /// back those after it.
     fn releases_of(&mut self, region: RegionId) {
         let waker = self.waker();
         let mut index = 0;
@@ -906,10 +910,7 @@ impl Streamer {
                 index += 1;
                 continue;
             }
-            let Some(took) = ready(&mut release.task, &waker) else {
-                index += 1;
-                continue;
-            };
+            let Some(took) = ready(&mut release.task, &waker) else { break };
             let release = self.state.releases.remove(index);
             if let Ok(took) = took {
                 let longest = &mut self.state.stats.release_longest;
