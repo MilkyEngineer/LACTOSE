@@ -7,38 +7,93 @@
 //! `lactose-input`'s (`PlayerInput::substitute`, `PlayerInput::after_substitute`); this
 //! module decides when a sample counts as lost and tells the client.
 
+#[cfg(test)]
+mod tests;
+
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use lactose_core::{Result, Tick};
-use lactose_input::PlayerInput;
-use lactose_net_host::packet::{AckField, PacketSequence};
+use lactose_input::{PlayerInput, REDUNDANT_SAMPLES};
+use lactose_net_host::packet::{AckField, PacketSequence, TickHeader};
 use lactose_sim::PlayerSample;
 
-use crate::wire::InputDatagram;
+use crate::wire::{InputDatagram, encode_input};
+
+/// How many datagrams' send instants a sender remembers.
+const REMEMBERED: usize = 64;
+
+/// How far `tick` is after `other`, by wrapping difference: negative when it is before.
+fn difference(tick: Tick, other: Tick) -> i32 {
+    tick.0.wrapping_sub(other.0) as i32
+}
 
 /// The client's sender of input datagrams.
 pub struct InputSender {
-    _private: (),
+    newest: Option<Tick>,
+    /// The samples of `newest` and of the consecutive ticks before it, newest first.
+    samples: VecDeque<PlayerInput>,
+    has_new: bool,
+    next: PacketSequence,
+    /// The last datagrams sent, each at its sequence modulo the length.
+    sent: [Option<Sent>; REMEMBERED],
+    /// The first datagram sent since the client's ticks jumped, until a state datagram
+    /// acknowledges it or a later one.
+    awaited: Option<PacketSequence>,
+}
+
+#[derive(Clone, Copy)]
+struct Sent {
+    sequence: PacketSequence,
+    at: Instant,
 }
 
 impl InputSender {
     /// A sender with no sample, whose first datagram is sequence zero.
     #[must_use]
     pub fn new() -> Self {
-        todo!()
+        Self {
+            newest: None,
+            samples: VecDeque::with_capacity(REDUNDANT_SAMPLES),
+            has_new: false,
+            next: PacketSequence::default(),
+            sent: [None; REMEMBERED],
+            awaited: Some(PacketSequence::default()),
+        }
     }
 
-    /// The client's own sample for `tick`, once a tick, ascending. A tick not after the
-    /// newest pushed is ignored: the first sample of a tick is the one that was
-    /// simulated.
+    /// The client's own sample for `tick`, once a tick, ascending but where a resync moved
+    /// the client's clock. The first sample of a tick is the one that was simulated, so one
+    /// for the newest tick again is ignored. A tick before the newest is a clock that went
+    /// back: the ticks after it are forgotten, and the datagrams begin at `tick` again, with
+    /// the sample first pushed for it if that is held, since the server refused what lay
+    /// further ahead than its queue reaches. A tick further ahead than the next leaves a
+    /// gap, and no datagram carries samples from both sides of one.
     pub fn push(&mut self, tick: Tick, sample: PlayerInput) {
-        todo!()
+        let ahead = self.newest.map(|newest| difference(tick, newest));
+        match ahead {
+            Some(0) => return,
+            Some(1) => self.samples.truncate(REDUNDANT_SAMPLES - 1),
+            Some(ahead) if ahead < 0 => {
+                let undone = (ahead.unsigned_abs() as usize).min(self.samples.len());
+                self.samples.drain(..undone);
+            }
+            _ => self.samples.clear(),
+        }
+        if ahead != Some(1) {
+            self.awaited = Some(self.next);
+        }
+        if ahead.is_none_or(|ahead| ahead > 0) || self.samples.is_empty() {
+            self.samples.push_front(sample);
+        }
+        self.newest = Some(tick);
+        self.has_new = true;
     }
 
     /// Whether a sample was pushed since the last datagram was built.
     #[must_use]
     pub fn has_new(&self) -> bool {
-        todo!()
+        self.has_new
     }
 
     /// Appends one input datagram to `out`, beginning with its kind: the newest samples
@@ -46,13 +101,24 @@ impl InputSender {
     /// `REDUNDANT_SAMPLES` of them, under the next sequence, with `acks` as the
     /// acknowledgement of state datagrams. Records `now` as the instant the sequence was
     /// sent. Returns `None`, appending nothing, while no sample has been pushed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a sample pushed is not valid, as `PlayerInput::validate` has it.
     pub fn datagram(
         &mut self,
         now: Instant,
         acks: Option<AckField>,
         out: &mut Vec<u8>,
     ) -> Option<PacketSequence> {
-        todo!()
+        let sequence = self.next;
+        let header = TickHeader { sequence, tick: self.newest?, ack: acks };
+        let datagram = InputDatagram { header, samples: self.samples.iter().copied().collect() };
+        encode_input(&datagram, out).expect("one to eight samples, each valid");
+        self.next = sequence.next();
+        self.has_new = false;
+        self.sent[usize::from(sequence.0) % REMEMBERED] = Some(Sent { sequence, at: now });
+        Some(sequence)
     }
 
     /// The round trip a state datagram's header measures: `now`, less the instant the
@@ -60,7 +126,22 @@ impl InputSender {
     /// sequence was measured already, was sent too long ago to be remembered (the last
     /// sixty-four are), or was never sent, and if `held` is the saturated 255.
     pub fn round_trip(&mut self, now: Instant, acks: AckField, held: u8) -> Option<Duration> {
-        todo!()
+        let slot = &mut self.sent[usize::from(acks.latest.0) % REMEMBERED];
+        let sent = slot.take_if(|sent| sent.sequence == acks.latest)?;
+        let held = (held != u8::MAX).then(|| Duration::from_millis(u64::from(held)))?;
+        Some(now.saturating_duration_since(sent.at).saturating_sub(held))
+    }
+
+    /// The margin of a state datagram, if it tells of the client's ticks as they run now:
+    /// `None` until one has acknowledged an input datagram sent since they last jumped, and
+    /// of that one. What the server took before a jump says nothing of the clock after it,
+    /// and would have the estimator snap twice for one drift.
+    pub(crate) fn margin(&mut self, acks: Option<AckField>, margin: i8) -> Option<i8> {
+        let Some(awaited) = self.awaited else { return Some(margin) };
+        if acks.is_some_and(|acks| !awaited.after(acks.latest)) {
+            self.awaited = None;
+        }
+        None
     }
 }
 
