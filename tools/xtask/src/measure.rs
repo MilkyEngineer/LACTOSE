@@ -6145,6 +6145,8 @@ mod tests {
             written.iter().map(|file| fs::read_to_string(file).unwrap()).collect::<Vec<_>>()
         };
         let named = |text: &str, whole: &[&str], left: &[&str]| {
+            // What follows a directory that is cut stays as the host writes it.
+            let text = text.replace('\\', "/");
             for expected in whole {
                 assert!(text.contains(expected), "{expected} in\n{text}");
             }
