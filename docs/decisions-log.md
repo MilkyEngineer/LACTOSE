@@ -17615,6 +17615,109 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
     server whose documents take so long that the silence at a cut is heard by the clock's
     estimator; and, for the packer's cost, more clients than one thread serves inside a send
     interval, whose answer is the list of dirty rows that co-located clients share.
+- Addendum (lane `net-input`, 27 December 2026): *both ends of input and the client's clock are
+  built, and six things the facade said of them did not hold.* What is left of `lactose-net` is
+  `receive` and the client's halves, whose pump calls what this lane built
+  (`crates/net/src/client/steering.rs`).
+  - *The clock snaps at four ticks from the target, where the facade had thirty.* The rate moves
+    a clock by three percent, 1.8 ticks a second, and a client that stood still for half a second
+    is some twenty-five late: under thirty it was never moved, and was late for longer than the
+    sixty frames decision 5.4 gives it. A drift is one only once it lasted: eight of the server's
+    ticks for a client that is late, sixteen of the client's own for one that is early. A burst
+    of losses ends sooner. A server that runs the ticks it owes need not, so the sixteen count anew
+    from each margin lower than those before it: at 8 ms for each tick owed, half a second's stand
+    had moved clients that were right, and now none is up to a second's.
+  - *The margins alone snap the clock, and the received time steps by itself.* The facade had the
+    received time step only where the estimate says `snap`. It steps where every transit for
+    sixteen ticks was past the limit, which is a way back that changed or a server that stood
+    still, and neither says anything of the client's clock: with one rule for both, a change of
+    delay cost up to seven snaps, each moved by a lead that the change had made wrong. The lead is
+    measured as the round trip of a datagram and how far its tick is ahead of the received time,
+    in which the way back cancels. A change of delay past the limit costs one snap, two from
+    about twelve ticks up, and a change of the way back none. So whoever samples by the received
+    time is ready for a step at any frame (`client-bin`), and tells one by its size: over
+    `snap_ticks` in one frame, beside the frame's own time.
+  - *A client that is moved lands on the margin aimed at.* The lead's jitter margin rises only by
+    margins within the limit, so a snap landed short of the target of a client that sends few
+    datagrams, by the limit and more, and was followed by the next: without end at twenty a second
+    over nine ticks each way. Every earlier reading began at three. The lead now carries that much
+    from the first. A frame reads the clock before it steps the prediction world, as `app`'s
+    caller does: over 1 to 35 ticks each way a join is then told to snap twice at the most, the
+    last time by 3.8 s. In the other order a snap is taken a frame late, and at 25 or 30 frames a
+    second up to eight are told, three at 40 under jitter, the last by 14.3 s; none goes on.
+  - *A margin from before a jump tells nothing.* A client that has moved its clock hears for a
+    round trip of what the server took before. By those margins the estimator cannot tell a
+    client that is late still from one that has moved, and snaps twice for one drift or not for
+    the next. `ClockSample::margin` is an `Option`, and `InputSender::margin` answers `None` until a
+    state datagram acknowledges an input datagram sent since. The clock begins anew where the
+    snap is given and not where the ticks are seen to jump: a clock moved onto the tick after its
+    newest is no jump, and by the first form it was late for good (517 of 5,400 runs of a delay
+    that steps; 0 now). So a move that cured nothing is told again, and so is a client that never
+    moves, every twenty to thirty ticks.
+  - *`ClientSession::clock` answers the estimate and the received time in one `ClockReading`,* and
+    `ClientSession::received_time` is gone: two calls of one frame could lie either side of an
+    observation. It takes `&mut self`, since the answer that says `snap` changes what follows.
+  - *A server that catches up is given what came in time.* The queue takes eight ticks, and what a
+    server that stood still found in its mailbox past them was dropped, up to 56 inputs for a
+    second. A datagram past the reach waits in the queue, sixty-four at the most, as many as the
+    mailbox holds, until its ticks are within it. A newer datagram that ends before one that waits
+    drops it, so a forged tick holds a place until the next honest datagram.
+  - *A client whose samples all come too late is told so.* The facade reported nothing until a
+    first sample had come in time, which such a client's never do. From the oldest tick of the
+    first datagram received, a tick with no sample is a substitute. A margin is of the newest
+    datagram and not of the highest tick, and a client whose clock is set back sends its ticks
+    again: by the facade's words it sent nothing until it had caught up with itself.
+  - *The input datagrams are counted by the samples, not by a clock.* Each sample earns
+    `packets_per_second` sixtieths of one, which leaves at once, and what a frame of two ticks
+    earned more leaves a tick later. With turns counted in seconds, one of the twenty-five pairs
+    of seeds lost an input outside the stall's window, and by the server's seconds six did: the
+    turns drift against the ticks, and the frame after one that woke late sent nothing.
+  - *The margin aimed at follows the datagrams sent.* `target_margin` is for a tick a datagram; a
+    datagram of n new ticks is given 2(n - 1) more, the wait for it and the wait again if it is
+    lost. At n - 1 more, thirty datagrams a second lost three inputs a minute and twenty lost
+    four and more.
+  - *The estimator works in simulation time.* The client's network half has the replicated scale by
+    tick where it observes the datagrams, so it tells the estimator of each `TimeScale` message
+    and of each full frame's; nothing changes on the wire. A slower server's clients are held
+    further ahead by what its scale saves of the lead, four ticks at the most, since the return to
+    full speed asks that back a flight before they hear of it. Half speed for five seconds was
+    nine snaps, and over three ticks each way no scale from a pause to nine tenths costs a snap or
+    more than one input. Over twelve each way half speed and less cost two snaps and some forty
+    inputs, and one and a half times or twice the speed cost up to two at either.
+  - *The received time* is `now` less the mean transit over the last 64 ticks of datagrams, moved
+    by an observation at most a quarter of a tick, and back by no more than a quarter of the time
+    since the one before as well, since those that waited out a gap arrive together and would
+    turn it back between them.
+  - *What it reads,* over milestone 3's clock script and link for the spike's pair of seeds and link
+    seed n with clock seed n, n from 1 to 24, 1,500 ticks each: outside the stall's window no input
+    is substituted and the clock does not snap; the stall costs one resync, at its last frame, 480,
+    in every run, and its last substitute is at frame 487, seven after its end. The transit
+    `received_time` implies is at the most 0.339 ticks from the mean of the second before, and its
+    answer goes forward by 0.245 ticks at the least from one frame to the next. Where the frame loop
+    alone stands still and the network half is pumped, the same, 488 and 0.221. Past the plan's
+    seeds, over n to 300, one run (209) has one input substituted outside the window, and the worst
+    transit is 0.362. The test promises one at the most, since the link's loss alone can take it.
+  - *The range it holds,* ten simulated minutes over eight seeds of each of 25, 30, 60, 144 and 240
+    frames a second with each of 20, 30 and 60 datagrams a second and with jitter of none, up to 25
+    and up to 50 ms, one datagram in a hundred lost: no snap in any, in either order of a frame; at
+    the most 1.2 inputs a minute from thirty frames up and 1.6 at twenty-five, and 0.3 at sixty of
+    each with up to 25 ms of jitter. Rates of datagrams between these lose up to some five a minute
+    under 50 ms of jitter. The crate's README has the tables, and says which figures a test holds.
+  - *What it does not hold.* A delay that grows by three or four ticks is inside the limit and paced
+    out at 1.8 ticks a second, which costs up to a second and a half of inputs, more than a snap; so
+    can a client's hitch of a tenth of a second, up to 98 inputs. A server that stands longer than
+    sixty-four datagrams last loses the ticks past them. A server that cannot hold its rate has
+    every client snap for as long as it lasts, some 15 times a minute at 95 percent, 41 to 46 at 90
+    and about 100 at 75, and none at 98: no input goes, but each is a resync of the prediction
+    world, on clients of a server that is short of time (milestone 5's overload ladder). A Mac or a
+    Linux client that slept, whose `Instant` leaves the sleep out, costs two snaps. A round trip
+    from about 1.4 s up makes the rate swing, and a fifth to a third of the inputs are lost for as
+    long as it lasts (to 1.3 s it settles). Twenty frames a second whose frames wake late is outside
+    the range: the pacer's four steps a frame drop ticks there, and no margin gives them back.
+  - What would change it: a link whose jitter nears the eight ticks a queue reaches ahead (at 100
+    ms it loses 66 to 111 inputs a minute), a rise of three or four ticks measured in play, for
+    which the limit would be three, or a supported rate of twenty frames, for which
+    `CATCH_UP_CAP` would be the thing to move.
 
 **D201. The session's surface in `lactose-sim` and `lactose-app`: a journal of whole segments chained by their checksums, with a header a replay builds from, readiness as a field of the frame, a server with clients whose seats are named by a key, a client with two worlds, one table of what it does with a region's content and a model of that table as a test, a hold on an exact table in `lactose-asset-api`, a boundary build ID read from the tree, and the policy's table for a session.** A facade: the signatures are final, the bodies are `todo!()` and reached by no path that stood, and no recorded stream moves. The contract is `crates/sim/README.md`, "Readiness" and "Journal replay", `crates/app/README.md`, "The session", and `crates/asset-api/README.md`, "Residency", *A hold on a table*; `crates/sim/tests/session.rs` and `crates/app/tests/session.rs` are what each lane writes against it, and `crates/app/tests/content.rs` is the model of a region's content, which runs. Lanes `journal`, `hold`, `table-hold`, `server-net` and `client-worlds` build it.
 

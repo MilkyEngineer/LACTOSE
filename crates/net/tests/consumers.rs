@@ -18,7 +18,9 @@ use lactose_ecs::RegionId;
 use lactose_input::PlayerInput;
 use lactose_net::Ended;
 use lactose_net::channel::{ChannelReceiver, ChannelSender, Direction};
-use lactose_net::client::{ClientConfig, ClientEvent, ClientNetwork, ClientSession, client};
+use lactose_net::client::{
+    ClientConfig, ClientEvent, ClientNetwork, ClientSession, ClockReading, client,
+};
 use lactose_net::clock::{ClockConfig, ClockEstimator, ClockSample};
 use lactose_net::input::{InputQueue, InputSender};
 use lactose_net::pack::{
@@ -40,6 +42,7 @@ use lactose_net::wire::{
 };
 use lactose_net_api::{RegionRelevance, StagedFrame, StagingFrame};
 use lactose_net_host::interest::{RelevancePolicy, SendBudget};
+use lactose_net_host::interpolation::PresentationTime;
 use lactose_net_host::message::{
     ClientReady, EndReason, JoinAccepted, ResyncReason, ResyncRequest,
 };
@@ -308,9 +311,10 @@ fn net_input_estimates(
     let mut estimator = ClockEstimator::new(ClockConfig::default());
     if let Ok(FromServer::State(state)) = schema.parse_from_server(datagram) {
         let round_trip = state.header.ack.and_then(|acks| sender.round_trip(now, acks, state.held));
-        let sample = ClockSample { tick: state.header.tick, round_trip, margin: state.margin };
-        estimator.observe(now, sample);
+        let margin = sender.margin(state.header.ack, state.margin);
+        estimator.observe(now, ClockSample { tick: state.header.tick, round_trip, margin });
     }
+    let _received: Option<PresentationTime> = estimator.received_time(now);
     estimator.estimate(now)
 }
 
@@ -502,7 +506,9 @@ fn client_worlds_frame(
         session.resync(request);
     }
     session.input(tick, sample);
-    let _estimate: Option<ClockEstimate> = session.clock(now);
+    let clock: Option<ClockReading> = session.clock(now);
+    let _paced: Option<ClockEstimate> = clock.map(|clock| clock.estimate);
+    let _sampled: Option<PresentationTime> = clock.map(|clock| clock.received);
     // Closed is not "nothing left to read": the reason may still wait, and a client
     // reads it before it dials again.
     if ended.is_none() && session.closed() {

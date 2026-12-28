@@ -3,6 +3,7 @@
 //!
 //! Under Miri nothing is answered that would be compressed: zstd is a C library.
 
+mod inputs;
 mod threads;
 
 use std::cell::RefCell;
@@ -206,10 +207,15 @@ impl Bot {
     }
 
     fn sample(&mut self, tick: u32) {
+        self.input(tick, vec![PlayerInput::IDLE]);
+    }
+
+    /// Sends the samples of the ticks down from `tick`.
+    fn input(&mut self, tick: u32, samples: Vec<PlayerInput>) {
         let header = TickHeader { sequence: self.input, tick: Tick(tick), ack: self.acks };
         self.input = self.input.next();
         let mut bytes = Vec::new();
-        let datagram = InputDatagram { header, samples: vec![PlayerInput::IDLE] };
+        let datagram = InputDatagram { header, samples };
         encode_input(&datagram, &mut bytes).expect("an input datagram");
         self.send(&bytes);
     }
@@ -407,11 +413,9 @@ fn a_ready_behind_the_end_of_its_connection_is_not_reported() {
     let gone = ended(connection, Ended::Transport(DisconnectReason::Remote));
     assert_eq!(end.poll(), [gone]);
     end.packer.give(end.now);
-    let waits = end
-        .session
-        .shared
-        .to_session
-        .count(|event| matches!(event, ServerEvent::Ready { .. } | ServerEvent::Resync { .. }));
+    let waits = end.session.shared.to_session.count(|entry| {
+        matches!(entry, ToSession::Event(ServerEvent::Ready { .. } | ServerEvent::Resync { .. }))
+    });
     assert_eq!(waits, 3, "they lie behind the end");
     assert_eq!(end.poll(), []);
     end.packer.run(end.now);
@@ -433,11 +437,9 @@ fn a_cut_and_a_resync_behind_the_end_of_their_connection_are_not_reported() {
     let gone = ended(connection, Ended::Transport(DisconnectReason::Remote));
     assert_eq!(end.poll(), [gone]);
     end.packer.give(end.now);
-    let waits = end
-        .session
-        .shared
-        .to_session
-        .count(|event| matches!(event, ServerEvent::Cut(_) | ServerEvent::Resync { .. }));
+    let waits = end.session.shared.to_session.count(|entry| {
+        matches!(entry, ToSession::Event(ServerEvent::Cut(_) | ServerEvent::Resync { .. }))
+    });
     assert_eq!(waits, 2, "they lie behind the end");
     assert_eq!(end.poll(), []);
 }
