@@ -586,8 +586,10 @@ fn same<T: Component + PartialEq + std::fmt::Debug>(a: &World, b: &World, key: S
 /// ground can rise under one step. `Velocity`, which the solver takes from two ticks' roots,
 /// is behind for one tick more, and from the third the worlds hash equal.
 ///
-/// Two saves of one run. On the second's tick a walker takes the last step of its cycle, so
-/// its row is saved with that step's `Velocity` and it stands from the first tick on.
+/// Two saves of one run, once the player has left and every region but the pinned one after
+/// it: a resumed world has none that waits to leave, and the one saved from would. On the
+/// second's tick a walker takes the last step of its cycle, so its row is saved with that
+/// step's `Velocity` and it stands from the first tick on.
 #[test]
 fn a_resumed_walk_goes_on_as_the_one_it_was_saved_from() {
     let executor = start_executor(Workers::default()).unwrap();
@@ -595,11 +597,13 @@ fn a_resumed_walk_goes_on_as_the_one_it_was_saved_from() {
     let layout = LayoutConfig::default();
     let mut original = server(&executor, layout, &content);
     let mut input = join(PLAYER);
-    for _ in 0..60 {
+    for tick in 1..=61 {
+        if tick == 45 {
+            input.sessions.insert(PLAYER, SessionEvent::Leave);
+        }
         original = step(&executor, original, std::mem::take(&mut input));
     }
-    input.sessions.insert(PLAYER, SessionEvent::Leave);
-    original = step(&executor, original, input);
+    assert!(original.simulation().world().regions().eq([region()]), "the others have left");
     let bound = Bound::of(&content.tile);
     let mut stopped = 0;
     for save in [61, 66] {

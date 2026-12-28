@@ -222,7 +222,7 @@ impl StreamBudget {
     /// What a binary gives a world one anchor streams (D194). 64 regions, over the 61 one
     /// anchor has resident at a jump under `RegionPolicy`'s default, so it is refused none
     /// unless it crosses a border or jumps again while a jump is under way: a region refused
-    /// then loads once the diffs of those that left have ended. 8 MiB of `AllocTag::Asset` a
+    /// then loads as those the anchor left behind leave, one a tick. 8 MiB of `AllocTag::Asset` a
     /// region, a brake on a start and no bound on what a started load takes, and no other
     /// tag, since no other follows the regions. One region a step.
     pub const ONE_ANCHOR: Self = {

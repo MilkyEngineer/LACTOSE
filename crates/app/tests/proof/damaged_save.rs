@@ -438,7 +438,8 @@ fn a_section_the_world_refuses_is_reported_and_carried_too() {
         assert!(loaded(&server).contains(&DAMAGED.0) && kept(&server).contains(&BESIDE.0));
         let leave = session(1, SessionEvent::Leave);
         let refused;
-        (server, refused) = world_refused(&executor, server, leave, 4);
+        // Eight regions of the ring are in, and leave one a step.
+        (server, refused) = world_refused(&executor, server, leave, 8);
         assert_eq!((refused, sections(&log)), (vec![], visit), "leaving says nothing");
         assert_eq!(loaded(&server), [PINNED].into());
     }

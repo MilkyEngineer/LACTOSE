@@ -140,7 +140,7 @@ fn a_streaming_target_loads_its_region_frozen_ahead_of_any_anchor() {
 
     // The second phase: the game sees the region loaded and stops wanting it by target.
     simulation.world_mut().remove::<StreamingTarget>(marker).unwrap();
-    for _ in 0..2 {
+    for _ in 0..ring(far, 1).len() {
         simulation = drive(&executor, &mut driver, simulation, TickInput::default());
     }
     assert_eq!(loaded(&simulation).len(), 1, "with no target and no anchor the ring unloads");

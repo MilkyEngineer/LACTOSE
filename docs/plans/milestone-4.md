@@ -167,7 +167,7 @@ condition that the owner's ruling on the M1's gate has since failed.
 | 317 | What outlives a region under no budget (D194) | `server-regions` | Read on a ten-minute server with thirty-two anchors: nothing grows with the ticks. The records are bounded by the layout's regions and by 84 bytes for each join there has been, so the row stays open for `net-scene`, whose applier decides what of a player stays after a leave |
 | 318 | The host budget against what is no region's (D194) | `server-regions` | The server's share, 8 MiB of `Asset`, one anchor's |
 | 319 | The regions budget for more than one anchor (D194) | `server-regions` | The server's two numbers: 144 regions, the whole of `field-500k`'s grid, and one a step |
-| 321 | The step in which regions leave, and a step on a device (D194) | `server-regions` | The bound on the regions a tick lets go, or the figure that shows none is needed (decision 5.10) |
+| 321 | The step in which regions leave, and a step on a device (D194) | `server-regions`, `region-release` | Closed for a server: a tick lets go of one region at most (decision 5.10, D194). A step on a device stays with the row |
 
 Row 100, `lactose-predict` is implemented, is Done, and its text leaves milestone 4 one choice:
 whether the correction that follows a join or a resync is accepted, or the client re-simulates
@@ -1652,15 +1652,20 @@ So the bound stays in the lane's scope and the lane is briefed at nine runs, as 
 counts it. That figure is one region's, on a headless world with one anchor. The figure that
 decides, six regions of `field-500k` on a server, is still the lane's own.
 
-The lane read it on 27 December 2026 (row 321), before lane `region-walk`. At the server's own
-pace six regions take 14.6 ms at the median in a world of 36 regions and 20.9 in one of 120, and
-the foreground task role of decision 5.1 does not change that: 9 of those 60 steps kept to a
-performance core, and that core was clocked down. On a performance core kept busy they take 3.2
-and 5.4 ms. The worst tick's count is not six: it is 7 on the routes, which is the seed's and the
-lowest of 200, others reaching 17; 25 as a lone player leaves; and 144 as all leave at once.
+The lanes read it on 28 December 2026 (row 321), after lane `region-walk`. At the server's own
+pace six regions take 10.9 ms at the median in a world of 36 regions and 12.4 in one of 120: the
+foreground task role of decision 5.1 did not keep those steps on a performance core at its full
+clock. On one kept busy they take 2.2 and 2.7 ms. The worst tick's count is not six: it is 7 on
+the routes, which is the seed's and the lowest of 200, others reaching 17; 25 as a lone player
+leaves; and 144 as all leave at once, and those last two pass 4 ms on a busy core too.
 
-What would change it: the lane's figure at or under 4 ms, which closes row 321 with no bound
-and saves the third round.
+So the bound is built, by lane `region-release`, which merged alone. It bounds the count and
+promises no time. The worst tick's count is one, and the grid's 144 regions leave in 144 ticks. At
+the server's own pace the step that lets one go takes 3.8 ms at the median in the world of 36 and
+6.0 in the one of 120, which is over 4 ms still; on a busy core 1.0 and 1.9. Most of the larger is
+the driver's look at every loaded region's hold after an unload, and not the unload (row 321).
+
+What would change it: a region of a server's content whose own unload passes a tick.
 
 ### 5.11 What is cut, and what is re-gated
 

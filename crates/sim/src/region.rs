@@ -161,9 +161,10 @@ pub struct RegionPolicy {
     #[field(id = 2)]
     pub streaming_radius: u32,
     /// A loaded region stays loaded while within this many regions of an anchor; outside
-    /// it, it is exported and unloaded, and a request for it is cancelled. The gap to the
-    /// streaming radius is the hysteresis that keeps an anchor jittering on a border from
-    /// loading and unloading the ring every tick.
+    /// it, it is exported and unloaded, at most one region a tick and the lowest
+    /// [`RegionId`] first, and a request for it is cancelled. The gap to the streaming radius
+    /// is the hysteresis that keeps an anchor jittering on a border from loading and
+    /// unloading the ring every tick.
     #[field(id = 3)]
     pub release_radius: u32,
 }
@@ -196,8 +197,9 @@ pub struct StreamingAnchor {
 pub enum RegionControl {
     /// The server's policy (architecture section 9.7): at every input sync point, last
     /// among `sim`'s systems, the lifecycle reads the anchors and [`RegionPolicy`],
-    /// requests loads within the streaming radius, cancels requests and unloads outside the
-    /// release radius, and sets every loaded region `Simulated` or `Frozen`. `pinned`
+    /// requests loads within the streaming radius, cancels requests outside the release
+    /// radius and unloads at most one region there, the lowest [`RegionId`], and sets every
+    /// loaded region `Simulated` or `Frozen`. `pinned`
     /// regions are always wanted and never released: requested at the first sync point,
     /// `Simulated` once loaded with a table, whatever the anchors; world-global persistent
     /// state is a region resource of a pinned region. A bundle for a region that is
@@ -706,9 +708,15 @@ impl RegionLifecycle {
         );
         let mut urgencies = BTreeMap::new();
 
-        let loaded: Vec<RegionId> = world.regions().collect();
-        for &region in loaded.iter().filter(|region| !kept.contains(region)) {
-            self.unload(world, region);
+        // One region a tick, the lowest of those nothing keeps. The others stay loaded, and
+        // the next tick judges them anew from its own anchors. A region whose export fails
+        // stays, and must not keep in those above it.
+        let loose: Vec<RegionId> =
+            world.regions().filter(|region| !kept.contains(region)).collect();
+        for region in loose {
+            if self.unload(world, region) {
+                break;
+            }
         }
         let loaded: BTreeSet<RegionId> = world.regions().collect();
         let cancelled: Vec<RegionId> =
@@ -786,22 +794,24 @@ impl RegionLifecycle {
         sources
     }
 
-    /// Unloads `region`: on a `Server` world it is exported first and released after.
-    fn unload(&mut self, world: &mut World, region: RegionId) {
+    /// Unloads `region`: on a `Server` world it is exported first and released after. `false`
+    /// if it could not be exported, and is loaded still.
+    fn unload(&mut self, world: &mut World, region: RegionId) -> bool {
         let server = world.kind() == WorldKind::Server;
         if server {
             match world.export_region(region) {
                 Ok(rows) => self.exports.push(RegionExport { region, rows }),
                 Err(error) => {
-                    // Every server row is bound at apply, so this is a broken invariant;
-                    // the region stays loaded rather than losing its state.
+                    // A server binds what a command spawns, so this is a row spawned
+                    // directly under a predicted key that nothing has bound. The region
+                    // stays loaded rather than losing its state.
                     tracing::error!(
                         target: "curd",
                         region = region.0,
                         %error,
                         "region export failed: the region stays loaded"
                     );
-                    return;
+                    return false;
                 }
             }
         }
@@ -809,6 +819,7 @@ impl RegionLifecycle {
         if server {
             self.requests.push(RegionRequest::Release { region });
         }
+        true
     }
 }
 

@@ -454,6 +454,46 @@ fn replay_with(
     (hashes, seen)
 }
 
+/// A checkpoint taken while regions wait to leave: the replay lets the same ones go at the
+/// same ticks, by what the checkpoint's world holds and nothing beside it.
+#[test]
+fn a_checkpoint_taken_while_regions_wait_to_leave_replays_the_same_unloads() {
+    const AT: u32 = 80;
+    let executor = executor();
+    let mut simulation = acknowledging().regions(anchored(true)).build().unwrap();
+    let mut driver = Driver::default();
+    let marker = StableKey::Net(net(0x7000_0001));
+    let corner = region_at(0, 4);
+    for tick in 1..=AT {
+        if tick == 60 {
+            let target = StreamingTarget::new(corner, 3);
+            simulation.world_mut().spawn(marker, PINNED, (Marker, target)).unwrap();
+        }
+        if tick == AT {
+            simulation.world_mut().remove::<StreamingTarget>(marker).unwrap();
+        }
+        simulation = step(&executor, simulation, program_frame(tick, &mut driver));
+        driver.observe(&mut simulation);
+    }
+    // The corner's ring of four has lost its first, and no player's own reaches it.
+    let ring: Vec<RegionId> = atlas().within(cell_of(corner), 1).collect();
+    let there = loaded(&simulation);
+    let waiting: Vec<RegionId> =
+        ring.iter().copied().filter(|region| there.contains_key(region)).collect();
+    assert_eq!(waiting, ring[1..], "{there:?}");
+
+    let (mut simulation, checkpoint) = save_of(&executor, simulation);
+    let journal = journal_at(&mut simulation, checkpoint, BTreeMap::new());
+    let (journal, recorded, original) =
+        record_after(&executor, simulation, &mut driver, journal, 10);
+    for (seen, region) in original.iter().zip(&waiting) {
+        assert!(seen.contains(&format!("exports [{region:?}]")), "{seen}");
+    }
+    let game = acknowledging();
+    let (hashes, replayed) = replay_with(&executor, &through_its_bytes(&journal), game);
+    assert_eq!((hashes, replayed), (recorded, original));
+}
+
 #[test]
 fn a_journal_from_a_mid_run_checkpoint_replays_with_its_session_state() {
     let executor = executor();

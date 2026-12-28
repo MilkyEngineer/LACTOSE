@@ -1068,8 +1068,10 @@ interaction keep it possible later. No system may hold a direct reference across
   co-located players share. Because chunks belong to archetypes, scattered players add rows,
   not mostly-empty chunks. A deployment may pin regions, which are always simulated whatever
   the players' positions; world-global persistent state lives in their resources. A loaded
-  region is released only outside a release radius of at least the streaming radius (D118). A
-  larger one is the hysteresis that keeps a player on a border from thrashing the ring. A
+  region is released only outside a release radius of at least the streaming radius (D118), and
+  a tick releases at most one, the lowest `RegionId` of those nothing keeps, judged anew each
+  tick; the others stay loaded and `Frozen` (D194). That bounds a count and promises no time. A
+  larger radius is the hysteresis that keeps a player on a border from thrashing the ring. A
   deployment that sets the two equal has none, and a row's region must then not follow a
   position that rests on a border (D199).
 - **Overload ladder**, climbed when the tick exceeds budget and descended with hysteresis:

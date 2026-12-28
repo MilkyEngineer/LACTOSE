@@ -15931,6 +15931,41 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   - Rules out: a budget raised with the players; the store's 96 MiB raised with the regions.
   - What would change it: a layout wider than twelve regions a side, or content over 699 KB of
     cooked bytes a region.
+- Addendum (lane `region-release`, 28 December 2026): *under `Anchored` a tick lets go of at most
+  one region.* It is the lowest `RegionId` of the loaded regions nothing keeps, from the world's
+  state alone. `Directed` is as it was.
+  - *Why.* Six regions of `field-500k` in one step take a server 10.9 ms at the median, and 12.4
+    in a world of 120, against the 4 ms decision 5.10 of the milestone 4 plan allows. That is
+    after lane `region-walk`; before it they took 14.6 and 20.9.
+  - *It bounds a count and promises no time.* At a server's own pace, on the slow clock, the step
+    that lets one region go is 3.8 ms at the median in a world of 36 and 6.0 in one of 120. On a
+    busy core it is 1.0 and 1.9.
+  - *Most of the larger world's step is not the region's.* An unload moves the store's generation,
+    and the driver's next poll asks `pinned` for every region loaded: 3.9 of 6.5 ms where the
+    parts were timed, beside 1.1 for the export and the unload. So a border's six regions cost
+    more in all in six steps than in one, and less in any one tick. The looks are D173's and
+    D175's (verification, the row on `pinned`'s cost), and this lane leaves them as they are.
+  - *Nothing records which regions wait.* Each tick judges the loaded regions anew, so a region
+    wanted again before its turn stays with no load and no export, and a journal's replay from a
+    checkpoint lets the same ones go at the same ticks. A world started from a save loads only what
+    its own anchors want, so it hashes apart from the world that went on for as long as that one
+    has regions waiting, as it already did over any the release radius alone kept.
+  - *What it costs.* A region stays for a tick for each lower one that waits: 12 at the most on ten
+    minutes of routes, 144 as everyone leaves. A driver's budget counts it until it has gone, so a
+    second jump begun as the first ends has 22 of its 25 regions refused, once each, and they load
+    as the first jump's leave. A client whose relevance is wider may be sent a waiting region's
+    document and then its `Irrelevant`.
+  - *What of the addendum above holds no longer.* It says a sleeping server's steps run at about
+    1 GHz with the foreground role as without it. Of five runs of this lane's in that role, one had
+    them on a performance core at 3.0 GHz to its end and one until its routes had begun. So a figure
+    at the own pace is compared with another only where their `clock_us` agree. Its two numbers and
+    the wider world's 1,152 regions stand: a resident region is 14 microseconds of a step still.
+  - *What of the entry's body holds no longer.* Under *The driver's* its 61 after a jump are 36 let
+    go with their diffs running and 25 asked for: the 36 now leave one a tick, so most are loaded
+    still, with the same 61 in all. A second jump that it says may be refused is, as above.
+  - Rules out: a queue of what waits, which would be state a snapshot, a save and a checkpoint would
+    each have to hold; a bound by rows or by time, the second being no function of the state.
+  - What would change it: a region whose own unload passes a tick, which no count of regions bounds.
 
 **D195. A Metal device whose last drop leaks lets its surface go first: the layer out of its view, then its count of the layer and the window's, on the main thread, with everything a command buffer can reach still leaked; lane `metal-loss` builds it before milestone 3's record, with the unwinding test's own panic; a `VkDevice` lost under MoltenVK and `lactose-rhi-vulkan`'s `wait_timeline` after a loss are not in it** (§12.1, §19, §20, `lactose-rhi-metal`, `lactose-platform`, `lactose-rhi-api`, `lactose-rhi-vulkan`)
 - Why: the owner ruled on 14 December 2026 that a later backend lane mends the window a leaking

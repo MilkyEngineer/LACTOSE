@@ -21,6 +21,7 @@ use lactose_sim::{RegionAtlas, RegionCell, RegionControl, RegionRequest, Session
 use lactose_task::{CoreClass, Executor, current_core_class};
 
 use crate::measured::Mounted;
+use crate::routes::PLAYERS;
 
 /// The longest a wait for the streaming may last before the test fails.
 const LIMIT: Duration = Duration::from_secs(60);
@@ -36,7 +37,7 @@ pub struct Step {
     pub loaded: usize,
     /// The regions it took in.
     pub entered: usize,
-    /// The regions it let go.
+    /// The regions it let go: one, or none (`RegionControl::Anchored`).
     pub left: usize,
     /// Whether it began and ended on a performance core. False also where the platform does
     /// not say.
@@ -87,6 +88,11 @@ pub struct Tally {
     pub wanted_most: usize,
     /// The most regions loaded, or asked for and not yet in, after any step.
     pub loaded_or_wanted_most: usize,
+    /// For each region let go, the steps between the first that found nothing to keep it and
+    /// the one that let it go.
+    pub leaving: Vec<u32>,
+    /// The most regions loaded with nothing to keep them, after any step.
+    pub leaving_most: usize,
 }
 
 impl Tally {
@@ -113,6 +119,7 @@ pub struct Session {
     executor: Executor,
     store: Arc<Store>,
     pub atlas: RegionAtlas,
+    release_radius: u32,
     /// `None` only while a step has it.
     server: Option<Server>,
     probe: HostProbe,
@@ -121,6 +128,10 @@ pub struct Session {
     pub steps: u32,
     loaded: BTreeSet<RegionId>,
     wants: BTreeMap<RegionId, Want>,
+    /// The regions loaded with nothing to keep them, each with the first step that found it so.
+    loose: BTreeMap<RegionId, u32>,
+    /// Whether the last step let a region go.
+    letting_go: bool,
     pub tally: Tally,
     pub refusals: Vec<StreamRefusal>,
     /// Live bytes by tag when the server was built, as its driver read them.
@@ -151,6 +162,7 @@ impl Session {
         let regions = RegionControl::Anchored { atlas: atlas.clone(), pinned: BTreeSet::new() };
         let mut config = WorldConfig { regions, ..WorldConfig::headless() }.budgeted(Some(probe));
         config.stream.budget = budget;
+        let release_radius = config.policy.release_radius;
         let floor = live(probe);
         let cooked = mounted.cooked.clone();
         let server = build_server(executor, &crate::GAME, config, Start::Fresh, cooked).unwrap();
@@ -158,6 +170,7 @@ impl Session {
             executor: executor.clone(),
             store: Arc::clone(&mounted.store),
             atlas,
+            release_radius,
             server: Some(server),
             probe,
             pace,
@@ -165,6 +178,8 @@ impl Session {
             steps: 0,
             loaded: BTreeSet::new(),
             wants: BTreeMap::new(),
+            loose: BTreeMap::new(),
+            letting_go: false,
             tally: Tally::default(),
             refusals: Vec::new(),
             floor,
@@ -282,16 +297,28 @@ impl Session {
 
         let now: BTreeSet<_> = server.simulation().world().regions().collect();
         let entered: Vec<_> = now.difference(&self.loaded).copied().collect();
-        let left = self.loaded.difference(&now).count();
+        let left: Vec<_> = self.loaded.difference(&now).copied().collect();
+        assert!(left.len() <= 1, "a tick lets one region go: {left:?}");
         let step = Step {
             took,
             loaded: self.loaded.len(),
             entered: entered.len(),
-            left,
+            left: left.len(),
             performance,
             clock,
         };
         self.loaded = now;
+        self.letting_go = !left.is_empty();
+        for region in left {
+            let since = self.loose.remove(&region).unwrap_or(self.steps);
+            self.tally.leaving.push(self.steps - since);
+        }
+        let kept = self.kept_by_players(server.simulation().world());
+        self.loose.retain(|region, _| !kept.contains(region));
+        for &region in self.loaded.difference(&kept) {
+            self.loose.entry(region).or_insert(self.steps);
+        }
+        self.tally.leaving_most = self.tally.leaving_most.max(self.loose.len());
         for region in entered {
             let want = self.wants.remove(&region).expect("a region that was asked for");
             self.tally.waits.push(self.steps - want.since);
@@ -326,11 +353,25 @@ impl Session {
         step
     }
 
-    /// Whether nothing is asked for, loading, waiting to enter or being diffed, and no task
-    /// of the store's is under way.
+    /// The regions that the players in `world` keep loaded. A held join keeps some too, which
+    /// are not among them.
+    fn kept_by_players(&self, world: &World) -> BTreeSet<RegionId> {
+        let row = |player| player_entity(world, PlayerId(player));
+        let regions: BTreeSet<_> =
+            (0..PLAYERS).filter_map(row).filter_map(|row| world.region_of(row)).collect();
+        let cell = |region| self.atlas.cell(region).expect("a region of the atlas");
+        regions
+            .into_iter()
+            .flat_map(|region| self.atlas.within(cell(region), self.release_radius))
+            .collect()
+    }
+
+    /// Whether nothing is asked for, loading, waiting to enter, waiting to leave or being
+    /// diffed, and no task of the store's is under way.
     fn at_rest(&self) -> bool {
         let (stream, store) = (self.server().stream(), self.store.stats());
         self.wants.is_empty()
+            && !self.letting_go
             && stream.resident as usize == self.loaded.len()
             && store.in_flight_bytes == 0
             && store.left_running == 0
