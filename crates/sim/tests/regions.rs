@@ -9,7 +9,7 @@ use crate::common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use common::*;
-use lactose_core::{ErrorKind, PlayerId};
+use lactose_core::{ErrorKind, NetId, PlayerId, PredictionKey, StableKey, Tick};
 use lactose_ecs::{Executor, RegionId, RegionMode, WorldKind};
 use lactose_sim::{RegionExport, RegionPolicy, RegionRequest, SessionEvent, Simulation, TickInput};
 
@@ -349,6 +349,98 @@ fn a_tick_lets_go_the_lowest_region_nothing_keeps_and_the_rest_are_judged_anew()
     wanted.insert(kept);
     assert!(loaded(&simulation).keys().eq(wanted.iter().chain([&PINNED])));
     assert!(!driver.stored.contains_key(&kept), "it never left");
+}
+
+/// A world with `players` in it, each of whom keeps the regions beside its own and no more,
+/// and the regions they keep, all loaded.
+fn settled(
+    executor: &Executor,
+    driver: &mut Driver,
+    players: &[(u32, RegionId)],
+) -> (Simulation, Vec<RegionId>) {
+    let policy = RegionPolicy { activation_radius: 0, streaming_radius: 1, release_radius: 1 };
+    let game = game(WorldKind::Server).regions(anchored(true)).policy(policy);
+    let mut simulation = game.build().unwrap();
+    for &(player, region) in players {
+        simulation = drive(executor, driver, simulation, join(player, region));
+    }
+    simulation = drive(executor, driver, simulation, TickInput::default());
+    let wanted: BTreeSet<RegionId> =
+        players.iter().flat_map(|&(_, region)| ring(region, 1)).collect();
+    assert!(loaded(&simulation).keys().eq(wanted.iter().chain([&PINNED])));
+    (simulation, wanted.into_iter().collect())
+}
+
+/// The regions a step of `frame` let go, which are those it exported.
+fn let_go(
+    executor: &Executor,
+    simulation: &mut Option<Simulation>,
+    frame: TickInput,
+) -> Vec<RegionId> {
+    let mut stepped = step(executor, simulation.take().unwrap(), frame);
+    let exports = stepped.lifecycle_mut().take_exports();
+    *simulation = Some(stepped);
+    exports.iter().map(|export| export.region).collect()
+}
+
+fn leave(player: u32) -> TickInput {
+    let mut frame = TickInput::default();
+    frame.sessions.insert(PlayerId(player), SessionEvent::Leave);
+    frame
+}
+
+/// A region has no place in a line: one let loose after others goes before them if it is
+/// lower, and they go on after it.
+#[test]
+fn a_region_let_loose_later_goes_before_the_higher_ones_that_wait() {
+    let executor = executor();
+    let mut driver = Driver::default();
+    let players = [(1, region_at(3, 3)), (2, region_at(0, 0))];
+    let (simulation, _) = settled(&executor, &mut driver, &players);
+    let [high, low] = players.map(|(_, region)| Vec::from_iter(ring(region, 1)));
+    assert!(low.iter().max() < high.iter().min());
+
+    let mut simulation = Some(simulation);
+    let mut went = let_go(&executor, &mut simulation, leave(1));
+    went.extend(let_go(&executor, &mut simulation, TickInput::default()));
+    assert_eq!(went, high[..2]);
+    went = let_go(&executor, &mut simulation, leave(2));
+    for _ in 1..low.len() + high.len() - 2 {
+        went.extend(let_go(&executor, &mut simulation, TickInput::default()));
+    }
+    assert!(went.iter().eq(low.iter().chain(&high[2..])), "{went:?}");
+}
+
+/// A region that cannot be exported stays loaded with its rows, and those above it go as if it
+/// were not there, one a tick from the first. It goes once it can be exported.
+#[test]
+fn a_region_that_cannot_be_exported_stays_and_holds_back_none_above_it() {
+    let executor = executor();
+    let mut driver = Driver::default();
+    let (mut simulation, ring) = settled(&executor, &mut driver, &[(1, region_at(1, 1))]);
+    // A row under a predicted key that names no `NetId`, in the lowest and in one between.
+    let stuck = [(ring[0], 1), (ring[4], 2)].map(|(region, ordinal)| {
+        (region, PredictionKey { player: PlayerId(7), input_tick: Tick(1), ordinal })
+    });
+    for (region, key) in stuck {
+        let key = StableKey::Predicted(key);
+        simulation.world_mut().spawn(key, region, (Marker,)).unwrap();
+    }
+
+    let mut simulation = Some(simulation);
+    let mut frame = leave(1);
+    for &region in ring.iter().filter(|&&region| stuck.iter().all(|&(it, _)| it != region)) {
+        assert_eq!(let_go(&executor, &mut simulation, std::mem::take(&mut frame)), [region]);
+    }
+    let [(lowest, key), (between, _)] = stuck;
+    assert_eq!(let_go(&executor, &mut simulation, TickInput::default()), []);
+    assert!(loaded(simulation.as_ref().unwrap()).keys().eq(&[lowest, between, PINNED]));
+
+    let world = simulation.as_mut().unwrap().world_mut();
+    assert_eq!(world.region_of(StableKey::Predicted(key)), Some(lowest));
+    world.bind(key, NetId::from_bits(0x7000_0001).unwrap()).unwrap();
+    assert_eq!(let_go(&executor, &mut simulation, TickInput::default()), [lowest]);
+    assert_eq!(let_go(&executor, &mut simulation, TickInput::default()), []);
 }
 
 #[test]

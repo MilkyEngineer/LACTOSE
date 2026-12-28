@@ -802,8 +802,9 @@ impl RegionLifecycle {
             match world.export_region(region) {
                 Ok(rows) => self.exports.push(RegionExport { region, rows }),
                 Err(error) => {
-                    // Every server row is bound at apply, so this is a broken invariant;
-                    // the region stays loaded rather than losing its state.
+                    // A server binds what a command spawns, so this is a row spawned
+                    // directly under a predicted key that nothing has bound. The region
+                    // stays loaded rather than losing its state.
                     tracing::error!(
                         target: "curd",
                         region = region.0,
