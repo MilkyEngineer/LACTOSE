@@ -2987,17 +2987,17 @@ D175" names what holds it.
     paces are read, both in a process that holds the foreground task role. At a server's own,
     asleep between its ticks, most steps run on an efficiency core at about 1 GHz, and one
     that runs on a performance core mostly finds it clocked down to about the same. The system
-    decides that and may decide otherwise: one run of the same measurement had its steps on a
-    performance core at 3.0 GHz to the end, and one until its routes had begun. What is said
-    here of a server's own pace is of the slow clock. On a busy core, kept turning between the
-    ticks, every step runs on a performance core at 3.0 GHz:
+    decides that and may decide otherwise: of five runs of the same measurement one had its
+    steps on a performance core at 3.0 GHz to the end, and one until its routes had begun.
+    What is said here of a server's own pace is of the slow clock. On a busy core, kept
+    turning between the ticks, every step runs on a performance core at 3.0 GHz:
     - `regions` is 144, the whole of a grid of twelve regions a side. Players apart hold all
       of it (`routes.apart.regions_most`), and a grid of that size is refused none of it
       however they stand. A region resident costs a server 142 KB of host memory, 108 KB
       `Untagged` and 34 KB `Asset`, and of a step 2.2 µs on a busy core and 14 µs at the
       server's own pace: 0.3 and 2.0 ms for all of them. It is a grid's number more than a
       player's: on a wider one thirty-two players apart keep up to 36 each, 1,152, whose share
-      of a step is 2.6 ms on a busy core and the whole tick at the server's own pace, so a
+      of a step is 2.5 ms on a busy core and the whole tick at the server's own pace, so a
       wider world reads it again first.
     - `region_bytes` keeps one anchor's 8 MiB of `AllocTag::Asset`, and no other tag has a
       share. The share is asked as a load starts, of what is live by the regions resident and
@@ -3006,18 +3006,22 @@ D175" names what holds it.
       much content alive, which is the first player back after everyone has left: until the
       content of those who left is freed, more than 8 MiB of it in all refuses that player's
       first region, once and as a value, and the region loads when it is.
-    - `entering` stays one a step. The step that takes a region in is 1.5 ms at the median on
-      a busy core and 5.5 on the routes at the server's own pace. Thirty-two players who join
+    - `entering` stays one a step. The step that takes a region in is 1.4 ms at the median on
+      a busy core and 4.6 on the routes at the server's own pace. Thirty-two players who join
       in one tick have the whole grid after 148 ticks. Each player's own region is asked for
       first and mostly enters among the first, but not always: 43 regions have been in before
       the last player's own. On the routes no region entered later than 22 ticks after it was
       asked for, where a player at 16 m a second takes 960 to cross one.
     - What leaves has no number here: the lifecycle lets one region go a tick
       (`crates/sim/README.md`, *One region a tick*), which is a count and no time. At the
-      server's own pace that step is 4.7 ms at the median in a world of 36 regions and 7.1 in
-      one of 120, 10.4 at the worst, where six in one step were 14.6 and 20.9. On a busy core
-      it is 1.1 to 1.3 and 2.4 to 2.8. On the routes a region stayed 2 ticks at the median
-      after nothing kept it and 12 at the most, and the whole grid leaves in 144.
+      server's own pace that step is 3.8 ms at the median in a world of 36 regions and 6.0 in
+      one of 120, 12.2 there at the worst, where six in one step were 10.9 and 12.4. On a busy
+      core it is 1.0 and 1.9, where six were 2.2 and 2.7. In the larger world most of it is
+      not the region's: what a region releases moves the store's generation, and the poll
+      after that looks at the hold of every region loaded (*Looks*). Where the parts were
+      timed, that was 3.9 of 6.5 ms, and the export and the unload 1.1. On the routes a region
+      stayed 2 ticks at the median after nothing kept it and 12 at the most, and the whole
+      grid leaves in 144.
 
     The store's `Budgets::STREAMED` is not raised with them. Its 96 MiB are 699 KB of cooked
     content for each of 144 regions, and `field-500k`'s are 26. Content whose regions all
